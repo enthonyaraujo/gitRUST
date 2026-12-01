@@ -28,6 +28,8 @@ crossbeam-channel = "0.5.15"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Use Adwaita when the Wayland compositor delegates window decorations to clients.
+winit = { version = "0.30.13", default-features = false, features = ["wayland-csd-adwaita"] }
 rustix = { version = "1.1.6", features = ["fs", "net", "process"] }
 tempfile = "3.27.0"
 

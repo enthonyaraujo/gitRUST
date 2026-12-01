@@ -520,6 +520,7 @@ fn build_native_options(initial_size_override: Option<[f32; 2]>) -> eframe::Nati
     let initial_size = initial_size_override.unwrap_or(DEFAULT_WINDOW_SIZE);
     let viewport = egui::ViewportBuilder::default()
         .with_title(metadata.window_title())
+        .with_decorations(true)
         .with_app_id(PACKAGE_NAME)
         .with_inner_size(initial_size)
         .with_min_inner_size(initial_size_override.map_or(MIN_WINDOW_SIZE, |size| {
