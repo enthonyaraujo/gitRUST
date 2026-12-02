@@ -1,0 +1,96 @@
+# Official `v1.0.0` Release Readiness Checklist
+
+**Target Version:** `v1.0.0` (keep `Cargo.toml` at `0.1.0-alpha.0` until **every** mandatory gate below passes with verifiable evidence)  
+**Primary Supported Platform (Tier 1):** Linux (`x86_64` — Fedora, Ubuntu, and compatible distributions; Wayland and XWayland)  
+**Cross-Platform Posture:** Windows and macOS portability preserved and verified automatically in CI (`Stage 08`), **without claiming official Windows/macOS desktop support** until real physical graphical and functional QA completes on those platforms.  
+**Traceability:** Every gate links to [`docs/audits/TRACEABILITY_MATRIX.md`](audits/TRACEABILITY_MATRIX.md).
+
+---
+
+## 1. Functional Completeness (Zero Open P0 / P1 Items)
+
+- [ ] **All 20 P0 blockers closed (`P0-01`..`P0-20`):**
+  - [ ] `P0-01`: Rebase and `Pull(Rebase)` succeed in repositories containing ignored files (`target/`, `node_modules/`, etc.).
+  - [ ] `P0-02`: `.git/config` allowlist safely opens real-world repositories (benign keys allowed, arbitrary execution blocked with exact key diagnostic) and fails closed to prevent corruption on unsupported features.
+  - [ ] `P0-03`: Complete Stash lifecycle (`push` with custom message, `list`/diff, `apply`, `pop`, confirmed `drop`).
+  - [ ] `P0-04`: `Undo Last Commit` (`reset --soft HEAD~1`, root-commit safe, OID CAS, message restored).
+  - [ ] `P0-05`: Safe Discard to OS Trash (with explicit permanent fallback), Windows untracked discard, atomic worktree/index handling.
+  - [ ] `P0-06`: OID-pinned `Push --force-with-lease` + toolbar promotion for `Pull (↓ N)` and diverged states.
+  - [ ] `P0-07`: Guided conflict resolution (`Use Ours` / `Use Theirs` incl. modify/delete, marker counts, `Open in Editor`, progress).
+  - [ ] `P0-08`: On-disk recovery of interrupted `MERGE_HEAD`, `rebase-merge`, `CHERRY_PICK_HEAD`, `REVERT_HEAD` across restarts and external CLI runs.
+  - [ ] `P0-09`: GPG and SSH commit signing with portable binary discovery and scoped agent/pinentry environment forwarding.
+  - [ ] `P0-10`: Persistent Git author identity (`user.name`/`user.email` global/local) and `init.defaultBranch` via safe non-executing config reader/writer.
+  - [ ] `P0-11`: Multi-tab Settings + cross-platform configurable external Editors & Terminals (including `ptyxis`, `alacritty`, `kitty`, `ghostty`, VS Code, Codium, Zed, JetBrains, Flatpak, custom path/args) and accurate Clean Workspace landing.
+  - [ ] `P0-12`: Native context menus (Changes, History, Diff, Repos) and `Up`/`Down`/`Home`/`End`/`Space` keyboard navigation on real lists.
+  - [ ] `P0-13`: Standardized destructive modals (Cancel focused, `danger` confirm style) + all Wave 2 security fixes (`SEC-04`, `SEC-06`, `SEC-07`, `SEC-09`, `SEC-10`, `SEC-11`, `SEC-13`, `SEC-14`, `SEC-16`).
+  - [ ] `P0-14`: Secretless **GitHub App Device Flow** (primary) + **PAT** (advanced), native OS vaults (Linux/Windows/macOS), clear local-disconnect vs. expiration vs. guided remote revocation (`SEC-05`), and real disposable-account E2E verification.
+  - [ ] `P0-15`: Cross-platform HTTPS credential helper & OpenSSH discovery, interactive SSH TOFU host-key confirmation (`known_hosts`), controlled passphrase handling.
+  - [ ] `P0-16`: Cross-platform portability fixes (`NUL`, portable `core.editor`, cross-OS remote/rebase tests) and automatic 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) green.
+  - [ ] `P0-17`: Critical performance fixes (`PERF-01`, `PERF-02`, `PERF-03`, `PERF-05`, `PERF-06`, `PERF-11`) preserving all security invariants and bringing distributed binary `<= 30 MB`.
+  - [ ] `P0-18`: Linux Tier 1 branding, packaging (`.desktop`, AppStream, icons, `.deb`, `.rpm`, AppImage/Flatpak), `release.yml` (SHA-256 + SBOM + full license notices).
+  - [ ] `P0-19`: All repository documentation synchronized with actual behavior and free of stale alpha/stage claims.
+  - [ ] `P0-20`: Yanked `sha2 v0.11.2` remediated (`SEC-17`) and `cargo deny --locked check` passing 4/4.
+- [ ] **All 24 P1 essentials closed (`P1-01`..`P1-24`):**
+  - [ ] `P1-01`..`P1-12`: Cherry-pick, Revert, Tags, Force/Remote branch delete, Detached HEAD, `Stash & Switch`, Branch Compare commits/diff, `merge-tree` preview, `.gitignore` editor/menu, Create Repo templates, Diff `-w`/search/expand/Trojan Source/syntax highlight/Image Diff (2-up/Swipe/Onion/Diff), Partial discard, Commit ergonomics (50/72, History Amend, `--signoff`, `Push after commit`, `--allow-empty`), Full History search.
+  - [ ] `P1-13`..`P1-20`: GitHub `/user/orgs`, Branch PR tab + CI badge, safe URLs, actionable remote error recovery + `safe.directory`, Toasts + single-instance Focus + per-file Reveal, Window/Sidebar/DiffMode persistence + repo grouping, Accessibility (`Reduce motion`, `Underline links`, `--diagnostics` gate, i18n parity), Remaining perf optimizations (`PERF-04`, `PERF-07`..`PERF-10`), Sanitized panic hook + rotating log (`<= 2 MiB`), Opt-in auto-fetch (default OFF).
+  - [ ] `P1-21`: Automated test coverage gaps closed across all 6 crates.
+  - [ ] `P1-22`: Safe detection & read-only status reporting for **Git LFS** and **Submodules** (preventing corruption; full support scheduled for `v1.1`).
+  - [ ] `P1-23`: Pre-commit and pre-push **oversized file warning (`>100 MiB`)**.
+  - [ ] `P1-24`: Explicit user notice when **existing local Git hooks** are skipped for security reasons.
+
+---
+
+## 2. Automated Quality, MSRV & Supply-Chain Gates
+
+- [ ] `cargo fmt --all -- --check` exits `0`.
+- [ ] `cargo check --locked --workspace --all-targets` exits `0`.
+- [ ] `cargo clippy --locked --workspace --all-targets -- -D warnings` exits `0`.
+- [ ] `cargo test --locked --workspace` passes `100%` with zero regressions.
+- [ ] `cargo build --locked --workspace --release` succeeds cleanly.
+- [ ] `cargo deny --locked check` passes 4/4 (`advisories ok, bans ok, licenses ok, sources ok`).
+- [ ] MSRV `1.97.1` check + tests pass in CI (`msrv` job).
+- [ ] Automatic 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) passes 100%.
+
+---
+
+## 3. Security, Reliability & Data-Safety Gates
+
+- [ ] `unsafe_code = "forbid"` intact at workspace root; zero shell invocations; zero embedded secrets in source or compiled binaries.
+- [ ] Zero unresolved Critical or High vulnerabilities (`SEC-01`..`SEC-17` verified closed or accepted residual risk explicitly documented for `SEC-05`).
+- [ ] Zero known data-loss bugs (OS Trash discard, atomic worktree/index writes, CAS OID checks, fail-closed unsupported-repo guards).
+- [ ] Mandatory security regression suite verified:
+  - [ ] Security cache invalidation (`PERF-01`: external `.git/config` tamper invalidates cache and rejects forbidden keys).
+  - [ ] External repository modifications (commits, checkouts, index edits, moves while app is open).
+  - [ ] Concurrency & exclusive `common_dir` write locking (linked worktrees & multi-repo).
+  - [ ] Symlink & hardlink rejection (`O_NOFOLLOW` across repo metadata, `.gitignore`, discard, and storage).
+  - [ ] Interrupted operations recovery (simulated restart & external CLI mid-merge/rebase/cherry-pick/revert).
+- [ ] Disposable GitHub account E2E verified (personal, private, and organization repositories; Device Flow + PAT; token refresh; expiration; local disconnect + remote revocation guidance).
+
+---
+
+## 4. Performance & Real Graphical Session Gates (Stage D)
+
+- [ ] **Tier A (Headless):** `cargo bench --locked -p gitrust-git --bench engine` (`engine_status_100000 <= 100 ms` p50, measurable improvement over `2026-12-02` baseline) and `profile_virtualized_views` (`<= 1.0 ms` p95 at 100k lines with syntax highlighting enabled).
+- [ ] **Tier B (Isolated Virtual Monitor, Wayland & XWayland):**
+  - [ ] Warm startup `<= 500 ms` (hard cap `<= 1.0 s`).
+  - [ ] Settled 60s idle CPU `< 1.0%` (both pre-fetch and post-fetch; `Duration::MAX` after 24h).
+  - [ ] Settled idle `USS <= 100 MB`.
+  - [ ] Symmetric open-repository comparison (`gitRUST` vs. `GitHub Desktop` opening the same disposable 10k-file / 3k-commit repository) recorded in [`docs/audits/PERFORMANCE_AUDIT.md`](audits/PERFORMANCE_AUDIT.md).
+  - [ ] 60-minute soak test: `< 5 MB` `USS` drift, stable thread and file-descriptor counts.
+- [ ] **Tier C (Real Physical Desktop Sessions — Linux Tier 1):**
+  - [ ] Interactive validation on real **Fedora** desktop session (GNOME Wayland and XWayland).
+  - [ ] Interactive validation on real **Ubuntu** desktop session (GNOME Wayland and XWayland).
+  - [ ] Verified responsiveness during real `clone`, `fetch`, `pull`, and `push` (UI remains interactive, Cancel works).
+  - [ ] Verified Wayland IME composition, HiDPI fractional scaling (`125%`, `150%`, `200%`), native file picker portal, external editor/terminal launch, and AccessKit/Orca checks.
+- [ ] **Release Binary Size:** Distributed release executable `<= 30 MB`.
+
+---
+
+## 5. Packaging, Licensing & Official Release Cut (Final Step Only)
+
+- [ ] Linux desktop metadata validated (`desktop-file-validate`, `appstreamcli validate`), application icon embedded via `.with_icon(...)` and packaged.
+- [ ] Clean **install**, **launch**, **upgrade**, and **uninstall** verified on Fedora (`.rpm`) and Ubuntu (`.deb`) plus portable Linux bundle (AppImage / Flatpak).
+- [ ] Complete third-party redistribution notices bundled with every binary package (`MIT`, `Apache-2.0`, `ring`, Adobe `OFL-1.1`, and `epaint_default_fonts` notices).
+- [ ] Reproducible `.github/workflows/release.yml` generating `SHA256SUMS` and SBOM.
+- [ ] Known limitations honestly documented (Linux Tier 1 official support; Windows/macOS compiled & tested in CI pending physical graphical QA; upstream Mesa Intel ANV + XWayland `WGPU_BACKEND=gl` workaround; `v1.1` P2 roadmap items).
+- [ ] **Only after every checkbox above is verified:** bump workspace version in `Cargo.toml` from `0.1.0-alpha.0` to `1.0.0`, finalize `CHANGELOG.md`, and request explicit maintainer authorization before merging to `main` or tagging `v1.0.0`.
