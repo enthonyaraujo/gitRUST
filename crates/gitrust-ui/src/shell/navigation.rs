@@ -46,6 +46,11 @@ enum Form {
     Squash(Reference),
     Rebase(Reference),
     Stash,
+    DropStash {
+        index: usize,
+        id: String,
+        subject: String,
+    },
     Finish(String),
     Abort,
     Choose(MenuCommand),
@@ -88,6 +93,11 @@ pub(super) struct NavigationUi {
 }
 
 impl NavigationUi {
+    #[cfg(test)]
+    pub(super) fn open_stash_list_for_test(&mut self) {
+        self.stash_waiting = true;
+    }
+
     pub(super) fn focus_search(&mut self) {
         self.pane = Pane::Revisions;
         self.search = history::Search::Focus;
@@ -425,6 +435,9 @@ impl NavigationUi {
             Form::Squash(_) => l.local("Confirm squash merge", "Confirmar merge com squash"),
             Form::Rebase(_) => l.local("Confirm rebase", "Confirmar rebase"),
             Form::Stash => l.local("Stash working changes", "Guardar alterações locais"),
+            Form::DropStash { .. } => {
+                l.local("Drop stash permanently", "Descartar stash permanentemente")
+            }
             Form::Finish(_) => l.local("Create merge commit", "Criar commit de merge"),
             Form::Abort => l.local("Confirm merge abort", "Confirmar aborto do merge"),
             Form::Choose(_) => unreachable!(),
@@ -436,12 +449,26 @@ impl NavigationUi {
                     self.form_content(ui, &form, checkout, l, p);
                 });
             ui.horizontal_wrapped(|ui| {
-                let confirm = ui
-                    .add_enabled_ui(!view.busy, |ui| c::primary(ui, heading, p))
-                    .inner
-                    .clicked();
-                let cancel = ui.button(l.text(Text::Cancel)).clicked();
-                (confirm, cancel)
+                let destructive =
+                    matches!(form, Form::DropStash { .. } | Form::Delete(_) | Form::Abort);
+                if destructive {
+                    let cancel = ui.button(l.text(Text::Cancel));
+                    if ui.memory(|memory| memory.focused().is_none()) {
+                        cancel.request_focus();
+                    }
+                    let confirm = ui
+                        .add_enabled_ui(!view.busy, |ui| c::primary(ui, heading, p))
+                        .inner
+                        .clicked();
+                    (confirm, cancel.clicked())
+                } else {
+                    let confirm = ui
+                        .add_enabled_ui(!view.busy, |ui| c::primary(ui, heading, p))
+                        .inner
+                        .clicked();
+                    let cancel = ui.button(l.text(Text::Cancel)).clicked();
+                    (confirm, cancel)
+                }
             })
             .inner
         });
@@ -453,7 +480,14 @@ impl NavigationUi {
                 Form::Merge(branch) => Command::Merge(branch, self.author.clone()),
                 Form::Squash(branch) => Command::Squash(branch, self.author.clone()),
                 Form::Rebase(branch) => Command::Rebase(branch),
-                Form::Stash => Command::Stash,
+                Form::Stash => {
+                    let message = self.input.trim();
+                    Command::Stash((!message.is_empty()).then(|| message.to_owned()))
+                }
+                Form::DropStash { index, id, .. } => Command::StashDrop {
+                    index,
+                    expected_id: id,
+                },
                 Form::Finish(source) => Command::Finish(
                     source,
                     CommitDraft {
@@ -492,27 +526,18 @@ impl NavigationUi {
             p,
             l.local("Stashed changes", "Alterações guardadas"),
             |ui| {
-                let mut selected = None;
+                let mut outcome = StashDialogAction::None;
                 if let Some(entries) = &view.stashes {
                     if entries.is_empty() {
                         ui.label(l.local("No stashed changes", "Nenhuma alteração guardada"));
                     } else {
                         ScrollArea::vertical()
                             .max_height((ui.ctx().content_rect().height() - 140.0).max(44.0))
-                            .show_rows(ui, 28.0, entries.len(), |ui, rows| {
-                                for index in rows {
-                                    let entry = &entries[index];
-                                    if ui
-                                        .add(
-                                            Button::new(format!(
-                                                "stash@{{{index}}} · {}",
-                                                entry.subject
-                                            ))
-                                            .truncate(),
-                                        )
-                                        .clicked()
+                            .show(ui, |ui| {
+                                for (index, entry) in entries.iter().enumerate() {
+                                    if let Some(action) = stash_row(ui, index, entry, view.busy, l)
                                     {
-                                        selected = Some(entry.id.clone());
+                                        outcome = action;
                                     }
                                 }
                             });
@@ -529,19 +554,36 @@ impl NavigationUi {
                         |notice| notice_text(notice, l),
                     ));
                 }
-                (ui.button(l.text(Text::Close)).clicked(), selected)
+                (ui.button(l.text(Text::Close)).clicked(), outcome)
             },
         );
-        self.stash_waiting = !dialog.inner.0 && dialog.inner.1.is_none() && !dialog.should_close();
-        let selected = dialog.inner.1?;
-        self.tab = Tab::History;
-        self.pane = Pane::Details;
-        self.anchor = view
-            .root
-            .as_ref()
-            .map(|root| (view.identity, root.clone(), view.all_refs));
-        self.selected = Some(selected.clone());
-        Some(intent(view, Command::Details(selected, None)))
+        let should_close = dialog.should_close();
+        let (closed, outcome) = dialog.inner;
+        match outcome {
+            StashDialogAction::Drop { index, id, subject } => {
+                self.stash_waiting = false;
+                self.open(view, Form::DropStash { index, id, subject });
+                return None;
+            }
+            StashDialogAction::Command(command) => {
+                self.stash_waiting = false;
+                return Some(intent(view, command));
+            }
+            StashDialogAction::Inspect(selected) => {
+                self.stash_waiting = false;
+                self.tab = Tab::History;
+                self.pane = Pane::Details;
+                self.anchor = view
+                    .root
+                    .as_ref()
+                    .map(|root| (view.identity, root.clone(), view.all_refs));
+                self.selected = Some(selected.clone());
+                return Some(intent(view, Command::Details(selected, None)));
+            }
+            StashDialogAction::None => {}
+        }
+        self.stash_waiting = !closed && !should_close;
+        None
     }
 
     fn comparison_dialog(&mut self, ui: &Ui, view: &NavigationView, l: Language, p: Palette) {
@@ -712,10 +754,79 @@ impl NavigationUi {
                     "Save staged, unstaged and untracked changes in a local stash. The saved changes are removed from the working tree. Ignored files stay in place.",
                     "Guarde em um stash local as alterações no index, fora do index e os arquivos não rastreados. As alterações guardadas saem da árvore de trabalho. Arquivos ignorados ficam no lugar.",
                 ));
+                field(
+                    ui,
+                    l.local("Message (optional)", "Mensagem (opcional)"),
+                    &mut self.input,
+                );
+            }
+            Form::DropStash { index, subject, .. } => {
+                ui.strong(format!("stash@{{{index}}} · {subject}"));
+                ui.label(l.local(
+                    "Permanently delete this stash entry? This action cannot be undone from the stash list.",
+                    "Excluir permanentemente esta entrada de stash? Esta ação não pode ser desfeita pela lista de stash.",
+                ));
             }
             Form::Choose(_) => unreachable!(),
         }
     }
+}
+
+enum StashDialogAction {
+    None,
+    Inspect(String),
+    Command(Command),
+    Drop {
+        index: usize,
+        id: String,
+        subject: String,
+    },
+}
+
+fn stash_row(
+    ui: &mut Ui,
+    index: usize,
+    entry: &gitrust_core::navigation::StashEntry,
+    busy: bool,
+    l: Language,
+) -> Option<StashDialogAction> {
+    let mut action = None;
+    ui.vertical(|ui| {
+        if ui
+            .add(Button::new(format!("stash@{{{index}}} · {}", entry.subject)).truncate())
+            .clicked()
+        {
+            action = Some(StashDialogAction::Inspect(entry.id.clone()));
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                if ui.small_button(l.local("Apply", "Aplicar")).clicked() {
+                    action = Some(StashDialogAction::Command(Command::StashApply {
+                        index,
+                        expected_id: entry.id.clone(),
+                    }));
+                }
+                if ui
+                    .small_button(l.local("Pop", "Aplicar e remover"))
+                    .clicked()
+                {
+                    action = Some(StashDialogAction::Command(Command::StashPop {
+                        index,
+                        expected_id: entry.id.clone(),
+                    }));
+                }
+                if ui.small_button(l.local("Drop…", "Descartar…")).clicked() {
+                    action = Some(StashDialogAction::Drop {
+                        index,
+                        id: entry.id.clone(),
+                        subject: entry.subject.clone(),
+                    });
+                }
+            });
+        });
+    });
+    ui.separator();
+    action
 }
 
 fn candidates(view: &NavigationView, command: MenuCommand) -> impl Iterator<Item = &Reference> {
@@ -768,6 +879,19 @@ fn notice_text(notice: NavigationNotice, l: Language) -> &'static str {
         N::Stashed => l.local(
             "Working changes saved in a local stash",
             "Alterações guardadas em um stash local",
+        ),
+        N::StashApplied => l.local(
+            "Stash applied to the working tree.",
+            "Stash aplicado na árvore de trabalho.",
+        ),
+        N::StashPopped => l.local(
+            "Stash applied and removed from the list.",
+            "Stash aplicado e removido da lista.",
+        ),
+        N::StashDropped => l.local("Stash dropped.", "Stash descartado."),
+        N::StashConflicts => l.local(
+            "Resolve stash conflicts in Changes. The stash entry was preserved.",
+            "Resolva os conflitos do stash em Alterações. A entrada de stash foi mantida.",
         ),
         N::MergePending => l.local(
             "Merge applied. Review the state before finishing.",
@@ -831,6 +955,9 @@ fn actionable_notice(notice: NavigationNotice) -> bool {
             | NavigationNotice::FastForward
             | NavigationNotice::SquashStaged
             | NavigationNotice::Stashed
+            | NavigationNotice::StashApplied
+            | NavigationNotice::StashPopped
+            | NavigationNotice::StashDropped
             | NavigationNotice::MergeCommitted
             | NavigationNotice::MergeAborted
     )

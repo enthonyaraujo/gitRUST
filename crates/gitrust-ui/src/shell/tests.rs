@@ -1198,3 +1198,131 @@ fn workspace_renders_safety_notices_and_sanitized_issue_detail() {
         "missing sanitized issue detail: {labels:?}"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)] // Exercise apply and confirmed drop modal flow.
+fn stash_dialog_dispatches_apply_pop_and_confirmed_drop() {
+    use gitrust_core::{
+        navigation::{NavigationCommand, NavigationView, StashEntry},
+        workspaces::{
+            Activity, ChangeCounts, Checkout, RepositorySafety, RepositoryView, Workspace,
+        },
+    };
+
+    let ctx = Context::default();
+    let mut shell = Desktop::new(&ctx, UiOptions::default());
+    shell.enable_repository_management();
+    let oid = "a".repeat(40);
+    shell.set_repository_view(RepositoryView {
+        git_available: true,
+        activity: Activity::Idle,
+        active: Some(Workspace {
+            path: "/fixture".into(),
+            checkout: Checkout::Branch("main".into()),
+            has_remote: false,
+            changes: Some(ChangeCounts::default()),
+            safety: RepositorySafety::default(),
+        }),
+        navigation: Some(NavigationView {
+            version: 9,
+            stashes: Some(
+                [StashEntry {
+                    id: oid.clone(),
+                    subject: "On main: custom work".into(),
+                }]
+                .into(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    let click_label = |shell: &mut Desktop, label: &str, time: f64| {
+        let _ = render(&ctx, shell, input(time));
+        ctx.disable_accesskit();
+        ctx.enable_accesskit();
+        let tree = render(&ctx, shell, input(time + 0.01))
+            .platform_output
+            .accesskit_update
+            .expect("accessibility tree");
+        let bounds = tree
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some(label))
+                    .then(|| node.bounds())
+                    .flatten()
+            })
+            .unwrap_or_else(|| {
+                let seen: Vec<_> = tree.nodes.iter().filter_map(|(_, n)| n.label()).collect();
+                panic!("missing control {label}; seen={seen:?}")
+            });
+        #[allow(clippy::cast_possible_truncation)]
+        let pos = Pos2::new(
+            f64::midpoint(bounds.x0, bounds.x1) as f32,
+            f64::midpoint(bounds.y0, bounds.y1) as f32,
+        );
+        let _ = render(
+            &ctx,
+            shell,
+            RawInput {
+                events: vec![Event::PointerMoved(pos)],
+                ..input(time + 0.02)
+            },
+        );
+        for (pressed, dt) in [(true, 0.03), (false, 0.04)] {
+            let _ = render(
+                &ctx,
+                shell,
+                RawInput {
+                    events: vec![Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..input(time + dt)
+                },
+            );
+        }
+    };
+
+    shell
+        .managed
+        .as_mut()
+        .expect("managed")
+        .navigation
+        .open_stash_list_for_test();
+    click_label(&mut shell, "Apply", 0.1);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Navigate(intent))
+            if intent.version == 9
+                && matches!(
+                    intent.command,
+                    NavigationCommand::StashApply { index: 0, ref expected_id } if expected_id == &oid
+                )
+    ));
+
+    shell
+        .managed
+        .as_mut()
+        .expect("managed")
+        .navigation
+        .open_stash_list_for_test();
+    click_label(&mut shell, "Drop…", 0.3);
+    assert!(
+        shell.take_repository_action().is_none(),
+        "dropping a stash must require confirmation"
+    );
+    click_label(&mut shell, "Drop stash permanently", 0.5);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Navigate(intent))
+            if intent.version == 9
+                && matches!(
+                    intent.command,
+                    NavigationCommand::StashDrop { index: 0, ref expected_id } if expected_id == &oid
+                )
+    ));
+}

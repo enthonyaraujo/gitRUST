@@ -56,8 +56,29 @@ pub enum RefMutation {
     Merge(RefTip, CommitAuthor),
     /// Stage a squash merge for a later regular commit.
     Squash(RefTip, CommitAuthor),
-    /// Save tracked and untracked work under refs/stash.
-    Stash,
+    /// Save tracked and untracked work under refs/stash with an optional custom message.
+    Stash(Option<String>),
+    /// Apply a reviewed stash entry without removing it from refs/stash.
+    StashApply {
+        /// Zero-based reflog index (`stash@{index}`).
+        index: usize,
+        /// Expected commit OID at `stash@{index}`.
+        expected_id: ObjectId,
+    },
+    /// Apply a reviewed stash entry and remove it if there are no conflicts.
+    StashPop {
+        /// Zero-based reflog index (`stash@{index}`).
+        index: usize,
+        /// Expected commit OID at `stash@{index}`.
+        expected_id: ObjectId,
+    },
+    /// Permanently drop a reviewed stash entry from refs/stash.
+    StashDrop {
+        /// Zero-based reflog index (`stash@{index}`).
+        index: usize,
+        /// Expected commit OID at `stash@{index}`.
+        expected_id: ObjectId,
+    },
     /// Create the merge commit from the current index.
     Finish(ObjectId, CommitDraft),
     /// Abort a merge started with a clean worktree and unchanged since start.
@@ -110,6 +131,14 @@ pub enum NavigationOutcome {
     SquashConflicts,
     /// Working changes were saved in a new stash entry.
     Stashed,
+    /// A stash entry was applied cleanly while remaining in the stash list.
+    StashApplied,
+    /// A stash entry was applied cleanly and removed from the stash list.
+    StashPopped,
+    /// A stash entry was dropped from the stash list.
+    StashDropped,
+    /// Applying or popping a stash left conflicts to resolve (stash kept on pop).
+    StashConflicts,
     /// Merge commit created.
     MergeCommitted,
     /// Merge aborted.
@@ -281,7 +310,9 @@ impl Runner<'_> {
                     | RefMutation::Squash(..)
                     | RefMutation::Finish(..)
                     | RefMutation::Abort(_)
-                    | RefMutation::Stash
+                    | RefMutation::Stash(_)
+                    | RefMutation::StashApply { .. }
+                    | RefMutation::StashPop { .. }
             )
         {
             return Err(GitError::UnsupportedRepositoryFeature(
@@ -312,7 +343,10 @@ impl Runner<'_> {
                     | RefMutation::Delete(_)
                     | RefMutation::Merge(..)
                     | RefMutation::Squash(..)
-                    | RefMutation::Stash
+                    | RefMutation::Stash(_)
+                    | RefMutation::StashApply { .. }
+                    | RefMutation::StashPop { .. }
+                    | RefMutation::StashDrop { .. }
             ) | (
                 MergeState::Active(_, _),
                 RefMutation::Finish(..) | RefMutation::Abort(_)
@@ -337,7 +371,18 @@ impl Runner<'_> {
                 };
                 self.merge_object(repo, width, head, source, &status, author, mode)?
             }
-            RefMutation::Stash => self.stash_worktree(repo, width, &status, &snapshot.author)?,
+            RefMutation::Stash(message) => {
+                self.stash_worktree(repo, width, &status, &snapshot.author, message.as_deref())?
+            }
+            RefMutation::StashApply { index, expected_id } => {
+                self.stash_restore(repo, width, *index, expected_id, false)?
+            }
+            RefMutation::StashPop { index, expected_id } => {
+                self.stash_restore(repo, width, *index, expected_id, true)?
+            }
+            RefMutation::StashDrop { index, expected_id } => {
+                self.stash_drop(repo, width, *index, expected_id)?
+            }
             RefMutation::Finish(source, draft) => {
                 self.finish_merge(repo, width, &snapshot, source, draft)?
             }
@@ -450,6 +495,7 @@ impl Runner<'_> {
         width: usize,
         status: &RepositoryStatus,
         author: &CommitAuthor,
+        message: Option<&str>,
     ) -> Result<NavigationResult, GitError> {
         if status.branch.oid.is_none()
             || status.entries.is_empty()
@@ -460,19 +506,25 @@ impl Runner<'_> {
         {
             return Err(GitError::StaleSnapshot);
         }
+        let label = match message.map(str::trim).filter(|text| !text.is_empty()) {
+            Some(text) => {
+                if text.len() > 256 || text.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+                    return Err(GitError::InvalidArgument("stash message"));
+                }
+                text
+            }
+            None => "gitRUST",
+        };
         let previous = self
             .stashes(repo, width)?
             .into_iter()
             .next()
             .map(|entry| entry.id);
         let identity = write::identity(author, None)?;
-        let command = GitCommandSpec::new(Builtin::Stash).args([
-            "push",
-            "--include-untracked",
-            "--message",
-            "gitRUST",
-            "--",
-        ]);
+        let command = GitCommandSpec::new(Builtin::Stash)
+            .args(["push", "--include-untracked"])
+            .arg(format!("--message={label}"))
+            .arg("--");
         let output = self.run_policy(
             Some(repo.repository().location()),
             command,
@@ -499,6 +551,102 @@ impl Runner<'_> {
             return Err(GitError::StaleSnapshot);
         }
         Ok(result(NavigationOutcome::Stashed))
+    }
+
+    fn verify_stash_slot(
+        &self,
+        repo: &TrustedRepository,
+        width: usize,
+        index: usize,
+        expected_id: &ObjectId,
+    ) -> Result<String, GitError> {
+        let entries = self.stashes(repo, width)?;
+        let Some(entry) = entries.get(index) else {
+            return Err(GitError::StaleSnapshot);
+        };
+        if entry.id != expected_id.as_str() {
+            return Err(GitError::StaleSnapshot);
+        }
+        Ok(format!("stash@{{{index}}}"))
+    }
+
+    fn stash_restore(
+        &mut self,
+        repo: &TrustedRepository,
+        width: usize,
+        index: usize,
+        expected_id: &ObjectId,
+        pop: bool,
+    ) -> Result<NavigationResult, GitError> {
+        let selector = self.verify_stash_slot(repo, width, index, expected_id)?;
+        let command = GitCommandSpec::new(Builtin::Stash)
+            .args([if pop { "pop" } else { "apply" }, "--quiet"])
+            .arg(selector);
+        let output = self.run_policy(
+            Some(repo.repository().location()),
+            command,
+            &[],
+            self.limits,
+            process::Policy::Local,
+            &[
+                "--no-literal-pathspecs".into(),
+                "-c".into(),
+                "maintenance.auto=false".into(),
+                "-c".into(),
+                "rerere.enabled=false".into(),
+            ],
+        )?;
+        if output.status.success() {
+            return Ok(result(if pop {
+                NavigationOutcome::StashPopped
+            } else {
+                NavigationOutcome::StashApplied
+            }));
+        }
+        let after = self.worktree_status(repo, width, false)?;
+        if after
+            .entries
+            .iter()
+            .any(|entry| matches!(entry.kind, crate::EntryKind::Unmerged { .. }))
+        {
+            return Ok(result(NavigationOutcome::StashConflicts));
+        }
+        if output
+            .stderr
+            .windows(b"would be overwritten".len())
+            .any(|window| window == b"would be overwritten")
+        {
+            return Err(GitError::MergeDirty);
+        }
+        checked(output, false)?;
+        Ok(result(if pop {
+            NavigationOutcome::StashPopped
+        } else {
+            NavigationOutcome::StashApplied
+        }))
+    }
+
+    fn stash_drop(
+        &self,
+        repo: &TrustedRepository,
+        width: usize,
+        index: usize,
+        expected_id: &ObjectId,
+    ) -> Result<NavigationResult, GitError> {
+        let selector = self.verify_stash_slot(repo, width, index, expected_id)?;
+        let command = GitCommandSpec::new(Builtin::Stash)
+            .args(["drop", "--quiet"])
+            .arg(selector);
+        let output = self.run_policy(
+            Some(repo.repository().location()),
+            command,
+            &[],
+            self.limits,
+            process::Policy::Local,
+            &["-c".into(), "maintenance.auto=false".into()],
+        )?;
+        checked(output, false)?;
+        Ok(result(NavigationOutcome::StashDropped))
     }
 
     fn validate_branch(&self, cwd: &Path, name: &str) -> Result<(), GitError> {

@@ -569,7 +569,7 @@ fn stash_preserves_index_worktree_and_untracked_content_with_ignored_files_in_pl
     let service = engine(EngineOptions::default());
     let repo = trust(&service, fixture.path());
     outcome(
-        run(&service, &repo, RefMutation::Stash),
+        run(&service, &repo, RefMutation::Stash(None)),
         NavigationOutcome::Stashed,
     );
     let TaskValue::Stashes(entries) = inspect(&service, &repo, Inspection::Stashes) else {
@@ -597,4 +597,186 @@ fn stash_preserves_index_worktree_and_untracked_content_with_ignored_files_in_pl
         fs::read(fixture.path().join("ignored")).expect("ignored file"),
         b"ignored contents"
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // Exercise custom message push, CAS check, apply, drop, and pop.
+fn stash_lifecycle_supports_custom_message_apply_pop_drop_and_stale_cas_rejection() {
+    let fixture = Fixture::new(&[]);
+    fixture.write("tracked", "base\n");
+    fixture.commit("base");
+    fixture.git(["config", "--local", "user.name", "Fixture"]);
+    fixture.git(["config", "--local", "user.email", "fixture@example.invalid"]);
+    let service = engine(EngineOptions::default());
+    let repo = trust(&service, fixture.path());
+
+    // Push first stash with a custom message starting with dashes (safe from option injection).
+    fixture.write("tracked", "first edit\n");
+    fixture.write("untracked.txt", "extra\n");
+    outcome(
+        run(
+            &service,
+            &repo,
+            RefMutation::Stash(Some("--wip-auth-refactor".into())),
+        ),
+        NavigationOutcome::Stashed,
+    );
+    let TaskValue::Stashes(entries) = inspect(&service, &repo, Inspection::Stashes) else {
+        panic!("expected stashes");
+    };
+    assert_eq!(entries.len(), 1);
+    assert!(
+        entries[0].subject.contains("--wip-auth-refactor"),
+        "missing custom message in {:?}",
+        entries[0].subject
+    );
+    let first_id = ObjectId::new(&entries[0].id).expect("first stash oid");
+
+    // Push second stash so we have two slots.
+    fixture.write("tracked", "second edit\n");
+    outcome(
+        run(
+            &service,
+            &repo,
+            RefMutation::Stash(Some("second stash".into())),
+        ),
+        NavigationOutcome::Stashed,
+    );
+    let TaskValue::Stashes(entries) = inspect(&service, &repo, Inspection::Stashes) else {
+        panic!("expected two stashes");
+    };
+    assert_eq!(entries.len(), 2);
+    let second_id = ObjectId::new(&entries[0].id).expect("second stash oid");
+    assert_eq!(entries[1].id, first_id.as_str());
+
+    // Stale CAS check rejects mismatched OID at slot 0.
+    assert!(matches!(
+        run(
+            &service,
+            &repo,
+            RefMutation::StashApply {
+                index: 0,
+                expected_id: first_id.clone(),
+            },
+        ),
+        Err(GitError::StaleSnapshot)
+    ));
+
+    // Apply stash@{1} keeps both stashes and restores tracked + untracked files.
+    outcome(
+        run(
+            &service,
+            &repo,
+            RefMutation::StashApply {
+                index: 1,
+                expected_id: first_id.clone(),
+            },
+        ),
+        NavigationOutcome::StashApplied,
+    );
+    assert_eq!(
+        fs::read(fixture.path().join("tracked")).expect("applied tracked"),
+        b"first edit\n"
+    );
+    assert_eq!(
+        fs::read(fixture.path().join("untracked.txt")).expect("applied untracked"),
+        b"extra\n"
+    );
+    let TaskValue::Stashes(entries) = inspect(&service, &repo, Inspection::Stashes) else {
+        panic!("expected stashes preserved after apply");
+    };
+    assert_eq!(entries.len(), 2);
+
+    // Clean worktree, drop stash@{1}, then pop stash@{0}.
+    fixture.git(["checkout", "--", "tracked"]);
+    fs::remove_file(fixture.path().join("untracked.txt")).expect("remove untracked");
+    outcome(
+        run(
+            &service,
+            &repo,
+            RefMutation::StashDrop {
+                index: 1,
+                expected_id: first_id,
+            },
+        ),
+        NavigationOutcome::StashDropped,
+    );
+    let TaskValue::Stashes(entries) = inspect(&service, &repo, Inspection::Stashes) else {
+        panic!("expected one stash left");
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, second_id.as_str());
+
+    outcome(
+        run(
+            &service,
+            &repo,
+            RefMutation::StashPop {
+                index: 0,
+                expected_id: second_id,
+            },
+        ),
+        NavigationOutcome::StashPopped,
+    );
+    assert_eq!(
+        fs::read(fixture.path().join("tracked")).expect("popped tracked"),
+        b"second edit\n"
+    );
+    let TaskValue::Stashes(entries) = inspect(&service, &repo, Inspection::Stashes) else {
+        panic!("expected empty stash list after pop");
+    };
+    assert_eq!(entries.len(), 0);
+}
+
+#[test]
+fn stash_pop_conflict_preserves_stash_entry_and_reports_conflicts() {
+    let fixture = Fixture::new(&[]);
+    fixture.write("conflict.txt", "base\n");
+    fixture.commit("base");
+    fixture.git(["config", "--local", "user.name", "Fixture"]);
+    fixture.git(["config", "--local", "user.email", "fixture@example.invalid"]);
+    let service = engine(EngineOptions::default());
+    let repo = trust(&service, fixture.path());
+
+    fixture.write("conflict.txt", "from stash\n");
+    outcome(
+        run(
+            &service,
+            &repo,
+            RefMutation::Stash(Some("conflict test".into())),
+        ),
+        NavigationOutcome::Stashed,
+    );
+    let TaskValue::Stashes(entries) = inspect(&service, &repo, Inspection::Stashes) else {
+        panic!("expected stash");
+    };
+    let stash_id = ObjectId::new(&entries[0].id).expect("stash oid");
+
+    fixture.write("conflict.txt", "from main\n");
+    fixture.commit("diverge");
+
+    outcome(
+        run(
+            &service,
+            &repo,
+            RefMutation::StashPop {
+                index: 0,
+                expected_id: stash_id.clone(),
+            },
+        ),
+        NavigationOutcome::StashConflicts,
+    );
+    let current = status(&service, &repo, false);
+    assert!(
+        current
+            .entries
+            .iter()
+            .any(|entry| matches!(entry.kind, EntryKind::Unmerged { .. })),
+        "expected unmerged conflict entry"
+    );
+    let TaskValue::Stashes(after) = inspect(&service, &repo, Inspection::Stashes) else {
+        panic!("expected preserved stash");
+    };
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, stash_id.as_str());
 }

@@ -179,7 +179,13 @@ impl Coordinator {
             NavigationCommand::Merge(branch, author) => {
                 tip(&branch).map(|branch| RefMutation::Merge(branch, author))
             }
-            NavigationCommand::Stash => Ok(RefMutation::Stash),
+            NavigationCommand::Stash(message) => Ok(RefMutation::Stash(message)),
+            NavigationCommand::StashApply { index, expected_id } => ObjectId::new(&expected_id)
+                .map(|expected_id| RefMutation::StashApply { index, expected_id }),
+            NavigationCommand::StashPop { index, expected_id } => ObjectId::new(&expected_id)
+                .map(|expected_id| RefMutation::StashPop { index, expected_id }),
+            NavigationCommand::StashDrop { index, expected_id } => ObjectId::new(&expected_id)
+                .map(|expected_id| RefMutation::StashDrop { index, expected_id }),
             NavigationCommand::Squash(branch, author) => {
                 tip(&branch).map(|branch| RefMutation::Squash(branch, author))
             }
@@ -231,6 +237,9 @@ impl Coordinator {
                 Err(ref error) => failure(error),
                 _ => NavigationNotice::Failed,
             });
+            if let Some(view) = &mut self.view.navigation {
+                view.stashes = None;
+            }
             self.debounce.0 = None;
             self.inspect(trust, true);
             return;
@@ -566,6 +575,10 @@ fn notice(outcome: NavigationOutcome) -> NavigationNotice {
         NavigationOutcome::SquashStaged => NavigationNotice::SquashStaged,
         NavigationOutcome::SquashConflicts => NavigationNotice::SquashConflicts,
         NavigationOutcome::Stashed => NavigationNotice::Stashed,
+        NavigationOutcome::StashApplied => NavigationNotice::StashApplied,
+        NavigationOutcome::StashPopped => NavigationNotice::StashPopped,
+        NavigationOutcome::StashDropped => NavigationNotice::StashDropped,
+        NavigationOutcome::StashConflicts => NavigationNotice::StashConflicts,
         NavigationOutcome::MergeCommitted => NavigationNotice::MergeCommitted,
         NavigationOutcome::MergeAborted => NavigationNotice::MergeAborted,
     }
