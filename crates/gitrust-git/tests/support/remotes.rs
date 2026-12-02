@@ -813,3 +813,179 @@ fn local_rebase_uses_the_reviewed_branch_without_a_remote() {
         b"local commit"
     );
 }
+
+#[test]
+fn local_rebase_and_pull_rebase_succeed_with_non_colliding_ignored_files() {
+    let (fixture, engine, repo) = setup();
+    fixture.write(".gitignore", "target/\n.env\n");
+    fixture.commit("ignore build artifacts");
+    fixture.git(["switch", "-c", "topic"]);
+    fixture.write("topic", "new base\n");
+    let onto = fixture.commit("topic");
+    fixture.git(["switch", "main"]);
+    fixture.write("main_local", "local commit\n");
+    fixture.commit("main local");
+    fs::create_dir_all(fixture.path().join("target")).expect("target dir");
+    fixture.write("target/artifact.bin", "keep-artifact");
+    fixture.write(".env", "LOCAL_SECRET=1\n");
+
+    let branch = gitrust_core::navigation::Reference {
+        name: Arc::from(b"refs/heads/topic".as_slice()),
+        label: "topic".into(),
+        commit: onto.as_str().to_owned(),
+        upstream: None,
+        divergence: None,
+        remote: false,
+        current: false,
+        occupied: false,
+    };
+    assert_eq!(
+        run(&engine, &repo, RemoteAction::RebaseLocal(branch)),
+        RemoteNotice::Integrated
+    );
+    assert_eq!(fixture.oid("HEAD^"), onto);
+    assert_eq!(
+        fs::read(fixture.path().join("target/artifact.bin")).expect("target preserved"),
+        b"keep-artifact"
+    );
+    assert_eq!(
+        fs::read(fixture.path().join(".env")).expect(".env preserved"),
+        b"LOCAL_SECRET=1\n"
+    );
+
+    let Some(server) = Server::start() else {
+        return;
+    };
+    add(&engine, &repo, "origin", server.url("public"));
+    run(
+        &engine,
+        &repo,
+        RemoteAction::Upstream("origin".into(), "main".into()),
+    );
+    let (_ours, theirs) = diverge(&fixture, &server, false);
+    assert_eq!(
+        run(&engine, &repo, pull(Integration::Rebase, server.auth())),
+        RemoteNotice::Integrated
+    );
+    assert_eq!(fixture.oid("HEAD^"), theirs);
+    assert_eq!(
+        fs::read(fixture.path().join("target/artifact.bin")).expect("target kept after pull"),
+        b"keep-artifact"
+    );
+    assert_eq!(
+        fs::read(fixture.path().join(".env")).expect(".env kept after pull"),
+        b"LOCAL_SECRET=1\n"
+    );
+}
+
+#[test]
+fn rebase_refuses_to_overwrite_colliding_ignored_file() {
+    let (fixture, engine, repo) = setup();
+    fixture.write(".gitignore", "*.env\n");
+    fixture.commit("ignore env");
+    fixture.git(["switch", "-c", "topic"]);
+    fixture.write("secret.env", "tracked-in-topic\n");
+    fixture.git(["add", "-f", "--", "secret.env"]);
+    let onto = fixture.commit("add tracked secret.env");
+    fixture.git(["switch", "main"]);
+    fixture.write("main_only", "local\n");
+    let before = fixture.commit("main commit");
+    fixture.write("secret.env", "local-ignored-secret\n");
+
+    let branch = gitrust_core::navigation::Reference {
+        name: Arc::from(b"refs/heads/topic".as_slice()),
+        label: "topic".into(),
+        commit: onto.as_str().to_owned(),
+        upstream: None,
+        divergence: None,
+        remote: false,
+        current: false,
+        occupied: false,
+    };
+    assert!(matches!(
+        execute(
+            &engine,
+            &repo,
+            request(&engine, &repo, RemoteAction::RebaseLocal(branch))
+        ),
+        Err(GitError::MergeDirty)
+    ));
+    assert_eq!(fixture.oid("HEAD"), before);
+    assert_eq!(
+        fs::read(fixture.path().join("secret.env")).expect("ignored file preserved"),
+        b"local-ignored-secret\n"
+    );
+}
+
+#[test]
+fn rebase_batch_signature_check_handles_many_commits() {
+    let (fixture, engine, repo) = setup();
+    fixture.git(["switch", "-c", "topic"]);
+    fixture.write("topic", "onto\n");
+    let onto = fixture.commit("topic base");
+    fixture.git(["switch", "main"]);
+    for index in 0..60 {
+        fixture.write("counter", format!("{index}\n"));
+        fixture.commit(&format!("commit {index}"));
+    }
+    let branch = gitrust_core::navigation::Reference {
+        name: Arc::from(b"refs/heads/topic".as_slice()),
+        label: "topic".into(),
+        commit: onto.as_str().to_owned(),
+        upstream: None,
+        divergence: None,
+        remote: false,
+        current: false,
+        occupied: false,
+    };
+    assert_eq!(
+        run(&engine, &repo, RemoteAction::RebaseLocal(branch)),
+        RemoteNotice::Integrated
+    );
+    assert_eq!(
+        fs::read(fixture.path().join("counter")).expect("replayed counter"),
+        b"59\n"
+    );
+    assert!(fixture.path().join("topic").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_snapshot_and_push_preserve_non_utf8_branch_names() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let (fixture, engine, repo) = setup();
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let raw_branch = b"feature-\xff";
+    let branch_os = OsStr::from_bytes(raw_branch);
+    let output = fixture_command(fixture.path())
+        .arg("switch")
+        .arg("-c")
+        .arg(branch_os)
+        .output()
+        .expect("create non-utf8 branch");
+    assert!(output.status.success(), "{output:?}");
+
+    add(&engine, &repo, "origin", server.url("public"));
+    let snap = snapshot(&engine, &repo);
+    assert_eq!(snap.current_bytes.as_deref(), Some(raw_branch.as_slice()));
+    assert!(snap.current.is_some());
+
+    assert_eq!(
+        run(
+            &engine,
+            &repo,
+            RemoteAction::Upstream("origin".into(), "main".into())
+        ),
+        RemoteNotice::Updated
+    );
+    let snap = snapshot(&engine, &repo);
+    assert_eq!(snap.upstream, Some(("origin".into(), "main".into())));
+    assert_eq!(
+        run(&engine, &repo, push("origin", "main", false, server.auth())),
+        RemoteNotice::Pushed
+    );
+}
