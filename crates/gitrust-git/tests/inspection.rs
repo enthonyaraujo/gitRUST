@@ -2016,6 +2016,141 @@ mod writes {
         };
         assert_eq!(info.safety.skipped_hooks, 0);
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Exercise normal undo, root undo, stale CAS, and merge rejection.
+    fn undo_last_commit_soft_resets_normal_and_root_commits_and_rejects_stale_or_merge() {
+        let f = Fixture::new(&[]);
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+
+        f.write("root.txt", b"root content\n");
+        write(
+            &e,
+            &r,
+            MutationAction::Stage(vec![key(ChangeSide::Untracked, "root.txt")]),
+        )
+        .expect("stage root");
+        write(
+            &e,
+            &r,
+            MutationAction::Commit(CommitDraft {
+                title: "Initial title".into(),
+                description: "Initial body".into(),
+                author: author(),
+                ..CommitDraft::default()
+            }),
+        )
+        .expect("root commit");
+        let root_oid = f.oid("HEAD");
+
+        f.write("second.txt", b"second content\n");
+        write(
+            &e,
+            &r,
+            MutationAction::Stage(vec![key(ChangeSide::Untracked, "second.txt")]),
+        )
+        .expect("stage second");
+        write(
+            &e,
+            &r,
+            MutationAction::Commit(CommitDraft {
+                title: "Second title".into(),
+                description: "Second body".into(),
+                author: author(),
+                ..CommitDraft::default()
+            }),
+        )
+        .expect("second commit");
+        let second_oid = f.oid("HEAD");
+        f.write("keep.txt", b"untouched\n");
+
+        // Stale expected_head fails closed.
+        assert!(matches!(
+            write(
+                &e,
+                &r,
+                MutationAction::UndoLastCommit {
+                    expected_head: root_oid.clone(),
+                },
+            ),
+            Err(GitError::StaleSnapshot)
+        ));
+        assert_eq!(f.oid("HEAD"), second_oid);
+
+        // Undo second commit moves HEAD back to root_oid, keeps second.txt staged and keep.txt intact.
+        let undone = write(
+            &e,
+            &r,
+            MutationAction::UndoLastCommit {
+                expected_head: second_oid,
+            },
+        )
+        .expect("undo second commit");
+        assert!(matches!(
+            undone,
+            TaskValue::UndoneCommit { ref title, ref description }
+                if title == "Second title" && description == "Second body"
+        ));
+        assert_eq!(f.oid("HEAD"), root_oid);
+        assert_eq!(
+            fs::read(f.path().join("keep.txt")).expect("keep"),
+            b"untouched\n"
+        );
+        let st = status(&e, &r, false);
+        assert!(st.entries.iter().any(|entry| {
+            entry.path.as_bytes() == b"second.txt" && entry.index == Some(FileChange::Added)
+        }));
+
+        // Undo root commit leaves branch unborn with all files staged.
+        let undone_root = write(
+            &e,
+            &r,
+            MutationAction::UndoLastCommit {
+                expected_head: root_oid,
+            },
+        )
+        .expect("undo root commit");
+        assert!(matches!(
+            undone_root,
+            TaskValue::UndoneCommit { ref title, ref description }
+                if title == "Initial title" && description == "Initial body"
+        ));
+        let TaskValue::Info(info) = inspect(&e, &r, Inspection::Info) else {
+            panic!("expected info");
+        };
+        assert!(matches!(info.head, HeadState::Unborn(_)));
+        let st = status(&e, &r, false);
+        assert!(st.entries.iter().any(|entry| {
+            entry.path.as_bytes() == b"root.txt" && entry.index == Some(FileChange::Added)
+        }));
+
+        // Merge commits cannot be undone via UndoLastCommit.
+        let mf = Fixture::new(&[]);
+        mf.write("base", "base\n");
+        mf.commit("base");
+        mf.git(["switch", "-c", "topic"]);
+        mf.write("topic", "topic\n");
+        mf.commit("topic");
+        mf.git(["switch", "main"]);
+        mf.write("main", "main\n");
+        mf.commit("main");
+        mf.git(["merge", "--no-ff", "topic", "-m", "merge topic"]);
+        let mr = trust(&e, mf.path());
+        let merge_oid = mf.oid("HEAD");
+        assert!(matches!(
+            write(
+                &e,
+                &mr,
+                MutationAction::UndoLastCommit {
+                    expected_head: merge_oid,
+                },
+            ),
+            Err(GitError::UnsupportedRepositoryFeature(
+                "undoing a merge commit"
+            ))
+        ));
+    }
 }
 
 #[path = "support/navigation.rs"]

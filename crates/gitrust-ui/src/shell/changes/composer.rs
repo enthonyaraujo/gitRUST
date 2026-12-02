@@ -3,7 +3,7 @@ use egui::{
     TextEdit, TextFormat, Ui, vec2,
 };
 use gitrust_core::{
-    changes::ChangesCommand,
+    changes::{ChangesCommand, ChangesView},
     workspaces::{Checkout, Workspace},
 };
 
@@ -65,6 +65,7 @@ impl ChangesUi {
         &mut self,
         ui: &mut Ui,
         workspace: &Workspace,
+        view: &ChangesView,
         l: Language,
         p: Palette,
         enabled: bool,
@@ -80,6 +81,43 @@ impl ChangesUi {
             && workspace
                 .changes
                 .is_none_or(|counts| counts.conflicted == 0);
+        let mut undo_clicked = None;
+        if let Some(last) = view.last_commit.as_ref().filter(|commit| commit.can_undo) {
+            Panel::bottom("undo-last-commit")
+                .exact_size(30.0)
+                .frame(c::panel(p.surface, 1))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let undo_label = l.local("Undo", "Desfazer");
+                        let button_w = 72.0;
+                        let label_w = (ui.available_width() - button_w - 8.0).max(24.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(label_w, 22.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "{}: {}",
+                                            l.local("Committed", "Commitado"),
+                                            last.subject
+                                        ))
+                                        .small()
+                                        .color(p.muted),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&last.subject);
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add_enabled(enabled, Button::new(undo_label)).clicked() {
+                                undo_clicked = Some(last.clone());
+                            }
+                        });
+                    });
+                });
+        }
         let commit = Panel::bottom("commit-submission")
             .exact_size(33.0)
             .frame(c::panel(p.surface, 1))
@@ -92,6 +130,15 @@ impl ChangesUi {
             .show(ui, |ui| {
                 ui.add_enabled_ui(enabled, |ui| self.composer_fields(ui, l, p));
             });
+        if let Some(last) = undo_clicked {
+            if last.pushed || !view.rows.is_empty() {
+                self.undo_confirmation = Some((view.version, last));
+                return None;
+            }
+            return Some(ChangesCommand::UndoCommit {
+                expected_head: last.id,
+            });
+        }
         if commit && self.draft.amend {
             self.amend_confirmation = self.seen_version;
             return None;

@@ -247,8 +247,10 @@ impl Coordinator {
         self.view.activity = Activity::Idle;
         if let Ok(TaskValue::WorkspaceNavigation(summary)) = outcome {
             let (navigation, remotes) = *summary;
+            let head_commit = navigation.head_commit.clone();
             self.update_summary(navigation);
             self.update_remotes(remotes);
+            self.set_head_commit(head_commit);
             self.sync_github_workspace();
             self.finish_github_clone();
             return;

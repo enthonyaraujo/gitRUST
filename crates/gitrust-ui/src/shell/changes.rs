@@ -10,7 +10,7 @@ use egui::{Id, Panel, RichText, ScrollArea, TextEdit, Ui};
 use gitrust_core::{
     changes::{
         ChangeKey, ChangeSide, ChangedPath, ChangesCommand, ChangesIntent, ChangesNotice,
-        ChangesView, CommitDraft, CommitSigning, DiscardReview, PatchSelection,
+        ChangesView, CommitDraft, CommitSigning, DiscardReview, LastCommitSummary, PatchSelection,
     },
     workspaces::{Checkout, Workspace},
 };
@@ -62,10 +62,12 @@ pub(super) struct ChangesUi {
     partial: BTreeSet<PatchSelection>,
     draft: CommitDraft,
     prefill: Option<Arc<CommitDraft>>,
+    restored_message: Option<Arc<(String, String)>>,
     seen_version: Option<u64>,
     author_dialog: bool,
     coauthor: Option<composer::Coauthor>,
     amend_confirmation: Option<u64>,
+    undo_confirmation: Option<(u64, LastCommitSummary)>,
     submitted: bool,
 }
 
@@ -116,7 +118,7 @@ impl ChangesUi {
                         .inner;
                 }
                 Pane::Commit => {
-                    command = self.composer(ui, workspace, l, p, enabled);
+                    command = self.composer(ui, workspace, view, l, p, enabled);
                 }
             }
         } else {
@@ -124,13 +126,23 @@ impl ChangesUi {
                 layout.tabs(ui, l, p);
                 let height = ui.available_height();
                 let max = (height * 0.5).clamp(105.0, 290.0);
+                let has_undo = view
+                    .last_commit
+                    .as_ref()
+                    .is_some_and(|commit| commit.can_undo);
+                let min_composer = if has_undo { 132.0 } else { 98.0 };
+                let default_composer = if has_undo {
+                    (height * 0.36).clamp(138.0, 218.0).min(max)
+                } else {
+                    (height * 0.32).clamp(105.0, 184.0).min(max)
+                };
                 Panel::bottom("changes-composer")
-                    .default_size((height * 0.32).clamp(105.0, 184.0).min(max))
+                    .default_size(default_composer)
                     .resizable(true)
-                    .size_range(98.0..=max)
+                    .size_range(min_composer..=max)
                     .frame(c::panel(p.surface, 4))
                     .show(ui, |ui| {
-                        command = self.composer(ui, workspace, l, p, enabled);
+                        command = self.composer(ui, workspace, view, l, p, enabled);
                     });
                 command = ui
                     .add_enabled_ui(enabled, |ui| self.files(ui, view, l, p))
@@ -148,20 +160,9 @@ impl ChangesUi {
                 }
             });
         }
-        if let Some(review) = &view.discard {
-            command = discard_dialog(ui, review, enabled, l, p).or(command);
-        }
-        if self.author_dialog {
-            command = self
-                .show_author(ui, workspace, layout.github_profile, l, p)
-                .or(command);
-        }
-        if self.coauthor.is_some() {
-            self.show_coauthor(ui, l, p);
-        }
-        if self.amend_confirmation == Some(view.version) {
-            command = self.confirm_amend(ui, enabled, l, p).or(command);
-        }
+        command = self
+            .show_modals(ui, workspace, view, enabled, layout.github_profile, l, p)
+            .or(command);
         let mut command = command.or(action.filter(|_| enabled))?;
         if let ChangesCommand::Commit(draft) = &mut command {
             if let Some(profile) = layout.github_profile {
@@ -178,6 +179,44 @@ impl ChangesUi {
             version: view.version,
             command,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_modals(
+        &mut self,
+        ui: &Ui,
+        workspace: &Workspace,
+        view: &ChangesView,
+        enabled: bool,
+        github_profile: Option<&gitrust_core::github::Profile>,
+        l: Language,
+        p: Palette,
+    ) -> Option<ChangesCommand> {
+        let mut command = None;
+        if let Some(review) = &view.discard {
+            command = discard_dialog(ui, review, enabled, l, p).or(command);
+        }
+        if self.author_dialog {
+            command = self
+                .show_author(ui, workspace, github_profile, l, p)
+                .or(command);
+        }
+        if self.coauthor.is_some() {
+            self.show_coauthor(ui, l, p);
+        }
+        if self.amend_confirmation == Some(view.version) {
+            command = self.confirm_amend(ui, enabled, l, p).or(command);
+        }
+        if self
+            .undo_confirmation
+            .as_ref()
+            .is_some_and(|(version, _)| *version == view.version)
+        {
+            command = self
+                .confirm_undo(ui, !view.rows.is_empty(), enabled, l, p)
+                .or(command);
+        }
+        command
     }
 
     pub(super) fn focus(&mut self, summary: bool) {
@@ -245,9 +284,21 @@ impl ChangesUi {
                 self.draft.author.email.clone_from(&draft.author.email);
             }
         }
+        if let Some(restored) = &view.restored_message
+            && self
+                .restored_message
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(old, restored))
+        {
+            self.restored_message = Some(restored.clone());
+            self.draft.title.clone_from(&restored.0);
+            self.draft.description.clone_from(&restored.1);
+            self.draft.amend = false;
+        }
         if !view.busy && self.seen_version != Some(view.version) {
             self.seen_version = Some(view.version);
             self.amend_confirmation = None;
+            self.undo_confirmation = None;
             self.partial.clear();
             if self.submitted && view.notice == Some(ChangesNotice::Committed) {
                 self.submitted = false;
@@ -794,6 +845,61 @@ impl ChangesUi {
             .0
             .then(|| ChangesCommand::Commit(self.make_draft()))
     }
+
+    fn confirm_undo(
+        &mut self,
+        ui: &Ui,
+        dirty: bool,
+        enabled: bool,
+        l: Language,
+        p: Palette,
+    ) -> Option<ChangesCommand> {
+        let (_, summary) = self.undo_confirmation.clone()?;
+        let modal = c::modal(
+            ui,
+            "undo-last-commit-confirm",
+            p,
+            l.local("Confirm undo commit", "Confirmar desfazer commit"),
+            |ui| {
+                ui.strong(&summary.subject);
+                if summary.pushed {
+                    ui.colored_label(
+                        p.warning,
+                        l.local(
+                            "This commit has already been pushed to the remote branch. Undoing it rewrites local history and will require a force push.",
+                            "Este commit já foi enviado para a branch remota. Desfazê-lo reescreve o histórico local e exigirá force push.",
+                        ),
+                    );
+                }
+                if dirty {
+                    ui.label(l.local(
+                        "You have uncommitted changes. The undone commit's changes will be combined into the staging area alongside your current edits.",
+                        "Você tem alterações não commitadas. As alterações do commit desfeito serão combinadas no index junto às suas edições atuais.",
+                    ));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    let cancel = ui.button(l.text(Text::Cancel));
+                    if ui.memory(|memory| memory.focused().is_none()) {
+                        cancel.request_focus();
+                    }
+                    let confirm = ui
+                        .add_enabled_ui(enabled, |ui| {
+                            c::primary(ui, l.local("Undo commit", "Desfazer commit"), p)
+                        })
+                        .inner
+                        .clicked();
+                    (confirm, cancel.clicked())
+                })
+                .inner
+            },
+        );
+        if modal.inner.0 || modal.inner.1 || modal.should_close() {
+            self.undo_confirmation = None;
+        }
+        modal.inner.0.then_some(ChangesCommand::UndoCommit {
+            expected_head: summary.id,
+        })
+    }
 }
 
 fn fill_missing_author(
@@ -926,6 +1032,7 @@ pub(super) fn notice(view: &ChangesView, l: Language) -> Option<(bool, &str)> {
     Some(match view.notice? {
         ChangesNotice::Updated => (true, l.local("Changes updated.", "Alterações atualizadas.")),
         ChangesNotice::Committed => (true, l.local("Commit created.", "Commit criado.")),
+        ChangesNotice::Undone => (true, l.local("Last commit undone.", "Último commit desfeito.")),
         ChangesNotice::Stale => (false, l.local("Repository changed. Review the refreshed changes and retry.", "O repositório mudou. Revise as alterações atualizadas e tente novamente.")),
         ChangesNotice::AuthorRequired => (false, l.local("Enter a valid name and email under Author and signing.", "Informe nome e e-mail válidos em Autoria e assinatura.")),
         ChangesNotice::SigningFailed => (false, l.local("Signing failed or was required. Verify the authorized signer and key.", "A assinatura falhou ou era obrigatória. Verifique o assinador autorizado e a chave.")),

@@ -211,22 +211,7 @@ impl Runner<'_> {
                     &actual.entries,
                     std::iter::once(patch.key().path.as_path()),
                 )?;
-                path_operands(patch.key(), &rows)?;
-                if self.preview(repo, patch.key(), width)? != **patch {
-                    return Err(GitError::StaleSnapshot);
-                }
-                let subset = patch.subset(selection)?;
-                for check in [true, false] {
-                    let mut spec = GitCommandSpec::new(Builtin::Apply).args([
-                        "--cached",
-                        "--unidiff-zero",
-                        "--whitespace=nowarn",
-                    ]);
-                    if check {
-                        spec = spec.arg("--check");
-                    }
-                    self.run_index(cwd, &edit, spec.args(["--", "-"]), &subset)?;
-                }
+                self.apply_partial(repo, cwd, &edit, &rows, patch, selection, width)?;
             }
             MutationAction::Discard(patches) => {
                 check_submodule_targets(
@@ -242,10 +227,45 @@ impl Runner<'_> {
                 let id = self.commit(repo, &edit, &head, &rows, width, draft)?;
                 return Ok(TaskValue::Changed(Some(id)));
             }
+            MutationAction::UndoLastCommit { expected_head } => {
+                let (title, description) =
+                    self.undo_last_commit(repo, &head, &rows, width, expected_head)?;
+                return Ok(TaskValue::UndoneCommit { title, description });
+            }
         }
         self.control.check()?;
         edit.publish()?;
         Ok(TaskValue::Changed(None))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_partial(
+        &self,
+        repo: &TrustedRepository,
+        cwd: &Path,
+        edit: &IndexEdit,
+        rows: &[ChangedPath],
+        patch: &ChangePatch,
+        selection: &[gitrust_core::changes::PatchSelection],
+        width: usize,
+    ) -> Result<(), GitError> {
+        path_operands(patch.key(), rows)?;
+        if self.preview(repo, patch.key(), width)? != *patch {
+            return Err(GitError::StaleSnapshot);
+        }
+        let subset = patch.subset(selection)?;
+        for check in [true, false] {
+            let mut spec = GitCommandSpec::new(Builtin::Apply).args([
+                "--cached",
+                "--unidiff-zero",
+                "--whitespace=nowarn",
+            ]);
+            if check {
+                spec = spec.arg("--check");
+            }
+            self.run_index(cwd, edit, spec.args(["--", "-"]), &subset)?;
+        }
+        Ok(())
     }
 
     fn run_index(
@@ -538,6 +558,99 @@ impl Runner<'_> {
             false,
         )?;
         Ok(id)
+    }
+
+    fn undo_last_commit(
+        &self,
+        repo: &TrustedRepository,
+        head: &HeadState,
+        rows: &[ChangedPath],
+        width: usize,
+        expected_head: &ObjectId,
+    ) -> Result<(String, String), GitError> {
+        if rows.iter().any(|row| row.key.side == ChangeSide::Conflict) {
+            return Err(GitError::UnsupportedRepositoryFeature(
+                "unresolved conflict",
+            ));
+        }
+        for name in [
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "rebase-apply",
+            "rebase-merge",
+            "sequencer",
+        ] {
+            match fs::symlink_metadata(repo.repository().git_dir().join(name)) {
+                Ok(_) => {
+                    return Err(GitError::UnsupportedRepositoryFeature(
+                        "operation in progress",
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(GitError::io(error)),
+            }
+        }
+        let HeadState::Attached(reference, current_id) = head else {
+            return Err(GitError::UnsupportedRepositoryFeature(
+                "undo requires an attached branch commit",
+            ));
+        };
+        if current_id != expected_head {
+            return Err(GitError::StaleSnapshot);
+        }
+        if !reference.as_bytes().starts_with(b"refs/heads/") {
+            return Err(GitError::InvalidReference);
+        }
+        let cwd = repo.repository().location();
+        let (commit, _) = self.read_commit(cwd, current_id.clone())?;
+        if commit.parents.len() > 1 {
+            return Err(GitError::UnsupportedRepositoryFeature(
+                "undoing a merge commit",
+            ));
+        }
+        let message = String::from_utf8_lossy(&commit.message);
+        let (title, body) = message.split_once('\n').unwrap_or((&message, ""));
+        let title = title.to_owned();
+        let description = body
+            .strip_prefix('\n')
+            .unwrap_or(body)
+            .trim_end_matches('\n')
+            .to_owned();
+        repo.validate_reflogs(self.control)?;
+        if self.head(repo, width)? != *head {
+            return Err(GitError::StaleSnapshot);
+        }
+        self.control.check()?;
+        let spec = if let Some(parent) = commit.parents.first() {
+            GitCommandSpec::new(Builtin::UpdateRef)
+                .args(["--no-deref", "-m", "undo commit from gitRUST", "--"])
+                .arg(path_from_bytes(reference.as_bytes())?.into_os_string())
+                .args([parent.as_str(), current_id.as_str()])
+        } else {
+            GitCommandSpec::new(Builtin::UpdateRef)
+                .args([
+                    "--no-deref",
+                    "-d",
+                    "-m",
+                    "undo initial commit from gitRUST",
+                    "--",
+                ])
+                .arg(path_from_bytes(reference.as_bytes())?.into_os_string())
+                .arg(current_id.as_str())
+        };
+        checked(
+            self.run_policy(
+                Some(cwd),
+                spec,
+                &[],
+                self.limits,
+                process::Policy::Local,
+                &["-c".into(), "maintenance.auto=false".into()],
+            )?,
+            false,
+        )?;
+        Ok((title, description))
     }
 }
 

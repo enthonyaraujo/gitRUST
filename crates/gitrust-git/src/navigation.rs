@@ -103,6 +103,17 @@ pub enum MergeState {
     Other,
 }
 
+/// Summary of the current HEAD commit on an attached branch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HeadCommitSummary {
+    /// Full object ID of HEAD.
+    pub id: ObjectId,
+    /// First-line commit subject.
+    pub subject: String,
+    /// Number of parent commits (0 for root commit, >1 for merge commit).
+    pub parents: usize,
+}
+
 /// State for the branch selector and merge controls.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NavigationSnapshot {
@@ -112,6 +123,8 @@ pub struct NavigationSnapshot {
     pub merge: MergeState,
     /// Local commit identity, if configured.
     pub author: CommitAuthor,
+    /// Current HEAD commit summary when attached to a born branch.
+    pub head_commit: Option<HeadCommitSummary>,
 }
 
 /// Outcome after Git has returned.
@@ -287,10 +300,22 @@ impl Runner<'_> {
             MergeState::None
         };
         let (draft, _) = self.draft(repo, width, false)?;
+        let head_commit = match &refs.head {
+            HeadState::Attached(_, id) => self
+                .read_commit(repo.repository().location(), id.clone())
+                .ok()
+                .map(|(commit, _)| HeadCommitSummary {
+                    id: id.clone(),
+                    subject: String::from_utf8_lossy(&commit.subject).into_owned(),
+                    parents: commit.parents.len(),
+                }),
+            HeadState::Unborn(_) | HeadState::Detached(_) => None,
+        };
         Ok(NavigationSnapshot {
             refs,
             merge,
             author: draft.author,
+            head_commit,
         })
     }
 

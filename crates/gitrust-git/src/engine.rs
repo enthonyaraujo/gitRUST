@@ -24,8 +24,8 @@ use std::{
 pub use remote_ops::{RebaseProof, RemoteRequest, RemoteResult, RemoteSnapshot};
 
 pub use navigation::{
-    AbortProof, BranchSource, CommitDetails, CommitFile, MergeState, NavigationOutcome,
-    NavigationResult, NavigationSnapshot, RefMutation, RefTip,
+    AbortProof, BranchSource, CommitDetails, CommitFile, HeadCommitSummary, MergeState,
+    NavigationOutcome, NavigationResult, NavigationSnapshot, RefMutation, RefTip,
 };
 
 use crate::{
@@ -111,6 +111,13 @@ pub enum TaskValue {
     CommitDraft(gitrust_core::changes::CommitDraft, Option<ObjectId>),
     /// A local mutation completed. A commit includes its object ID.
     Changed(Option<ObjectId>),
+    /// Latest commit was undone softly; returns its restored `(title, description)`.
+    UndoneCommit {
+        /// Restored commit summary line.
+        title: String,
+        /// Restored commit description body.
+        description: String,
+    },
     /// History page.
     History(History),
     /// Branches and merge state.
@@ -510,6 +517,7 @@ fn worker_loop(scheduler: &Scheduler, executable: &GitExecutable, options: Engin
                 value,
                 TaskValue::Provisioned(_)
                     | TaskValue::Changed(_)
+                    | TaskValue::UndoneCommit { .. }
                     | TaskValue::NavigationResult(_)
                     | TaskValue::RemoteResult(_)
             ) {

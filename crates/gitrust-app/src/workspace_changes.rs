@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use gitrust_core::{
-    changes::{ChangesCommand, ChangesIntent, ChangesNotice, ChangesView, DiscardReview},
+    changes::{
+        ChangesCommand, ChangesIntent, ChangesNotice, ChangesView, DiscardReview, LastCommitSummary,
+    },
+    navigation::Merge,
     workspaces::Activity,
 };
 use gitrust_git::{
@@ -20,6 +23,8 @@ pub(super) struct ChangesState {
     pub(super) status: Option<Arc<RepositoryStatus>>,
     patch: Option<Arc<ChangePatch>>,
     review: Option<(u64, Vec<ChangePatch>)>,
+    restored_message: Option<Arc<(String, String)>>,
+    head_commit: Option<gitrust_git::HeadCommitSummary>,
     result: Option<ChangesNotice>,
 }
 
@@ -28,6 +33,8 @@ impl Coordinator {
         if switched {
             self.changes.result = None;
             self.changes.amend_head = None;
+            self.changes.restored_message = None;
+            self.changes.head_commit = None;
             self.changes.identity = self.changes.identity.wrapping_add(1);
         }
         self.changes.version = self.changes.version.wrapping_add(1);
@@ -46,15 +53,58 @@ impl Coordinator {
                 .filter(|_| !switched)
                 .and_then(|view| view.notice)
         });
+        let restored_message = self.changes.restored_message.take().or_else(|| {
+            self.view
+                .changes
+                .as_ref()
+                .filter(|_| !switched)
+                .and_then(|view| view.restored_message.clone())
+        });
         self.view.changes = self.changes.status.as_ref().and_then(|status| {
             let rows = shared_rows.or_else(|| change_rows(status).ok().map(Into::into))?;
             Some(ChangesView {
                 identity: self.changes.identity,
                 version: self.changes.version,
                 rows,
+                restored_message,
                 notice,
                 ..ChangesView::default()
             })
+        });
+        self.sync_last_commit();
+    }
+
+    pub(super) fn set_head_commit(&mut self, head_commit: Option<gitrust_git::HeadCommitSummary>) {
+        self.changes.head_commit = head_commit;
+        self.sync_last_commit();
+    }
+
+    pub(super) fn sync_last_commit(&mut self) {
+        let Some(view) = &mut self.view.changes else {
+            return;
+        };
+        let Some(head) = &self.changes.head_commit else {
+            view.last_commit = None;
+            return;
+        };
+        let active = self.view.active.as_ref();
+        let nav = self.view.navigation.as_ref();
+        let remotes = self.view.remotes.as_ref();
+        let has_lfs = active.is_some_and(|w| w.safety.has_lfs);
+        let has_conflicts = view
+            .rows
+            .iter()
+            .any(|row| row.key.side == gitrust_core::changes::ChangeSide::Conflict);
+        let merge_idle = nav.is_none_or(|n| n.merge == Merge::None);
+        let rebase_idle = remotes.is_none_or(|r| !r.rebase.in_progress());
+        let pushed = remotes.is_some_and(|r| {
+            r.upstream.is_some() && r.ahead_behind.is_some_and(|(ahead, _)| ahead == 0)
+        });
+        view.last_commit = Some(LastCommitSummary {
+            id: head.id.as_str().to_owned(),
+            subject: head.subject.clone(),
+            can_undo: head.parents <= 1 && merge_idle && rebase_idle && !has_conflicts && !has_lfs,
+            pushed,
         });
     }
 
@@ -104,44 +154,17 @@ impl Coordinator {
                 return self
                     .read_changes(Request::Inspect(trust, Inspection::CommitDraft { amend }));
             }
-            ChangesCommand::Stage(keys) => MutationAction::Stage(keys),
-            ChangesCommand::Unstage(keys) => MutationAction::Unstage(keys),
-            ChangesCommand::Partial(key, selection) => {
-                let Some(patch) = self
-                    .changes
-                    .patch
-                    .as_ref()
-                    .filter(|patch| *patch.key() == key)
-                else {
-                    view.notice = Some(ChangesNotice::Stale);
-                    return;
-                };
-                MutationAction::Partial {
-                    patch: patch.clone(),
-                    selection,
-                }
-            }
-            ChangesCommand::Discard(id) => {
-                let Some((_, patches)) =
-                    self.changes.review.take().filter(|(shown, _)| *shown == id)
-                else {
-                    view.notice = Some(ChangesNotice::Stale);
-                    return;
-                };
-                view.discard = None;
-                MutationAction::Discard(patches)
-            }
-            ChangesCommand::Commit(draft) => {
-                if draft.amend
-                    && (self.changes.amend_head.is_none()
-                        || self.changes.amend_head != status.branch.oid)
-                {
-                    view.notice = Some(ChangesNotice::Stale);
+            command => match prepare_changes_write(&mut self.changes, command, &status) {
+                Ok(write) => write,
+                Err(notice) => {
+                    view.notice = Some(notice);
                     return;
                 }
-                MutationAction::Commit(draft)
-            }
+            },
         };
+        if matches!(write, MutationAction::Discard(_)) {
+            view.discard = None;
+        }
         let request = Request::Mutate(
             trust.clone(),
             Box::new(Mutation {
@@ -173,6 +196,10 @@ impl Coordinator {
             self.changes.result = Some(match result {
                 Ok(TaskValue::Changed(Some(_))) => ChangesNotice::Committed,
                 Ok(TaskValue::Changed(None)) => ChangesNotice::Updated,
+                Ok(TaskValue::UndoneCommit { title, description }) => {
+                    self.changes.restored_message = Some(Arc::new((title, description)));
+                    ChangesNotice::Undone
+                }
                 Err(ref error) => failure(error),
                 Ok(_) => ChangesNotice::Failed,
             });
@@ -208,6 +235,47 @@ impl Coordinator {
             Err(error) => view.notice = Some(failure(&error)),
             Ok(_) => view.notice = Some(ChangesNotice::Failed),
         }
+    }
+}
+
+fn prepare_changes_write(
+    state: &mut ChangesState,
+    command: ChangesCommand,
+    status: &RepositoryStatus,
+) -> Result<MutationAction, ChangesNotice> {
+    match command {
+        ChangesCommand::Stage(keys) => Ok(MutationAction::Stage(keys)),
+        ChangesCommand::Unstage(keys) => Ok(MutationAction::Unstage(keys)),
+        ChangesCommand::Partial(key, selection) => {
+            let Some(patch) = state.patch.as_ref().filter(|patch| *patch.key() == key) else {
+                return Err(ChangesNotice::Stale);
+            };
+            Ok(MutationAction::Partial {
+                patch: patch.clone(),
+                selection,
+            })
+        }
+        ChangesCommand::Discard(id) => {
+            let Some((_, patches)) = state.review.take().filter(|(shown, _)| *shown == id) else {
+                return Err(ChangesNotice::Stale);
+            };
+            Ok(MutationAction::Discard(patches))
+        }
+        ChangesCommand::Commit(draft) => {
+            if draft.amend && (state.amend_head.is_none() || state.amend_head != status.branch.oid)
+            {
+                return Err(ChangesNotice::Stale);
+            }
+            Ok(MutationAction::Commit(draft))
+        }
+        ChangesCommand::UndoCommit { expected_head } => {
+            let expected_head = ObjectId::new(&expected_head).map_err(|_| ChangesNotice::Stale)?;
+            if status.branch.oid.as_ref() != Some(&expected_head) {
+                return Err(ChangesNotice::Stale);
+            }
+            Ok(MutationAction::UndoLastCommit { expected_head })
+        }
+        _ => Err(ChangesNotice::Unsupported),
     }
 }
 

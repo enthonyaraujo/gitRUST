@@ -18,8 +18,8 @@ pub use creation::{CloneRepository, CloneSource, CreateRepository};
 pub use diff::{DiffFile, DiffHunk, DiffLine, DiffLineKind, RepositoryDiff};
 pub use engine::{
     AbortProof, BranchSource, CommitDetails, CommitFile, EngineOptions, GitEngine, GitTask,
-    GitTaskId, GitTaskState, MergeState, NavigationOutcome, NavigationResult, NavigationSnapshot,
-    RefMutation, RefTip, TaskReport, TaskValue,
+    GitTaskId, GitTaskState, HeadCommitSummary, MergeState, NavigationOutcome, NavigationResult,
+    NavigationSnapshot, RefMutation, RefTip, TaskReport, TaskValue,
 };
 pub use engine::{RebaseProof, RemoteRequest, RemoteResult, RemoteSnapshot};
 pub use executable::{GitExecutable, GitVersion};

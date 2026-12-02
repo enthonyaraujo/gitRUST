@@ -385,6 +385,11 @@ pub enum MutationAction {
     Discard(Vec<ChangePatch>),
     /// Commit the index or rewrite HEAD if explicitly requested.
     Commit(CommitDraft),
+    /// Soft-reset the latest commit on the active branch (`HEAD~1` or unborn on root commit).
+    UndoLastCommit {
+        /// Expected HEAD commit object ID for compare-and-swap protection.
+        expected_head: crate::ObjectId,
+    },
 }
 
 impl fmt::Debug for MutationAction {
@@ -395,6 +400,7 @@ impl fmt::Debug for MutationAction {
             Self::Partial { .. } => "Partial",
             Self::Discard(_) => "Discard",
             Self::Commit(_) => "Commit",
+            Self::UndoLastCommit { .. } => "UndoLastCommit",
             Self::Navigate(_) => "Navigate",
         })
     }
@@ -406,6 +412,7 @@ impl Mutation {
             &self.action,
             MutationAction::Discard(_)
                 | MutationAction::Commit(CommitDraft { amend: true, .. })
+                | MutationAction::UndoLastCommit { .. }
                 | MutationAction::Navigate(_)
         ) {
             OperationSafetyClass::DestructiveWrite

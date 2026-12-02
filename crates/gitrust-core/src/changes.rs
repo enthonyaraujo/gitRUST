@@ -208,6 +208,11 @@ pub enum ChangesCommand {
     LoadAuthor,
     /// Save the specified commit draft.
     Commit(CommitDraft),
+    /// Soft-reset the latest commit on the active branch and restore its message.
+    UndoCommit {
+        /// Expected HEAD commit object ID.
+        expected_head: String,
+    },
 }
 
 /// Non-sensitive terminal feedback.
@@ -217,6 +222,8 @@ pub enum ChangesNotice {
     Updated,
     /// Commit published.
     Committed,
+    /// Latest commit was undone and its changes remain staged.
+    Undone,
     /// The operation used a stale snapshot.
     Stale,
     /// No valid author was supplied.
@@ -227,6 +234,19 @@ pub enum ChangesNotice {
     Unsupported,
     /// Operation did not complete; refresh before retrying.
     Failed,
+}
+
+/// Summary of the latest commit on the active branch for undo controls.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LastCommitSummary {
+    /// Full object ID of HEAD.
+    pub id: String,
+    /// First-line commit summary.
+    pub subject: String,
+    /// Whether undoing this commit is permitted in the current state.
+    pub can_undo: bool,
+    /// Whether this commit appears to have been pushed to the upstream branch.
+    pub pushed: bool,
 }
 
 /// Current active changes workspace projection.
@@ -244,6 +264,10 @@ pub struct ChangesView {
     pub discard: Option<Arc<DiscardReview>>,
     /// Draft prefill from local Git, if requested.
     pub draft: Option<Arc<CommitDraft>>,
+    /// Restored `(title, description)` after undoing the latest commit.
+    pub restored_message: Option<Arc<(String, String)>>,
+    /// Latest commit metadata for the Undo Last Commit bar.
+    pub last_commit: Option<LastCommitSummary>,
     /// Current operation result.
     pub notice: Option<ChangesNotice>,
     /// A request is running for this workspace.
