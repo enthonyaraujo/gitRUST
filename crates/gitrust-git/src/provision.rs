@@ -52,7 +52,7 @@ impl Runner<'_> {
         // Only metadata produced in our private directory is validated here.
         // The returned candidate still requires session authorization.
         let prepared = candidate.authorize_local_metadata();
-        let (_, width, _) = self.prepare(&prepared)?;
+        let width = self.prepare(&prepared)?.width;
         let head = self.head(&prepared, width)?;
         if matches!(operation, Operation::Clone(_)) && !matches!(head, HeadState::Unborn(_)) {
             let command =

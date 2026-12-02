@@ -150,7 +150,13 @@ impl Runner<'_> {
         if let MutationAction::Navigate(operation) = &mutation.action {
             return self.mutate_navigation(repo, &mutation.expected, operation);
         }
-        let (_, width, _) = self.prepare(repo)?;
+        let prepared = self.prepare(repo)?;
+        if prepared.safety.has_lfs {
+            return Err(GitError::UnsupportedRepositoryFeature(
+                "Git LFS mutations are disabled to prevent pointer corruption",
+            ));
+        }
+        let width = prepared.width;
         let cwd = repo
             .repository()
             .worktree()
@@ -180,6 +186,10 @@ impl Runner<'_> {
                 return Err(GitError::InvalidArgument("mutation dispatch"));
             }
             MutationAction::Stage(keys) => {
+                check_submodule_targets(
+                    &actual.entries,
+                    keys.iter().map(|key| key.path.as_path()),
+                )?;
                 let paths = selection_paths(cwd, keys, &rows, false)?;
                 self.run_paths(
                     cwd,
@@ -189,10 +199,18 @@ impl Runner<'_> {
                 )?;
             }
             MutationAction::Unstage(keys) => {
+                check_submodule_targets(
+                    &actual.entries,
+                    keys.iter().map(|key| key.path.as_path()),
+                )?;
                 let paths = selection_paths(cwd, keys, &rows, true)?;
                 self.run_paths(cwd, &edit, unstage_spec(&head), &paths)?;
             }
             MutationAction::Partial { patch, selection } => {
+                check_submodule_targets(
+                    &actual.entries,
+                    std::iter::once(patch.key().path.as_path()),
+                )?;
                 path_operands(patch.key(), &rows)?;
                 if self.preview(repo, patch.key(), width)? != **patch {
                     return Err(GitError::StaleSnapshot);
@@ -211,6 +229,10 @@ impl Runner<'_> {
                 }
             }
             MutationAction::Discard(patches) => {
+                check_submodule_targets(
+                    &actual.entries,
+                    patches.iter().map(|patch| patch.key().path.as_path()),
+                )?;
                 let index_changed = self.discard(repo, &edit, patches, &rows, &head, width)?;
                 if !index_changed {
                     return Ok(TaskValue::Changed(None));
@@ -534,6 +556,33 @@ fn single_patch(raw: &[u8], index: usize, file_count: usize) -> Option<&[u8]> {
     }
     starts.push(raw.len());
     raw.get(*starts.get(index)?..*starts.get(index + 1)?)
+}
+
+fn check_submodule_targets<'a>(
+    entries: &[crate::StatusEntry],
+    targets: impl Iterator<Item = &'a Path>,
+) -> Result<(), GitError> {
+    let submodules: HashSet<&[u8]> = entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.submodule,
+                Some(crate::SubmoduleState::Submodule { .. })
+            )
+        })
+        .map(|entry| entry.path.as_bytes())
+        .collect();
+    if submodules.is_empty() {
+        return Ok(());
+    }
+    for target in targets {
+        if submodules.contains(git_path(target).as_encoded_bytes()) {
+            return Err(GitError::UnsupportedRepositoryFeature(
+                "submodule mutations are not supported yet",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_batch(count: usize) -> Result<(), GitError> {

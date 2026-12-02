@@ -225,10 +225,14 @@ impl ManagerUi {
             .id_salt("repository-workspace")
             .show(ui, |ui| {
                 if let Some(issue) = self.view.issue {
+                    let message = match &self.view.issue_detail {
+                        Some(detail) => format!("{} ({detail})", issue_text(l, issue)),
+                        None => issue_text(l, issue).to_owned(),
+                    };
                     c::notice(
                         ui,
                         l.local("Repository management", "Gerenciamento de repositórios"),
-                        issue_text(l, issue),
+                        &message,
                         if issue == WorkspaceIssue::Cancelled {
                             p.muted
                         } else {
@@ -626,6 +630,8 @@ impl ManagerUi {
         let provisioning = self.navigation.tab != Tab::Overview
             && self.view.destination.is_some()
             && !matches!(self.view.activity, Activity::Idle | Activity::Trust);
+        let safety = workspace.safety;
+        let show_safety = safety.has_lfs || safety.has_submodules || safety.skipped_hooks > 0;
         let show_remote_status = remotes.is_some_and(|view| {
             super::remotes::has_status(view)
                 && !(view.busy && matches!(self.fetch, super::fetch::FetchState::Fetching { .. }))
@@ -634,6 +640,7 @@ impl ManagerUi {
             || provisioning
             || changes_warning.is_some()
             || self.view.issue.is_some()
+            || show_safety
             || navigation.is_some_and(super::navigation::has_status)
             || show_remote_status
         {
@@ -658,8 +665,13 @@ impl ManagerUi {
                             ui.colored_label(p.warning, message);
                         }
                         if let Some(issue) = self.view.issue {
-                            ui.colored_label(p.error, issue_text(l, issue));
+                            let message = match &self.view.issue_detail {
+                                Some(detail) => format!("{} ({detail})", issue_text(l, issue)),
+                                None => issue_text(l, issue).to_owned(),
+                            };
+                            ui.colored_label(p.error, message);
                         }
+                        Self::safety_notices(ui, safety, p, l);
                         if let Some(view) = navigation {
                             self.navigation.status(ui, view, l, p);
                         }
@@ -683,6 +695,52 @@ impl ManagerUi {
                     .dialog(ui, view, self.view.github.workspace_account.is_some(), l, p)
         {
             self.action = Some(action);
+        }
+    }
+
+    fn safety_notices(
+        ui: &mut Ui,
+        safety: gitrust_core::workspaces::RepositorySafety,
+        p: Palette,
+        l: Language,
+    ) {
+        if safety.has_lfs {
+            ui.colored_label(
+                p.warning,
+                l.local(
+                    "Git LFS detected: write operations and pushes are disabled to prevent pointer corruption.",
+                    "Git LFS detectado: gravações e envios estão desabilitados para evitar corrupção de ponteiros.",
+                ),
+            );
+        }
+        if safety.has_submodules {
+            ui.colored_label(
+                p.warning,
+                l.local(
+                    "Git submodules detected: submodule entries are read-only.",
+                    "Submódulos Git detectados: entradas de submódulo estão em modo somente leitura.",
+                ),
+            );
+        }
+        if safety.skipped_hooks > 0 {
+            let count = safety.skipped_hooks;
+            let message = match l {
+                Language::English => {
+                    if count == 1 {
+                        "1 local Git hook detected and skipped for security.".to_owned()
+                    } else {
+                        format!("{count} local Git hooks detected and skipped for security.")
+                    }
+                }
+                Language::Portuguese => {
+                    if count == 1 {
+                        "1 hook Git local detectado e ignorado por segurança.".to_owned()
+                    } else {
+                        format!("{count} hooks Git locais detectados e ignorados por segurança.")
+                    }
+                }
+            };
+            ui.colored_label(p.muted, message);
         }
     }
 
@@ -726,9 +784,19 @@ impl ManagerUi {
                 ] {
                     c::badge(ui, &format!("{label} {count}"), p.text, p.elevated);
                 }
+                if workspace.safety.is_shallow {
+                    c::badge(
+                        ui,
+                        l.local("Shallow clone", "Clone raso"),
+                        p.warning,
+                        p.elevated,
+                    );
+                }
             });
+            Self::safety_notices(ui, workspace.safety, p, l);
         } else {
             ui.label(l.local("Bare repository", "Repositório bare"));
+            Self::safety_notices(ui, workspace.safety, p, l);
         }
         ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {

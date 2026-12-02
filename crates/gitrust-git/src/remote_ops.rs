@@ -261,7 +261,24 @@ impl Runner<'_> {
         repo: &TrustedRepository,
         request: &RemoteRequest,
     ) -> Result<TaskValue, GitError> {
-        let (_, width, _) = self.prepare(repo)?;
+        let prepared = self.prepare(repo)?;
+        let width = prepared.width;
+        if prepared.safety.has_lfs
+            && matches!(
+                request.action,
+                RemoteAction::Pull(..)
+                    | RemoteAction::Push { .. }
+                    | RemoteAction::Publish { .. }
+                    | RemoteAction::RebaseLocal(_)
+                    | RemoteAction::CheckoutReview { .. }
+                    | RemoteAction::ContinueRebase
+                    | RemoteAction::AbortRebase
+            )
+        {
+            return Err(GitError::UnsupportedRepositoryFeature(
+                "Git LFS mutations and pushes are disabled to prevent pointer corruption",
+            ));
+        }
         let snapshot = self.remotes(repo, width)?;
         if snapshot != request.expected {
             return Err(GitError::StaleSnapshot);
@@ -686,14 +703,12 @@ impl Runner<'_> {
                 if let Some(target) = bounded(&path)?.strip_prefix(b"ref: ")
                     && !target.starts_with(prefix.as_bytes())
                 {
-                    return Err(GitError::SecurityPolicyViolation(
+                    return Err(GitError::security(
                         "tracking reference outside its namespace",
                     ));
                 }
             } else {
-                return Err(GitError::SecurityPolicyViolation(
-                    "unsafe tracking reference",
-                ));
+                return Err(GitError::security("unsafe tracking reference"));
             }
         }
         Ok(())
@@ -1238,9 +1253,7 @@ fn rebase_path(repo: &TrustedRepository) -> Result<Option<PathBuf>, GitError> {
     let path = repo.repository().git_dir().join("rebase-merge");
     match fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_dir() => Ok(Some(path)),
-        Ok(_) => Err(GitError::SecurityPolicyViolation(
-            "redirected rebase metadata",
-        )),
+        Ok(_) => Err(GitError::security("redirected rebase metadata")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(GitError::io(error)),
     }

@@ -99,6 +99,22 @@ pub struct ChangeCounts {
     pub conflicted: usize,
 }
 
+/// Safe, read-only repository feature and security flags detected without executing repo hooks or filters.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct RepositorySafety {
+    /// Repository uses Git LFS (`filter=lfs` in `.gitattributes` or LFS metadata).
+    /// Mutating operations are blocked to prevent pointer corruption until full LFS support ships.
+    pub has_lfs: bool,
+    /// Repository declares Git submodules (`.gitmodules` or `submodule.*` metadata).
+    /// Submodule entries remain read-only to prevent corrupting submodule state.
+    pub has_submodules: bool,
+    /// Repository is a shallow clone (`.git/shallow`).
+    pub is_shallow: bool,
+    /// Number of executable local Git hooks found in `.git/hooks/` and intentionally skipped for security.
+    pub skipped_hooks: usize,
+}
+
 /// Information from the last successful inspection of the active workspace.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Workspace {
@@ -110,6 +126,8 @@ pub struct Workspace {
     pub has_remote: bool,
     /// Working tree summary, absent for a bare repository.
     pub changes: Option<ChangeCounts>,
+    /// Detected repository safety/compatibility flags (LFS, submodules, shallow, skipped hooks).
+    pub safety: RepositorySafety,
 }
 
 /// Phase of a foreground repository operation.
@@ -224,6 +242,8 @@ pub struct RepositoryView {
     pub provisioned: Option<ProvisionKind>,
     /// Most recent recoverable operation issue.
     pub issue: Option<WorkspaceIssue>,
+    /// Sanitized diagnostic detail for policy or feature rejections (never contains secrets or raw stderr).
+    pub issue_detail: Option<String>,
     /// Native Git is available.
     pub git_available: bool,
     /// Preferences or recents could not be loaded or saved.

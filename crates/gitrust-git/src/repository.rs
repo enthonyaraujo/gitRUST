@@ -5,6 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use gitrust_core::workspaces::RepositorySafety;
+
 use crate::{
     GitError, HeadState, ObjectId, ReferenceName,
     command::has_nul,
@@ -14,6 +16,8 @@ use crate::{
 
 const POINTER_BYTES: u64 = 16 * 1024;
 const CONFIG_BYTES: u64 = 1024 * 1024;
+const ATTRIBUTES_BYTES: u64 = 256 * 1024;
+const MAX_HOOK_ENTRIES: usize = 256;
 
 /// Canonical common directory shared by a repository's linked worktrees.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -54,6 +58,23 @@ pub struct RepositoryInfo {
     pub head: HeadState,
     /// Storage object format reported by Git.
     pub object_format: String,
+    /// Detected safety and compatibility flags (LFS, submodules, shallow, skipped hooks).
+    pub safety: RepositorySafety,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ConfigInspection {
+    pub has_remote: bool,
+    pub has_lfs: bool,
+    pub has_submodules: bool,
+}
+
+impl ConfigInspection {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.has_remote |= other.has_remote;
+        self.has_lfs |= other.has_lfs;
+        self.has_submodules |= other.has_submodules;
+    }
 }
 
 #[cfg(unix)]
@@ -153,7 +174,7 @@ impl RepositoryCandidate {
     fn worktree_at(root: &Path, marker: &fs::Metadata) -> Result<Self, GitError> {
         let entry = root.join(".git");
         if is_link(marker) {
-            return Err(GitError::SecurityPolicyViolation("linked .git entry"));
+            return Err(GitError::security("linked .git entry"));
         }
         let (git_dir, common) = if marker.is_dir() {
             (entry.clone(), entry)
@@ -181,13 +202,11 @@ impl RepositoryCandidate {
                 &control_file(&git_dir.join("gitdir"), POINTER_BYTES)?,
             )?;
             if backlink != entry {
-                return Err(GitError::SecurityPolicyViolation(
-                    "worktree metadata backlink mismatch",
-                ));
+                return Err(GitError::security("worktree metadata backlink mismatch"));
             }
             (git_dir, common)
         } else {
-            return Err(GitError::SecurityPolicyViolation("special .git entry"));
+            return Err(GitError::security("special .git entry"));
         };
         validate_layout(&git_dir, &common)?;
         Ok(Self {
@@ -230,9 +249,7 @@ impl TrustedRepository {
         let original = &self.0;
         let current = RepositoryCandidate::discover(original.location(), control)?;
         if current != *original {
-            return Err(GitError::SecurityPolicyViolation(
-                "repository topology changed",
-            ));
+            return Err(GitError::security("repository topology changed"));
         }
         let common = original.identity.common_dir();
         let git_dir = original.git_dir();
@@ -258,9 +275,7 @@ impl TrustedRepository {
         for path in &config {
             let meta = required_regular(path)?;
             if meta.len() > CONFIG_BYTES {
-                return Err(GitError::SecurityPolicyViolation(
-                    "oversized repository config",
-                ));
+                return Err(GitError::security("oversized repository config"));
             }
         }
         for directory_path in [
@@ -276,24 +291,22 @@ impl TrustedRepository {
             common.join("objects/info/alternates"),
             common.join("objects/info/http-alternates"),
             common.join("info/grafts"),
-            common.join("shallow"),
         ] {
             if metadata(&path)?.is_some() {
                 return Err(GitError::UnsupportedRepositoryFeature(
-                    "external object source or shallow boundary",
+                    "external object source or grafts",
                 ));
             }
         }
         for path in [git_dir.join("commondir"), git_dir.join("gitdir")] {
             if git_dir == common && metadata(&path)?.is_some() {
-                return Err(GitError::SecurityPolicyViolation(
-                    "unexpected repository indirection",
-                ));
+                return Err(GitError::security("unexpected repository indirection"));
             }
         }
         for path in [
             git_dir.join("index"),
             common.join("packed-refs"),
+            common.join("shallow"),
             git_dir.join("info/attributes"),
             common.join("info/attributes"),
             common.join("info/exclude"),
@@ -354,6 +367,55 @@ impl TrustedRepository {
         Ok(())
     }
 
+    pub(crate) fn safety_inspection(
+        &self,
+        config: ConfigInspection,
+    ) -> Result<RepositorySafety, GitError> {
+        let common = self.0.identity.common_dir();
+        let git_dir = self.0.git_dir();
+        let is_shallow = metadata(&common.join("shallow"))?.is_some();
+
+        let mut has_submodules = config.has_submodules;
+        if let Some(worktree) = self.0.worktree() {
+            let gitmodules = worktree.join(".gitmodules");
+            if metadata(&gitmodules)?.is_some() {
+                required_regular(&gitmodules)?;
+                has_submodules = true;
+            }
+        }
+        if !has_submodules && directory(&common.join("modules"))? {
+            has_submodules = true;
+        }
+
+        let mut has_lfs = config.has_lfs || directory(&common.join("lfs"))?;
+        if !has_lfs {
+            let mut attr_paths = vec![
+                common.join("info/attributes"),
+                git_dir.join("info/attributes"),
+            ];
+            if let Some(worktree) = self.0.worktree() {
+                attr_paths.push(worktree.join(".gitattributes"));
+            }
+            for attr_path in attr_paths {
+                if metadata(&attr_path)?.is_some() {
+                    let bytes = control_file(&attr_path, ATTRIBUTES_BYTES)?;
+                    if attributes_use_lfs(&bytes) {
+                        has_lfs = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let skipped_hooks = count_executable_hooks(&common.join("hooks"))?;
+        Ok(RepositorySafety {
+            has_lfs,
+            has_submodules,
+            is_shallow,
+            skipped_hooks,
+        })
+    }
+
     pub(crate) fn head_reference(&self) -> Result<Option<ReferenceName>, GitError> {
         let bytes = control_file(&self.0.git_dir.join("HEAD"), POINTER_BYTES)?;
         let bytes = trim_file_eol(&bytes);
@@ -401,9 +463,7 @@ fn is_link(meta: &fs::Metadata) -> bool {
 fn directory(path: &Path) -> Result<bool, GitError> {
     if let Some(meta) = metadata(path)? {
         if is_link(&meta) {
-            return Err(GitError::SecurityPolicyViolation(
-                "linked metadata directory",
-            ));
+            return Err(GitError::security("linked metadata directory"));
         }
         Ok(meta.is_dir())
     } else {
@@ -414,9 +474,7 @@ fn directory(path: &Path) -> Result<bool, GitError> {
 fn required_regular(path: &Path) -> Result<fs::Metadata, GitError> {
     let meta = metadata(path)?.ok_or(GitError::InvalidRepository)?;
     if is_link(&meta) || !meta.is_file() {
-        return Err(GitError::SecurityPolicyViolation(
-            "linked or special metadata file",
-        ));
+        return Err(GitError::security("linked or special metadata file"));
     }
     Ok(meta)
 }
@@ -424,7 +482,7 @@ fn required_regular(path: &Path) -> Result<fs::Metadata, GitError> {
 fn control_file(path: &Path, max: u64) -> Result<Vec<u8>, GitError> {
     let meta = required_regular(path)?;
     if meta.len() > max {
-        return Err(GitError::SecurityPolicyViolation("oversized metadata file"));
+        return Err(GitError::security("oversized metadata file"));
     }
     let mut buffer = Vec::new();
     fs::File::open(path)
@@ -433,7 +491,7 @@ fn control_file(path: &Path, max: u64) -> Result<Vec<u8>, GitError> {
         .read_to_end(&mut buffer)
         .map_err(GitError::io)?;
     if u64::try_from(buffer.len()).unwrap_or(u64::MAX) > max {
-        return Err(GitError::SecurityPolicyViolation("oversized metadata file"));
+        return Err(GitError::security("oversized metadata file"));
     }
     Ok(buffer)
 }
@@ -471,9 +529,7 @@ fn resolve_pointer(base: &Path, bytes: &[u8]) -> Result<PathBuf, GitError> {
     let actual = canonical(&path)?;
     // Inspect the endpoint itself before accepting a canonical identity.
     if metadata(&path)?.is_some_and(|meta| is_link(&meta)) {
-        return Err(GitError::SecurityPolicyViolation(
-            "linked worktree metadata endpoint",
-        ));
+        return Err(GitError::security("linked worktree metadata endpoint"));
     }
     Ok(actual)
 }
@@ -487,16 +543,27 @@ fn validate_tree(path: &Path, control: Control<'_>) -> Result<(), GitError> {
             ));
         }
         if !directory(path)? {
-            return Err(GitError::InvalidRepository);
+            return if depth > 0 && metadata(path)?.is_none() {
+                Ok(())
+            } else {
+                Err(GitError::InvalidRepository)
+            };
         }
-        for entry in fs::read_dir(path).map_err(GitError::io)? {
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(error) if depth > 0 && error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(GitError::io(error)),
+        };
+        for entry in entries {
             control.check()?;
             let entry = entry.map_err(GitError::io)?;
-            let meta = fs::symlink_metadata(entry.path()).map_err(GitError::io)?;
+            let meta = match fs::symlink_metadata(entry.path()) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(GitError::io(error)),
+            };
             if is_link(&meta) || !(meta.is_dir() || meta.is_file()) {
-                return Err(GitError::SecurityPolicyViolation(
-                    "linked or special metadata entry",
-                ));
+                return Err(GitError::security("linked or special metadata entry"));
             }
             if entry.path().extension() == Some(OsStr::new("promisor")) {
                 return Err(GitError::UnsupportedRepositoryFeature("promisor objects"));
@@ -510,12 +577,12 @@ fn validate_tree(path: &Path, control: Control<'_>) -> Result<(), GitError> {
     visit(path, 0, control)
 }
 
-pub(crate) fn validate_config(bytes: &[u8]) -> Result<bool, GitError> {
-    let mut has_remote = false;
+pub(crate) fn validate_config(bytes: &[u8]) -> Result<ConfigInspection, GitError> {
+    let mut inspection = ConfigInspection::default();
     for record in crate::model::records(bytes)? {
         let (key, value) = crate::model::split_once(record, b'\n').unwrap_or((record, &[]));
         if key.starts_with(b"include.") || key.starts_with(b"includeif.") {
-            return Err(GitError::SecurityPolicyViolation("local config include"));
+            return Err(GitError::security("local config include"));
         }
         if key.ends_with(b".promisor")
             || key.ends_with(b".partialclonefilter")
@@ -523,52 +590,226 @@ pub(crate) fn validate_config(bytes: &[u8]) -> Result<bool, GitError> {
         {
             return Err(GitError::UnsupportedRepositoryFeature("partial clone"));
         }
-        let safe = match key {
-            b"pull.rebase" => matches!(value, b"true" | b"false"),
-            b"pull.ff" => matches!(value, b"true" | b"false" | b"only"),
-            b"core.repositoryformatversion" => matches!(value, b"0" | b"1"),
-            b"lfs.repositoryformatversion" => value == b"0",
-            b"extensions.objectformat" => matches!(value, b"sha1" | b"sha256"),
-            b"extensions.worktreeconfig" | b"extensions.preciousobjects" => {
-                matches!(value, b"true" | b"false")
-            }
-            b"extensions.refstorage" => value == b"files",
-            b"core.bare"
-            | b"core.filemode"
-            | b"core.logallrefupdates"
-            | b"core.ignorecase"
-            | b"core.symlinks"
-            | b"core.precomposeunicode"
-            | b"core.autocrlf"
-            | b"core.eol"
-            | b"core.safecrlf"
-            | b"core.trustctime"
-            | b"core.checkstat"
-            | b"core.abbrev"
-            | b"core.sharedrepository"
-            | b"user.name"
-            | b"user.email"
-            | b"init.defaultbranch" => true,
-            _ => {
-                section_key(
+        let is_submodule_meta = section_key(
+            key,
+            b"submodule.",
+            &[
+                b"url",
+                b"active",
+                b"branch",
+                b"ignore",
+                b"fetchrecursesubmodules",
+            ],
+        );
+        let is_lfs_meta = matches!(
+            key,
+            b"lfs.url"
+                | b"lfs.fetchexclude"
+                | b"lfs.fetchinclude"
+                | b"lfs.locksverify"
+                | b"lfs.batch"
+                | b"lfs.concurrenttransfers"
+                | b"lfs.contenttype"
+        );
+        let safe = is_submodule_meta || is_lfs_meta || is_benign_config_key(key, value);
+        if !safe {
+            return Err(GitError::disallowed_config(key));
+        }
+        inspection.has_remote |=
+            !value.is_empty() && section_key(key, b"remote.", &[b"url", b"pushurl"]);
+        inspection.has_submodules |= is_submodule_meta;
+        inspection.has_lfs |= is_lfs_meta;
+    }
+    Ok(inspection)
+}
+
+const BENIGN_CONFIG_KEYS: &[&[u8]] = &[
+    b"core.bare",
+    b"core.filemode",
+    b"core.logallrefupdates",
+    b"core.ignorecase",
+    b"core.symlinks",
+    b"core.precomposeunicode",
+    b"core.autocrlf",
+    b"core.eol",
+    b"core.safecrlf",
+    b"core.trustctime",
+    b"core.checkstat",
+    b"core.abbrev",
+    b"core.sharedrepository",
+    b"core.editor",
+    b"core.longpaths",
+    b"core.quotepath",
+    b"core.untrackedcache",
+    b"core.splitindex",
+    b"core.fscache",
+    b"core.preloadindex",
+    b"core.ignorestat",
+    b"core.commentchar",
+    b"core.whitespace",
+    b"core.hidendotfiles",
+    b"core.bigfilethreshold",
+    b"core.compression",
+    b"core.packedgitlimit",
+    b"core.packedgitwindowsize",
+    b"core.deltabasecachelimit",
+    b"user.name",
+    b"user.email",
+    b"user.signingkey",
+    b"init.defaultbranch",
+    b"commit.gpgsign",
+    b"tag.gpgsign",
+    b"gpg.format",
+    b"merge.conflictstyle",
+    b"merge.ff",
+    b"merge.renamelimit",
+    b"diff.renamelimit",
+    b"diff.algorithm",
+    b"diff.colormoved",
+    b"diff.mnemonicprefix",
+    b"diff.renames",
+    b"push.default",
+    b"push.autosetupremote",
+    b"push.followtags",
+    b"fetch.prune",
+    b"fetch.prunetags",
+    b"fetch.parallel",
+    b"rebase.autostash",
+    b"rebase.autosquash",
+    b"rebase.updaterefs",
+    b"rebase.stat",
+    b"status.showuntrackedfiles",
+    b"status.submodulesummary",
+    b"log.decorate",
+    b"rerere.enabled",
+    b"rerere.autoupdate",
+];
+
+fn is_benign_config_key(key: &[u8], value: &[u8]) -> bool {
+    match key {
+        b"pull.rebase" => matches!(value, b"true" | b"false" | b"merges" | b"interactive"),
+        b"pull.ff" => matches!(value, b"true" | b"false" | b"only"),
+        b"core.repositoryformatversion" => matches!(value, b"0" | b"1"),
+        b"lfs.repositoryformatversion" => value == b"0",
+        b"extensions.objectformat" => matches!(value, b"sha1" | b"sha256"),
+        b"extensions.worktreeconfig" | b"extensions.preciousobjects" => {
+            matches!(value, b"true" | b"false")
+        }
+        b"extensions.refstorage" => value == b"files",
+        _ => {
+            BENIGN_CONFIG_KEYS.contains(&key)
+                || key.starts_with(b"color.")
+                || section_key(
                     key,
                     b"remote.",
-                    &[b"url", b"fetch", b"pushurl", b"push", b"tagopt"],
-                ) || section_key(
+                    &[
+                        b"url",
+                        b"fetch",
+                        b"pushurl",
+                        b"push",
+                        b"tagopt",
+                        b"prune",
+                        b"mirror",
+                        b"gh-resolved",
+                    ],
+                )
+                || section_key(
                     key,
                     b"branch.",
-                    &[b"remote", b"merge", b"pushremote", b"description"],
+                    &[
+                        b"remote",
+                        b"merge",
+                        b"pushremote",
+                        b"description",
+                        b"rebase",
+                        b"autosetupmerge",
+                        b"autosetuprebase",
+                        b"vscode-merge-base",
+                        b"gk-last-accessed",
+                        b"gk-last-modified",
+                        b"github-pr-base-branch",
+                    ],
                 )
-            }
-        };
-        if !safe {
-            return Err(GitError::SecurityPolicyViolation(
-                "non-allowlisted local configuration",
-            ));
         }
-        has_remote |= !value.is_empty() && section_key(key, b"remote.", &[b"url", b"pushurl"]);
     }
-    Ok(has_remote)
+}
+
+fn attributes_use_lfs(bytes: &[u8]) -> bool {
+    for line in bytes.split(|&byte| byte == b'\n') {
+        let trimmed = line
+            .strip_suffix(b"\r")
+            .unwrap_or(line)
+            .iter()
+            .copied()
+            .skip_while(u8::is_ascii_whitespace)
+            .collect::<Vec<_>>();
+        if trimmed.is_empty() || trimmed.starts_with(b"#") {
+            continue;
+        }
+        // Skip pattern token and inspect attribute tokens for `filter=lfs`.
+        let mut tokens = trimmed
+            .split(u8::is_ascii_whitespace)
+            .filter(|t| !t.is_empty());
+        let _pattern = tokens.next();
+        if tokens.any(|token| token == b"filter=lfs") {
+            return true;
+        }
+    }
+    false
+}
+
+fn count_executable_hooks(hooks_dir: &Path) -> Result<usize, GitError> {
+    if !directory(hooks_dir)? {
+        return Ok(0);
+    }
+    let mut count = 0usize;
+    for entry in fs::read_dir(hooks_dir)
+        .map_err(GitError::io)?
+        .take(MAX_HOOK_ENTRIES)
+    {
+        let entry = entry.map_err(GitError::io)?;
+        let file_name = entry.file_name();
+        let name_bytes = file_name.as_encoded_bytes();
+        if name_bytes.ends_with(b".sample") {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(entry.path()) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(GitError::io(error)),
+        };
+        if is_link(&meta) || !meta.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if meta.permissions().mode() & 0o111 != 0 {
+                count += 1;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            const KNOWN_HOOKS: &[&[u8]] = &[
+                b"pre-commit",
+                b"prepare-commit-msg",
+                b"commit-msg",
+                b"post-commit",
+                b"pre-rebase",
+                b"post-checkout",
+                b"post-merge",
+                b"pre-push",
+                b"post-rewrite",
+                b"applypatch-msg",
+                b"pre-applypatch",
+                b"post-applypatch",
+            ];
+            if KNOWN_HOOKS.contains(&name_bytes) {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
 }
 
 fn section_key(key: &[u8], prefix: &[u8], fields: &[&[u8]]) -> bool {

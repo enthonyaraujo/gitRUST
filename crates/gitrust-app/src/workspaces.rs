@@ -308,6 +308,7 @@ impl Coordinator {
             .engine
             .is_none()
             .then_some(WorkspaceIssue::GitUnavailable);
+        self.view.issue_detail = None;
         self.view.activity = Activity::Idle;
     }
 
@@ -343,18 +344,24 @@ impl Coordinator {
             Ok(task) => {
                 self.pending = Some(Pending { task, operation });
                 self.view.issue = None;
+                self.view.issue_detail = None;
                 self.view.activity = phase;
             }
-            Err(error) => self.issue(issue(&error)),
+            Err(error) => self.issue_with_detail(issue(&error), issue_detail(&error)),
         }
     }
 
     fn issue(&mut self, issue: WorkspaceIssue) {
+        self.issue_with_detail(issue, None);
+    }
+
+    fn issue_with_detail(&mut self, issue: WorkspaceIssue, detail: Option<String>) {
         self.view.activity = Activity::Idle;
         self.view.progress = None;
         self.view.destination = None;
         self.view.provisioned = None;
         self.view.issue = Some(issue);
+        self.view.issue_detail = detail;
     }
 
     fn open(&mut self, path: PathBuf) {
@@ -443,7 +450,7 @@ impl Coordinator {
                             self.view.destination = Some(destination);
                         }
                     }
-                    Err(error) => self.issue(issue(&error)),
+                    Err(error) => self.issue_with_detail(issue(&error), issue_detail(&error)),
                 }
             }
             RepositoryAction::Clone { destination, url } => {
@@ -478,6 +485,7 @@ impl Coordinator {
             RepositoryAction::Reveal(path) => {
                 if reveal(&path).is_err() {
                     self.view.issue = Some(WorkspaceIssue::FolderActionFailed);
+                    self.view.issue_detail = None;
                 }
             }
             RepositoryAction::OpenDesktopTool { tool, path } => {
@@ -490,6 +498,7 @@ impl Coordinator {
                     self.view.issue = launch_desktop_tool(tool, &path)
                         .err()
                         .map(|_| WorkspaceIssue::DesktopToolFailed);
+                    self.view.issue_detail = None;
                 }
             }
             RepositoryAction::ShowRuntimeLog(log) => {
@@ -499,6 +508,7 @@ impl Coordinator {
                     .and_then(|store| store.save_runtime_log(&log).ok())
                     .is_none_or(|path| reveal(&path).is_err())
                     .then_some(WorkspaceIssue::FolderActionFailed);
+                self.view.issue_detail = None;
             }
             _ => {}
         }
@@ -509,14 +519,18 @@ impl Coordinator {
             return;
         }
         let events = self.events.clone();
-        match thread::Builder::new()
+        if thread::Builder::new()
             .name("gitrust-folder-dialog".into())
             .spawn(move || {
                 let folder = rfd::FileDialog::new().pick_folder();
                 let _ = events.send(WorkerEvent::Folder(folder, for_destination));
-            }) {
-            Ok(_) => self.dialog_open = true,
-            Err(_) => self.view.issue = Some(WorkspaceIssue::FolderActionFailed),
+            })
+            .is_ok()
+        {
+            self.dialog_open = true;
+        } else {
+            self.view.issue = Some(WorkspaceIssue::FolderActionFailed);
+            self.view.issue_detail = None;
         }
     }
 
@@ -538,7 +552,7 @@ impl Coordinator {
                     self.transfer_progress(rx);
                 }
             }
-            Err(error) => self.issue(issue(&error)),
+            Err(error) => self.issue_with_detail(issue(&error), issue_detail(&error)),
         }
     }
 
@@ -704,6 +718,7 @@ impl Coordinator {
             checkout: checkout(info.head),
             has_remote: info.has_remote,
             changes: status.as_ref().map(counts),
+            safety: info.safety,
         };
         self.view.unavailable.retain(|entry| entry != &path);
         self.view.active = Some(workspace);
@@ -711,6 +726,7 @@ impl Coordinator {
         self.trusted.insert(path.clone(), trust.clone());
         self.view.activity = Activity::Idle;
         self.view.issue = None;
+        self.view.issue_detail = None;
         if !refresh {
             if let Some(record) = info.repository.approval_record() {
                 self.approvals.insert(path.clone(), record);
@@ -764,7 +780,7 @@ impl Coordinator {
                 self.unwatch();
             }
         }
-        self.issue(problem);
+        self.issue_with_detail(problem, issue_detail(error));
     }
 
     fn forget(&mut self, path: &Path) {
@@ -867,6 +883,14 @@ impl Coordinator {
 
 fn repo_path(candidate: &RepositoryCandidate) -> &Path {
     candidate.worktree().unwrap_or_else(|| candidate.git_dir())
+}
+
+fn issue_detail(error: &GitError) -> Option<String> {
+    match error {
+        GitError::SecurityPolicyViolation(rule) => Some(rule.to_string()),
+        GitError::UnsupportedRepositoryFeature(feature) => Some((*feature).to_owned()),
+        _ => None,
+    }
 }
 
 fn issue(error: &GitError) -> WorkspaceIssue {

@@ -271,7 +271,23 @@ impl Runner<'_> {
         expected: &RepositoryStatus,
         operation: &RefMutation,
     ) -> Result<TaskValue, GitError> {
-        let (_, width, _) = self.prepare(repo)?;
+        let prepared = self.prepare(repo)?;
+        let width = prepared.width;
+        if prepared.safety.has_lfs
+            && matches!(
+                operation,
+                RefMutation::Switch(_)
+                    | RefMutation::Merge(..)
+                    | RefMutation::Squash(..)
+                    | RefMutation::Finish(..)
+                    | RefMutation::Abort(_)
+                    | RefMutation::Stash
+            )
+        {
+            return Err(GitError::UnsupportedRepositoryFeature(
+                "Git LFS worktree mutations are disabled to prevent pointer corruption",
+            ));
+        }
         let cwd = repo
             .repository()
             .worktree()
@@ -795,16 +811,12 @@ fn validate_merge_files(repo: &TrustedRepository) -> Result<(), GitError> {
                 {
                     use std::os::unix::fs::MetadataExt as _;
                     if meta.nlink() != 1 {
-                        return Err(GitError::SecurityPolicyViolation(
-                            "hard-linked Git transaction file",
-                        ));
+                        return Err(GitError::security("hard-linked Git transaction file"));
                     }
                 }
             }
             Ok(_) => {
-                return Err(GitError::SecurityPolicyViolation(
-                    "redirected Git transaction file",
-                ));
+                return Err(GitError::security("redirected Git transaction file"));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(GitError::io(error)),

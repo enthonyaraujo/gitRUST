@@ -36,7 +36,7 @@ use crate::{
     history::{commits, object, terminated_lines},
     model::{path_from_bytes, strip_line_end},
     process::{self, Control, ProcessLimits},
-    repository::validate_config,
+    repository::{ConfigInspection, validate_config},
 };
 
 /// Limits for one background executor.
@@ -523,6 +523,13 @@ fn worker_loop(scheduler: &Scheduler, executable: &GitExecutable, options: Engin
     }
 }
 
+pub(super) struct PreparedRepository {
+    pub format: &'static str,
+    pub width: usize,
+    pub has_remote: bool,
+    pub safety: gitrust_core::workspaces::RepositorySafety,
+}
+
 struct Runner<'a> {
     executable: &'a GitExecutable,
     control: Control<'a>,
@@ -558,7 +565,8 @@ impl Runner<'_> {
         trusted: &TrustedRepository,
         operation: &Inspection,
     ) -> Result<TaskValue, GitError> {
-        let (format, width, has_remote) = self.prepare(trusted)?;
+        let prepared = self.prepare(trusted)?;
+        let (format, width, has_remote) = (prepared.format, prepared.width, prepared.has_remote);
         let repo = trusted.repository();
         let location = repo.location();
         let is_bare = repo.worktree().is_none();
@@ -570,6 +578,7 @@ impl Runner<'_> {
                     repository: repo.clone(),
                     head: head()?,
                     object_format: format.into(),
+                    safety: prepared.safety,
                 };
                 if matches!(operation, Inspection::Info) {
                     return Ok(TaskValue::Info(info));
@@ -654,13 +663,10 @@ impl Runner<'_> {
         RepositoryStatus::parse_with_head(data, symbolic.as_ref(), Some(width))
     }
 
-    fn prepare(
-        &self,
-        trusted: &TrustedRepository,
-    ) -> Result<(&'static str, usize, bool), GitError> {
+    fn prepare(&self, trusted: &TrustedRepository) -> Result<PreparedRepository, GitError> {
         let repo = trusted.repository();
         let location = repo.location();
-        let mut has_remote = false;
+        let mut config = ConfigInspection::default();
         for path in trusted.preflight(self.control)? {
             let spec = GitCommandSpec::new(Builtin::Config)
                 .arg("--file")
@@ -676,11 +682,9 @@ impl Runner<'_> {
                 },
             )?;
             if !raw.status.success() {
-                return Err(GitError::SecurityPolicyViolation(
-                    "invalid local repository configuration",
-                ));
+                return Err(GitError::security("invalid local repository configuration"));
             }
-            has_remote |= validate_config(&raw.stdout)?;
+            config.merge(validate_config(&raw.stdout)?);
         }
         let spec = GitCommandSpec::new(Builtin::RevParse)
             .args(["--is-bare-repository", "--show-object-format"]);
@@ -702,11 +706,15 @@ impl Runner<'_> {
             _ => return Err(GitError::InvalidRepository),
         };
         if is_bare != repo.worktree().is_none() {
-            return Err(GitError::SecurityPolicyViolation(
-                "unexpected repository mode",
-            ));
+            return Err(GitError::security("unexpected repository mode"));
         }
-        Ok((format, width, has_remote))
+        let safety = trusted.safety_inspection(config)?;
+        Ok(PreparedRepository {
+            format,
+            width,
+            has_remote: config.has_remote,
+            safety,
+        })
     }
 
     fn diff(
@@ -948,6 +956,8 @@ impl Runner<'_> {
             "--literal-pathspecs",
             "-c",
             "core.fsmonitor=false",
+            "-c",
+            "core.editor=false",
             "-c",
             "core.hooksPath=/dev/null",
             "-c",

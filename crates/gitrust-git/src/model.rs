@@ -1,4 +1,4 @@
-use std::{fmt, io, process::ExitStatus, time::Duration};
+use std::{borrow::Cow, fmt, io, process::ExitStatus, time::Duration};
 
 pub(crate) const MAX_RECORDS: usize = 250_000;
 
@@ -290,7 +290,7 @@ pub enum GitError {
     /// The repository uses a feature outside the Stage 02 policy.
     UnsupportedRepositoryFeature(&'static str),
     /// The metadata violates the local-only inspection policy.
-    SecurityPolicyViolation(&'static str),
+    SecurityPolicyViolation(Cow<'static, str>),
     /// The bounded queue cannot accept another task.
     QueueFull,
     /// The executor has shut down.
@@ -306,6 +306,24 @@ impl GitError {
         } else {
             Self::Io(error)
         }
+    }
+
+    pub(crate) fn security(rule: impl Into<Cow<'static, str>>) -> Self {
+        Self::SecurityPolicyViolation(rule.into())
+    }
+
+    pub(crate) fn disallowed_config(key: &[u8]) -> Self {
+        let mut sanitized = String::with_capacity(key.len().min(128));
+        for &byte in key.iter().take(128) {
+            if byte.is_ascii_graphic() && byte != b'`' {
+                sanitized.push(char::from(byte));
+            } else {
+                sanitized.push('?');
+            }
+        }
+        Self::SecurityPolicyViolation(Cow::Owned(format!(
+            "non-allowlisted local configuration key `{sanitized}`"
+        )))
     }
 }
 

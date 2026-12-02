@@ -1702,6 +1702,320 @@ mod writes {
         .expect("signed amend");
         assert_ne!(f.oid("HEAD"), old);
     }
+
+    #[test]
+    fn benign_real_world_config_keys_open_and_disallowed_key_reports_name_without_value() {
+        let f = Fixture::new(&[]);
+        f.commit("base");
+        for (key, value) in [
+            ("pull.rebase", "true"),
+            ("pull.ff", "only"),
+            ("core.autocrlf", "input"),
+            ("core.editor", "vim"),
+            ("core.longpaths", "true"),
+            ("core.quotepath", "false"),
+            ("user.signingkey", "KEYID123"),
+            ("commit.gpgsign", "true"),
+            ("gpg.format", "ssh"),
+            ("merge.conflictstyle", "zdiff3"),
+            ("diff.algorithm", "histogram"),
+            ("push.autosetupremote", "true"),
+            ("fetch.prune", "true"),
+            ("rebase.autostash", "true"),
+            ("color.ui", "auto"),
+            ("branch.main.vscode-merge-base", "origin/main"),
+            ("remote.origin.gh-resolved", "base"),
+        ] {
+            f.git(["config", "--local", key, value]);
+        }
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+        let TaskValue::Workspace(info, _) =
+            submit(&e, Request::Inspect(r.clone(), Inspection::Workspace))
+                .result
+                .expect("benign real-world config keys must open cleanly")
+        else {
+            panic!("expected workspace inspection");
+        };
+        assert_eq!(
+            info.safety,
+            gitrust_core::workspaces::RepositorySafety::default()
+        );
+
+        f.git([
+            "config",
+            "--local",
+            "core.fsmonitor",
+            "SECRET_VALUE_MUST_NOT_LEAK",
+        ]);
+        let err = submit(&e, Request::Inspect(r, Inspection::Info))
+            .result
+            .expect_err("disallowed key must fail closed");
+        match err {
+            GitError::SecurityPolicyViolation(rule) => {
+                assert!(rule.contains("core.fsmonitor"), "missing key name: {rule}");
+                assert!(
+                    !rule.contains("SECRET_VALUE_MUST_NOT_LEAK"),
+                    "config value leaked: {rule}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shallow_and_skipped_hooks_are_detected_and_hooks_never_execute() {
+        let f = Fixture::new(&[]);
+        f.commit("base");
+        let head = f.oid("HEAD");
+        f.write(".git/shallow", format!("{}\n", head.as_str()));
+        let marker = f.path().join("hook-ran");
+        let hook_path = f.path().join(".git/hooks/pre-commit");
+        fs::create_dir_all(f.path().join(".git/hooks")).expect("hooks dir");
+        fs::write(
+            &hook_path,
+            format!("#!/bin/sh\ntouch \"{}\"\nexit 1\n", marker.display()),
+        )
+        .expect("write hook");
+        fs::write(f.path().join(".git/hooks/pre-commit.sample"), "#!/bin/sh\n")
+            .expect("write sample hook");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).expect("chmod hook");
+            fs::set_permissions(
+                f.path().join(".git/hooks/pre-commit.sample"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .expect("chmod sample");
+        }
+
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+        let TaskValue::Workspace(info, _) =
+            submit(&e, Request::Inspect(r.clone(), Inspection::Workspace))
+                .result
+                .expect("shallow repository with hooks opens")
+        else {
+            panic!("expected workspace inspection");
+        };
+        assert!(info.safety.is_shallow);
+        assert_eq!(info.safety.skipped_hooks, 1);
+
+        f.write("file.txt", b"hello\n");
+        write(
+            &e,
+            &r,
+            MutationAction::Stage(vec![key(ChangeSide::Untracked, "file.txt")]),
+        )
+        .expect("stage");
+        write(
+            &e,
+            &r,
+            MutationAction::Commit(CommitDraft {
+                title: "Commit with skipped hook".into(),
+                author: author(),
+                ..CommitDraft::default()
+            }),
+        )
+        .expect("commit without running local hooks");
+        assert!(!marker.exists(), "local hook must never execute");
+    }
+
+    #[test]
+    fn submodules_are_detected_and_submodule_mutations_blocked_while_regular_files_work() {
+        let sub = Fixture::new(&[]);
+        sub.commit("sub base");
+        let f = Fixture::new(&[]);
+        f.commit("root base");
+        let output = fixture_command(f.path())
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .args(["-c", "protocol.file.allow=always", "submodule", "add", "--"])
+            .arg(sub.path())
+            .arg("deps/sub")
+            .output()
+            .expect("add submodule");
+        assert!(
+            output.status.success(),
+            "submodule add failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        f.git(["commit", "-m", "add submodule"]);
+
+        // Advance the submodule checkout so Git reports a modified gitlink entry.
+        let sub_work = f.path().join("deps/sub");
+        fs::write(sub_work.join("next.txt"), b"advance\n").expect("write sub file");
+        let out = fixture_command(&sub_work)
+            .args(["add", "next.txt"])
+            .output()
+            .expect("stage sub");
+        assert!(out.status.success());
+        let out = fixture_command(&sub_work)
+            .args(["commit", "-m", "sub advance"])
+            .output()
+            .expect("commit sub");
+        assert!(out.status.success());
+
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+        let TaskValue::Workspace(info, status) =
+            submit(&e, Request::Inspect(r.clone(), Inspection::Workspace))
+                .result
+                .expect("submodule repo opens")
+        else {
+            panic!("expected workspace inspection");
+        };
+        assert!(info.safety.has_submodules);
+        assert!(!info.safety.has_lfs);
+        assert!(
+            status
+                .expect("worktree status")
+                .entries
+                .iter()
+                .all(|entry| entry.path.as_bytes() != b"deps/sub"),
+            "submodule changes must stay read-only and excluded from mutable status"
+        );
+
+        let err = write(
+            &e,
+            &r,
+            MutationAction::Stage(vec![key(ChangeSide::Unstaged, "deps/sub")]),
+        )
+        .expect_err("submodule staging must fail closed");
+        assert!(
+            matches!(
+                err,
+                GitError::InvalidArgument(_)
+                    | GitError::StaleSnapshot
+                    | GitError::UnsupportedRepositoryFeature(
+                        "submodule mutations are not supported yet"
+                    )
+            ),
+            "unexpected submodule mutation error: {err:?}"
+        );
+
+        // Regular files in the same repository still work normally.
+        f.write("regular.txt", b"ok\n");
+        write(
+            &e,
+            &r,
+            MutationAction::Stage(vec![key(ChangeSide::Untracked, "regular.txt")]),
+        )
+        .expect("stage regular file");
+        write(
+            &e,
+            &r,
+            MutationAction::Commit(CommitDraft {
+                title: "Regular commit".into(),
+                author: author(),
+                ..CommitDraft::default()
+            }),
+        )
+        .expect("commit regular file");
+    }
+
+    #[test]
+    fn git_lfs_is_detected_and_mutations_fail_closed() {
+        let f = Fixture::new(&[]);
+        f.commit("base");
+        f.write(
+            ".gitattributes",
+            "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        );
+        f.write("data.txt", b"payload\n");
+        f.git(["branch", "topic"]);
+
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+        let TaskValue::Workspace(info, _) =
+            submit(&e, Request::Inspect(r.clone(), Inspection::Workspace))
+                .result
+                .expect("LFS repository opens read-only")
+        else {
+            panic!("expected workspace inspection");
+        };
+        assert!(info.safety.has_lfs);
+
+        let stage_err = write(
+            &e,
+            &r,
+            MutationAction::Stage(vec![key(ChangeSide::Untracked, "data.txt")]),
+        )
+        .expect_err("LFS staging must fail closed");
+        assert!(matches!(
+            stage_err,
+            GitError::UnsupportedRepositoryFeature(_)
+        ));
+
+        let switch_err = write(
+            &e,
+            &r,
+            MutationAction::Navigate(Box::new(gitrust_git::RefMutation::Switch(
+                gitrust_git::RefTip {
+                    name: ReferenceName::new(b"refs/heads/topic").expect("ref"),
+                    id: f.oid("topic"),
+                },
+            ))),
+        )
+        .expect_err("LFS branch switch must fail closed");
+        assert!(matches!(
+            switch_err,
+            GitError::UnsupportedRepositoryFeature(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_on_safety_metadata_are_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().expect("outside");
+        let target = outside.path().join("target");
+        fs::write(&target, b"outside").expect("write target");
+
+        for rel in [
+            ".git/shallow",
+            ".gitmodules",
+            ".gitattributes",
+            ".git/hooks",
+        ] {
+            let f = Fixture::new(&[]);
+            f.commit("base");
+            let path = f.path().join(rel);
+            if path.is_dir() {
+                fs::remove_dir_all(&path).expect("remove existing dir");
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("parent dir");
+            }
+            symlink(&target, &path).expect("create symlink");
+            let e = engine(EngineOptions::default());
+            let r = trust(&e, f.path());
+            let result = submit(&e, Request::Inspect(r, Inspection::Workspace)).result;
+            assert!(
+                matches!(result, Err(GitError::SecurityPolicyViolation(_))),
+                "expected symlink rejection for {rel}, got {result:?}"
+            );
+        }
+
+        // A symlink inside .git/hooks is never followed or counted as a regular hook.
+        let f = Fixture::new(&[]);
+        f.commit("base");
+        let hook_link = f.path().join(".git/hooks/pre-commit");
+        fs::create_dir_all(f.path().join(".git/hooks")).expect("hooks dir");
+        symlink(&target, &hook_link).expect("create hook symlink");
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+        let TaskValue::Workspace(info, _) = submit(&e, Request::Inspect(r, Inspection::Workspace))
+            .result
+            .expect("repo with symlinked hook entry opens without following target")
+        else {
+            panic!("expected workspace inspection");
+        };
+        assert_eq!(info.safety.skipped_hooks, 0);
+    }
 }
 
 #[path = "support/navigation.rs"]

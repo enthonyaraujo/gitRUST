@@ -569,6 +569,7 @@ fn toolbar_and_keyboard_fetch_origin_without_opening_configuration() {
             checkout: Checkout::Branch("main".into()),
             has_remote: true,
             changes: Some(ChangeCounts::default()),
+            safety: gitrust_core::workspaces::RepositorySafety::default(),
         }),
         remotes: Some(RemotesView {
             version: 27,
@@ -785,6 +786,7 @@ fn clean_workspace_shortcuts_dispatch_the_advertised_actions() {
             checkout: Checkout::Branch("main".into()),
             has_remote: true,
             changes: None,
+            safety: gitrust_core::workspaces::RepositorySafety::default(),
         }),
         ..Default::default()
     };
@@ -969,6 +971,7 @@ fn right_click_on_branch_opens_actions_without_switching() {
             checkout: Checkout::Branch("main".into()),
             has_remote: false,
             changes: Some(ChangeCounts::default()),
+            safety: gitrust_core::workspaces::RepositorySafety::default(),
         }),
         navigation: Some(NavigationView {
             refs: [Reference {
@@ -1070,6 +1073,7 @@ fn workspace_hides_success_notices_and_keeps_failures_below_tabs() {
             checkout: Checkout::Branch("main".into()),
             has_remote: true,
             changes: Some(ChangeCounts::default()),
+            safety: gitrust_core::workspaces::RepositorySafety::default(),
         }),
         changes: Some(ChangesView::default()),
         navigation: Some(NavigationView {
@@ -1126,4 +1130,71 @@ fn escape_returns_to_workspace_from_github() {
         },
     );
     assert_eq!(shell.screen, Screen::Workspace);
+}
+
+#[test]
+fn workspace_renders_safety_notices_and_sanitized_issue_detail() {
+    use gitrust_core::{
+        changes::ChangesView,
+        workspaces::{
+            Activity, ChangeCounts, Checkout, RepositorySafety, RepositoryView, Workspace,
+            WorkspaceIssue,
+        },
+    };
+
+    let ctx = Context::default();
+    let mut shell = Desktop::new(&ctx, UiOptions::default());
+    shell.enable_repository_management();
+    shell.set_repository_view(RepositoryView {
+        git_available: true,
+        activity: Activity::Idle,
+        active: Some(Workspace {
+            path: "/fixture".into(),
+            checkout: Checkout::Branch("main".into()),
+            has_remote: false,
+            changes: Some(ChangeCounts::default()),
+            safety: RepositorySafety {
+                has_lfs: true,
+                has_submodules: true,
+                is_shallow: true,
+                skipped_hooks: 2,
+            },
+        }),
+        changes: Some(ChangesView::default()),
+        issue: Some(WorkspaceIssue::Security),
+        issue_detail: Some("disallowed local config key: core.fsmonitor".into()),
+        ..Default::default()
+    });
+    ctx.enable_accesskit();
+    let tree = render(&ctx, &mut shell, input(0.0))
+        .platform_output
+        .accesskit_update
+        .expect("accessibility tree");
+    let labels: Vec<&str> = tree
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| node.label().or(node.value()))
+        .collect();
+    assert!(
+        labels
+            .iter()
+            .any(|text| text.contains("Git LFS detected: write operations and pushes are disabled")),
+        "missing LFS notice: {labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|text| text.contains("Git submodules detected: submodule entries are read-only.")),
+        "missing submodule notice: {labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|text| text.contains("2 local Git hooks detected and skipped for security.")),
+        "missing skipped hooks notice: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|text| text.contains("core.fsmonitor")),
+        "missing sanitized issue detail: {labels:?}"
+    );
 }
