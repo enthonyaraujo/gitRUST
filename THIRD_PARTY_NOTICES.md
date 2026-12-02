@@ -82,5 +82,5 @@ Stage 06 adds no Cargo dependencies. HTTPS and smart Git are supplied by the ins
 ## GitHub integration and native windowing additions
 
 - `ureq` and its `rustls` stack (with `ring` `0.17.14`, `Apache-2.0 AND ISC` — whose OpenSSL/BoringSSL/ISC redistribution notices must be bundled with binary releases in Stage 12 / Wave 7) supply native HTTPS transport with `rustls-native-certs` for system trust roots.
-- `serde` and `serde_json` decode wire and vault records; `base64`, `getrandom`, `sha2` (yanked `0.11.2` scheduled for lockfile update in Wave 1 / `SEC-17`), `subtle` (`BSD-3-Clause`), and `form_urlencoded` support OAuth/PKCE encoding and constant-time comparison.
+- `serde` and `serde_json` decode wire and vault records; `base64`, `getrandom`, `sha2`, `subtle` (`BSD-3-Clause`), and `form_urlencoded` support OAuth/PKCE encoding and constant-time comparison.
 - `secret-service` supplies encrypted Linux desktop vault I/O; `winit` (`Apache-2.0`, Linux `wayland-csd-adwaita`) supplies client-side Wayland decoration fallback; `image` supplies bounded PNG avatar decoding.
