@@ -33,7 +33,7 @@ The existing `egui` / `epaint_default_fonts` fallback configuration (`(MIT OR Ap
 4. **`emoji-icon-font.ttf`**
    - Licensed under the **MIT License**.
 
-Full upstream font license texts are distributed in the `epaint_default_fonts` crate source archive (`crates/epaint_default_fonts/fonts/` in <https://github.com/emilk/egui>) and must accompany binary release archives produced in Stage 10 (`cargo-about` / release bundle notices).
+Full upstream font license texts are distributed in the `epaint_default_fonts` crate source archive (`crates/epaint_default_fonts/fonts/` in <https://github.com/emilk/egui>) and must accompany binary release archives produced in Stage 12 / Wave 7 (`cargo-about` / release bundle notices), unless unused default fonts are excluded before packaging.
 
 ---
 
@@ -79,6 +79,8 @@ Local mutations add no Cargo dependencies or bundled assets. Git remains a separ
 
 Stage 06 adds no Cargo dependencies. HTTPS and smart Git are supplied by the installed Git executable and its transport helper. SSH uses the installed OpenSSH client. Git's credential cache and an installed Git Secret Service helper are opt-in runtime tools. These programs are invoked from the system and are not redistributed with the application. Python 3, OpenSSL and the OpenSSH server are used only by the Linux loopback test fixtures.
 
-## GitHub integration
+## GitHub integration and native windowing additions
 
-`ureq` and its rustls stack supply native HTTPS transport with `rustls-native-certs` for system trust roots, `serde` and `serde_json` decode wire and vault records, and `secret-service` supplies encrypted Linux desktop vault I/O. The application uses the workspace's existing `image` PNG decoder for bounded avatar images.
+- `ureq` and its `rustls` stack (with `ring` `0.17.14`, `Apache-2.0 AND ISC` — whose OpenSSL/BoringSSL/ISC redistribution notices must be bundled with binary releases in Stage 12 / Wave 7) supply native HTTPS transport with `rustls-native-certs` for system trust roots.
+- `serde` and `serde_json` decode wire and vault records; `base64`, `getrandom`, `sha2` (yanked `0.11.2` scheduled for lockfile update in Wave 1 / `SEC-17`), `subtle` (`BSD-3-Clause`), and `form_urlencoded` support OAuth/PKCE encoding and constant-time comparison.
+- `secret-service` supplies encrypted Linux desktop vault I/O; `winit` (`Apache-2.0`, Linux `wayland-csd-adwaita`) supplies client-side Wayland decoration fallback; `image` supplies bounded PNG avatar decoding.

@@ -6,21 +6,28 @@ This document defines the staged engineering plan for **gitRUST**. Each stage ha
 
 ## Stage Overview
 
-| Stage | Name | Status | Included in `v0.1.0` |
+| Stage | Name | Status | Included in `v1.0.0` |
 | --- | --- | --- | --- |
 | **00** | Project Foundation | Completed and integrated | Yes |
-| **01** | Design System | Completed | Yes |
+| **01** | Design System | Completed and integrated | Yes |
 | **02** | Git Engine | Completed and integrated | Yes |
 | **03** | Repository Management | Completed on Linux and integrated | Yes |
 | **04** | Changes and Commits | Completed on Linux and integrated | Yes |
-| **05** | Branches and History | Integrated | Yes |
-| **06** | Remote Operations | Integrated | Yes |
-| **07** | GitHub Integration | Linux implementation under review | Yes |
-| **08** | Cross-Platform Validation | Planned (release gate) | Yes |
-| **09** | Advanced Git Operations | Planned | Post-`v0.1.0` |
-| **10** | Additional Provider Integrations | Planned | Post-`v0.1.0` |
-| **11** | Security and Performance | Planned (Continuous + Dedicated Audit) | Post-`v0.1.0` |
-| **12** | Distribution and Release | Planned | Post-`v0.1.0` |
+| **05** | Branches and History | Completed on Linux and integrated | Yes |
+| **06** | Remote Operations | Completed on Linux and integrated | Yes |
+| **07** | GitHub Integration | Linux implementation under review (public Device Flow + PAT transition planned in Wave 5) | Yes |
+| **08** | Cross-Platform Portability & 3-OS CI Gate | Planned (Wave 6 — automatic Linux/Windows/macOS CI; Linux Tier 1 official desktop support) | Yes |
+| **09** | Daily Workflow Parity & Core Hardening | Planned (Waves 1–4 — P0/P1 Git workflows, diff/image parity, settings, security & performance hardening) | Yes |
+| **10** | Additional Provider Integrations & Advanced `v1.1` Git Workflows | Planned (Post-`v1.0.0`: interactive rebase squash/reorder, worktrees UI, full LFS/submodules, GHES, GitLab/Bitbucket) | Post-`v1.0.0` |
+| **11** | Continuous Security & Performance Auditing | Active (`2026-12-02` baseline completed; Stage D verification gates `v1.0.0`) | Continuous + `v1.0.0` Gate |
+| **12** | Distribution and Release | Planned (Wave 7 — Linux Tier 1 packaging `.deb`/`.rpm`/AppImage/Flatpak, SBOM, license notices) | Yes (Linux Tier 1) |
+
+> **Official `v1.0.0` Audit & Execution Artifacts:**
+> - [Functional Parity Audit](audits/FUNCTIONAL_PARITY.md) (`128` capabilities vs. GitHub Desktop `3.7.2-beta1` read-only reference)
+> - [Comparative Performance Audit](audits/PERFORMANCE_AUDIT.md) (`2026-12-02` baseline + `PERF-01`..`PERF-11`)
+> - [Security, Reliability & Licensing Audit](audits/SECURITY_AUDIT.md) (`SEC-01`..`SEC-17` + live `cargo-deny` check)
+> - [Backlog Traceability Matrix](audits/TRACEABILITY_MATRIX.md) (`P0-01`..`P0-20`, `P1-01`..`P1-24`, Waves `0`–`7`)
+> - [Official `v1.0.0` Release Checklist](RELEASE_CHECKLIST.md)
 
 ---
 
@@ -77,29 +84,26 @@ This document defines the staged engineering plan for **gitRUST**. Each stage ha
 - Recheck exclusive repository publication on Windows, the directory picker, graphics, filesystem notifications, signing integrations, and other portability issues against the completed MVP.
 - The initial Stage 03 Windows CI failed when a concurrently created empty directory could be replaced. The correction passed native tests on the Stage 03 merge. Track the regression through the Stage 08 validation. [First failed job](https://github.com/enthonyaraujo/gitRUST/actions/runs/45836809755/job/139967749025) · [Stage 03 merge](https://github.com/enthonyaraujo/gitRUST/actions/runs/45848058298)
 
-## First Public Milestone: `v0.1.0`
+## First Official Stable Release: `v1.0.0` (Linux Tier 1)
 
-Stages 00 through 07 form the functional MVP. Stages 04 through 07 use Linux-first development and automatic CI for formatting and Clippy, MSRV, Linux build and tests, and dependency and license auditing. Stage 08 gates the first public release and any cross-platform support announcement.
+`gitRUST` remains at `0.1.0-alpha.0` in `Cargo.toml` until **all** `v1.0.0` release criteria in [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md) pass with verifiable evidence. No Alpha/Beta label will be applied to `v1.0.0`, and no official Windows or macOS desktop support will be claimed until physical graphical and functional QA is completed on those platforms (while Windows and macOS compilation and automated tests are re-enabled in CI in Stage 08 / Wave 6).
 
-Advancing to `v0.1.0` requires:
-1. Functional completion of Stages `00`–`07` without mock or partial placeholders.
-2. Passing automated test suites and CI checks across Linux, Windows, and macOS.
-3. Verification of the security invariants defined in [`docs/SECURITY_ARCHITECTURE.md`](SECURITY_ARCHITECTURE.md) (no shell execution, explicit repository trust and local inspection policy, no plaintext secrets, strict TLS).
-4. Meeting stability and responsiveness baselines on real repositories.
+Advancing from `0.1.0-alpha.0` to `v1.0.0` requires:
+1. Closing all **20 P0 blockers (`P0-01`..`P0-20`)** and **24 P1 essentials (`P1-01`..`P1-24`)** tracked in [`docs/audits/TRACEABILITY_MATRIX.md`](audits/TRACEABILITY_MATRIX.md), including secretless **GitHub App Device Flow** (primary) + **PAT** (advanced), safe LFS/submodule detection, `>100 MiB` oversized-file warnings, skipped-hook notices, and fail-closed anti-corruption guards.
+2. Passing all automated quality, MSRV (`1.97.1`), 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`), and `cargo deny --locked check` gates.
+3. Closing all Critical/High security findings (`SEC-01`..`SEC-17`, preserving `unsafe_code = "forbid"`, shell-free execution, strict TLS, zero telemetry, and explicit security regression tests).
+4. Meeting all performance SLOs and real graphical session validation on Fedora and Ubuntu (Wayland & XWayland) with a distributed binary `<= 30 MB` and verified install/upgrade/uninstall packaging.
 
 ---
 
-## Post-`v0.1.0` Stages
+## Post-`v1.0.0` Stages (`v1.1+`)
 
-### Stage 09 — Advanced Git Operations
-- Interactive/guided stash management, cherry-pick, revert, tag management, rebase workflows, conflict resolution helpers, submodule/worktree awareness, and Git LFS status visibility.
+### Stage 10 — Advanced Git Operations & Additional Provider Integrations
+- Interactive rebase (`squash` / `reorder` local commits with Undo), `Reset to Commit…`, multi-commit range diff, Git Worktrees UI, full Submodule and Git LFS transfers, GitHub Enterprise Server (GHES), Actions job steps / re-run, CLI companion (`gitrust open`/`clone`), and optional integrations in `gitrust-providers` for GitLab, Bitbucket, and compatible self-hosted instances.
+- Explicit exclusions (out of scope): GitHub Copilot SDK, Alive WebSocket real-time notification daemon, interactive tutorial repository, usage telemetry, and proprietary Squirrel auto-updater.
 
-### Stage 10 — Additional Provider Integrations
-- Optional, user-authorized integrations in `gitrust-providers` for GitLab, Bitbucket, and compatible self-hosted instances (pull/merge request discovery, clone-from-account, status checks).
-- Native OS keychain integration for provider tokens with strict TLS verification.
+### Stage 11 — Continuous Security and Performance
+- Fuzzing of Git output parsers (`cargo-fuzz` / property-based tests), large-monorepo profiling, and targeted evaluation of `gitoxide` (`gix`) for read-intensive hotspots where justified by measurements.
 
-### Stage 11 — Security and Performance
-- Comprehensive threat-model review, fuzzing of Git output parsers (`cargo-fuzz` / property-based tests), memory/CPU profiling on large monorepos, and targeted evaluation of `gitoxide` (`gix`) for read-intensive hotspots where justified by measurements.
-
-### Stage 12 — Distribution and Release
-- Reproducible release pipelines, code signing, SBOM/provenance generation, Linux desktop integration (`.desktop`, AppStream metainfo, Flatpak / distro packaging artifacts), Windows installer, and macOS app bundle.
+### Stage 12 — Cross-Platform Physical QA & Distribution Expansion
+- Linux Tier 1 packaging (`.desktop`, AppStream metainfo, `.deb`, `.rpm`, AppImage / Flatpak, SHA-256, SBOM, full third-party license notices) ships as part of `v1.0.0` Wave 7. Windows installers (MSI/winget) and signed macOS `.app`/`.dmg` bundles follow physical graphical QA on Windows and macOS.

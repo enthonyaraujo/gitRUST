@@ -8,12 +8,12 @@ For architectural details on threat boundaries and mitigations, see [`docs/SECUR
 
 ## Supported Versions
 
-gitRUST is currently in pre-release development (`Stage 00 — Project Foundation`, pre-`v0.1.0`). Security fixes are applied exclusively to the latest development branch (`main`) until the first public release (`v0.1.0`) is tagged.
+gitRUST is currently in pre-release development (`v0.1.0-alpha.0`, preparing for `v1.0.0` Linux Tier 1 official release). Security fixes are applied to the active development branch (`main`) until `v1.0.0` is tagged. See [`docs/audits/SECURITY_AUDIT.md`](docs/audits/SECURITY_AUDIT.md) for currently tracked security findings and remediation waves.
 
 | Version | Supported |
 | --- | --- |
-| `main` (pre-`v0.1.0`) | Yes |
-| `< 0.1.0` snapshots | Latest commit on `main` only |
+| `main` (`0.1.0-alpha.0` / pre-`v1.0.0`) | Yes |
+| `< 1.0.0` snapshots | Latest commit on `main` only |
 
 ---
 

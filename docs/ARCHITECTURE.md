@@ -1,6 +1,6 @@
 # Architecture Overview
 
-> **Document Scope:** Reflects the Stage 00 foundation and the Stage 01 native shell. [UI architecture](UI_ARCHITECTURE.md) details the presentation layer. Later roadmap stages describe the target architecture. Planned subsystems are explicitly labeled as not yet implemented.
+> **Document Scope:** Reflects the active 6-crate workspace architecture through Stage 07.1 (Linux implementation under review). [UI architecture](UI_ARCHITECTURE.md) details the presentation layer, and [`docs/audits/TRACEABILITY_MATRIX.md`](audits/TRACEABILITY_MATRIX.md) tracks the `v1.0.0` hardening and parity waves.
 
 ---
 
@@ -30,7 +30,7 @@ flowchart TD
     app --> core
     app --> git
     app --> storage
-    app -.->|"integration tests"| providers
+    app --> providers
     ui --> core
     git --> core
     storage --> core
@@ -41,12 +41,12 @@ flowchart TD
 
 | Crate | Status | Responsibility | External Dependencies |
 | --- | --- | --- | --- |
-| `gitrust-core` | **Implemented** | Pure domain models, workspace actions and snapshots, runtime diagnostics, and the deterministic `AppEvent` reducer. | None (`std` only) |
+| `gitrust-core` | **Implemented** | Pure domain models, workspace/changes/navigation/remotes/GitHub contracts, runtime diagnostics, and the deterministic `AppEvent` reducer. | None (`std` only) |
 | `gitrust-ui` | **Implemented** | Native `egui` shell and design system decoupled from OS windowing and headlessly testable via `egui::Context`. | `gitrust-core`, `egui` |
-| `gitrust-app` | **Stage 04 implementation** | Native entrypoint, workspace coordinator, dialogs, watcher lifecycle and reconciliation of changes and commits. | `gitrust-core`, `gitrust-git`, `gitrust-storage`, `gitrust-ui`, `eframe`, `egui`, `rfd`, `notify`, `crossbeam-channel`, `tracing`, `tracing-subscriber` |
-| `gitrust-git` | **Stage 06 implementation** | Typed repository discovery, inspection, provisioning, local writes and explicit remote operations. Owns scheduling, subprocess policy and byte-oriented parsing. | `gitrust-core`, `process-wrap`, `tempfile`, `url`, `rustix` (Linux/macOS) |
-| `gitrust-storage` | **Stage 03 implementation** | Versioned preferences and workspace catalog, with native local paths and atomic file replacement. | `gitrust-core`, `directories`, `tempfile` |
-| `gitrust-providers` | **Stage 07 implementation** | GitHub.com Device Flow and REST under a strict HTTPS policy. Stage 10 covers additional providers. | `gitrust-core`, `ureq`, `rustls-native-certs`, `serde`, `serde_json` |
+| `gitrust-app` | **Active (Stages 00–07.1)** | Native entrypoint (`gitrust`), workspace coordinator, GitHub actor, native file/OAuth/desktop integrations, watcher lifecycle, and `eframe`/`wgpu` bootstrap. | `gitrust-core`, `gitrust-git`, `gitrust-storage`, `gitrust-ui`, `gitrust-providers`, `eframe`, `egui`, `rfd`, `notify`, `crossbeam-channel`, `image`, `tracing`, `tracing-subscriber`; Linux: `winit`, `rustix`, `tempfile` |
+| `gitrust-git` | **Active (Stages 02–06)** | Typed repository discovery, inspection, provisioning, local writes, branch/merge/stash/rebase operations, and explicit HTTPS/SSH remote operations. | `gitrust-core`, `process-wrap`, `tempfile`, `url`; Unix: `rustix` |
+| `gitrust-storage` | **Active (Stages 03 & 07 Linux)** | Versioned preferences, recents, workspace approvals, GitHub bindings, and Linux Secret Service credential vault (Windows/macOS vaults planned in Wave 5). | `gitrust-core`, `directories`, `tempfile`; Linux: `secret-service` |
+| `gitrust-providers` | **Active (Stage 07 under review)** | Native GitHub REST and authentication flows under strict HTTPS policy. Additional providers remain post-`v1.0.0` (Stage 10). | `gitrust-core`, `ureq`, `rustls-native-certs`, `serde`, `serde_json`, `base64`, `getrandom`, `sha2`, `subtle`, `form_urlencoded`, `crossbeam-channel` |
 
 ### Documented Adjustments to the Reference Directory Layout
 
