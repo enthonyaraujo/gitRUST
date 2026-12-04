@@ -989,3 +989,152 @@ fn remote_snapshot_and_push_preserve_non_utf8_branch_names() {
         RemoteNotice::Pushed
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)] // Exercise non-ff rejection, stale-lease protection, and pinned force push.
+fn force_push_with_lease_succeeds_when_oid_matches_and_rejects_concurrent_remote_update() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let (fixture, engine, repo) = setup();
+    add(&engine, &repo, "origin", server.url("public"));
+    fixture.write("note.txt", "v1\n");
+    fixture.commit("v1");
+    assert_eq!(
+        run(&engine, &repo, push("origin", "main", true, server.auth())),
+        RemoteNotice::Pushed
+    );
+    assert_eq!(
+        run(
+            &engine,
+            &repo,
+            RemoteAction::Fetch(vec!["origin".into()], server.auth())
+        ),
+        RemoteNotice::Fetched
+    );
+    let snap = snapshot(&engine, &repo);
+    let pinned_oid = snap.upstream_oid.clone().expect("resolved upstream oid");
+
+    // Rewrite local history so regular push is non-fast-forward.
+    fixture.write("note.txt", "amended\n");
+    fixture.git(["add", "--", "note.txt"]);
+    fixture.git(["commit", "--amend", "-m", "v1 amended"]);
+    assert_eq!(
+        run(&engine, &repo, push("origin", "main", false, server.auth())),
+        RemoteNotice::NonFastForward
+    );
+
+    // Local CAS rejects mismatched expected OID before touching the network.
+    let wrong_oid = "0".repeat(pinned_oid.as_str().len());
+    let stale_err = submit(
+        &engine,
+        Request::Remote(
+            repo.clone(),
+            Box::new(RemoteRequest {
+                expected: snapshot(&engine, &repo),
+                status: Some(Arc::new(status(&engine, &repo, false))),
+                action: RemoteAction::ForcePushWithLease {
+                    remote: "origin".into(),
+                    branch: "main".into(),
+                    expected_remote_oid: wrong_oid,
+                    auth: server.auth(),
+                },
+                bridge: None,
+                progress: None,
+                rebase: None,
+            }),
+        ),
+    )
+    .result;
+    assert!(matches!(stale_err, Err(GitError::StaleSnapshot)));
+
+    // Simulate a concurrent push from another collaborator updating the remote directly.
+    let remote_bare = server.directory.path().join("public.git");
+    let collab = Fixture::new(&[]);
+    collab.git([
+        "remote",
+        "add",
+        "origin",
+        remote_bare.to_str().expect("utf8 path"),
+    ]);
+    let fetch_out = fixture_command(collab.path())
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .args(["fetch", "origin", "main"])
+        .output()
+        .expect("collab fetch");
+    assert!(fetch_out.status.success());
+    collab.git(["reset", "--hard", "FETCH_HEAD"]);
+    collab.write("collab.txt", "concurrent push\n");
+    collab.commit("concurrent collaborator commit");
+    let push_out = fixture_command(collab.path())
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .args(["push", "origin", "HEAD:refs/heads/main"])
+        .output()
+        .expect("collab push");
+    assert!(push_out.status.success());
+    let collab_tip = collab.oid("HEAD");
+
+    // Force push pinned to the old OID MUST fail safely without overwriting collaborator commit.
+    assert_eq!(
+        run(
+            &engine,
+            &repo,
+            RemoteAction::ForcePushWithLease {
+                remote: "origin".into(),
+                branch: "main".into(),
+                expected_remote_oid: pinned_oid.as_str().to_owned(),
+                auth: server.auth(),
+            }
+        ),
+        RemoteNotice::Stale
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &fixture_command(&remote_bare)
+                .args(["rev-parse", "refs/heads/main"])
+                .output()
+                .expect("remote tip")
+                .stdout
+        )
+        .trim(),
+        collab_tip.as_str()
+    );
+
+    // After fetching the new remote tip, force push with lease pinned to the current OID succeeds.
+    assert_eq!(
+        run(
+            &engine,
+            &repo,
+            RemoteAction::Fetch(vec!["origin".into()], server.auth())
+        ),
+        RemoteNotice::Fetched
+    );
+    let refreshed = snapshot(&engine, &repo)
+        .upstream_oid
+        .expect("refreshed upstream oid");
+    assert_eq!(refreshed, collab_tip);
+    assert_eq!(
+        run(
+            &engine,
+            &repo,
+            RemoteAction::ForcePushWithLease {
+                remote: "origin".into(),
+                branch: "main".into(),
+                expected_remote_oid: refreshed.as_str().to_owned(),
+                auth: server.auth(),
+            }
+        ),
+        RemoteNotice::Pushed
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &fixture_command(&remote_bare)
+                .args(["rev-parse", "refs/heads/main"])
+                .output()
+                .expect("updated remote tip")
+                .stdout
+        )
+        .trim(),
+        fixture.oid("HEAD").as_str()
+    );
+}

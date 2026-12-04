@@ -177,6 +177,11 @@ pub(super) enum Dialog {
     Fetch(Vec<Remote>),
     Pull(Remote),
     Push(Remote),
+    ForcePush {
+        remote: Remote,
+        branch: String,
+        expected_oid: String,
+    },
     Abort,
 }
 
@@ -391,6 +396,14 @@ impl RemoteUi {
                 self.open(view, Dialog::Push(remote.clone()));
                 ui.close();
             }
+            if let Some(dialog) = force_push_dialog(view, remote, tracked && writable)
+                && ui
+                    .button(l.local("Force push with lease…", "Force push seguro…"))
+                    .clicked()
+            {
+                self.open(view, dialog);
+                ui.close();
+            }
         });
         ui.horizontal_wrapped(|ui| {
             for (label, mode) in [
@@ -464,7 +477,31 @@ impl RemoteUi {
                 .then_some(RepositoryAction::Cancel);
         }
         if let Some(notice) = view.notice.filter(|notice| actionable_notice(*notice)) {
-            ui.colored_label(p.muted, notice_text(notice, l));
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(p.muted, notice_text(notice, l));
+                if notice == RemoteNotice::NonFastForward
+                    && !view.rebase.in_progress()
+                    && view.current.is_some()
+                    && let Some((remote_name, upstream_branch)) = &view.upstream
+                    && let Some(expected_oid) = &view.upstream_oid
+                    && let Some(remote) = view
+                        .entries
+                        .iter()
+                        .find(|entry| &entry.name == remote_name && entry.push.is_some())
+                    && ui
+                        .small_button(l.local("Force push with lease…", "Force push seguro…"))
+                        .clicked()
+                {
+                    self.open(
+                        view,
+                        Dialog::ForcePush {
+                            remote: remote.clone(),
+                            branch: upstream_branch.clone(),
+                            expected_oid: expected_oid.clone(),
+                        },
+                    );
+                }
+            });
         }
         if view.rebase.in_progress() {
             ui.colored_label(
@@ -547,12 +584,28 @@ impl RemoteUi {
                     self.form(ui, view, &dialog, linked, l, p);
                 });
             ui.horizontal_wrapped(|ui| {
-                let submit = ui
-                    .add_enabled_ui(!view.busy, |ui| c::primary(ui, label, p))
-                    .inner
-                    .clicked();
-                let cancel = ui.button(l.text(Text::Cancel)).clicked();
-                (submit, cancel)
+                let destructive = matches!(
+                    dialog,
+                    Dialog::ForcePush { .. } | Dialog::Remove(_) | Dialog::Abort
+                );
+                if destructive {
+                    let cancel = ui.button(l.text(Text::Cancel));
+                    if ui.memory(|memory| memory.focused().is_none()) {
+                        cancel.request_focus();
+                    }
+                    let submit = ui
+                        .add_enabled_ui(!view.busy, |ui| c::primary(ui, label, p))
+                        .inner
+                        .clicked();
+                    (submit, cancel.clicked())
+                } else {
+                    let submit = ui
+                        .add_enabled_ui(!view.busy, |ui| c::primary(ui, label, p))
+                        .inner
+                        .clicked();
+                    let cancel = ui.button(l.text(Text::Cancel)).clicked();
+                    (submit, cancel)
+                }
             })
             .inner
         });
@@ -657,10 +710,48 @@ impl RemoteUi {
                 );
             }
             Dialog::Push(remote) => self.push_fields(ui, view, remote, linked, l),
+            Dialog::ForcePush {
+                remote,
+                branch,
+                expected_oid,
+            } => self.force_push_fields(ui, remote, branch, expected_oid, linked, l, p),
             Dialog::Abort => {
                 ui.label(l.local("Restore the pre-rebase state. New work blocks abort.", "Restaurar o estado anterior ao rebase. Alterações posteriores impedem o aborto."));
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn force_push_fields(
+        &mut self,
+        ui: &mut Ui,
+        remote: &Remote,
+        branch: &str,
+        expected_oid: &str,
+        linked: bool,
+        l: Language,
+        p: Palette,
+    ) {
+        ui.colored_label(
+            p.error,
+            l.local(
+                "This rewrites remote history using --force-with-lease. Commits on the remote branch not in your local history will be overwritten. Fails safely if someone else pushed since your last fetch.",
+                "Isto reescreve o histórico remoto usando --force-with-lease. Commits na branch remota fora do histórico local serão sobrescritos. Falha com segurança se outra pessoa enviou commits desde o último fetch.",
+            ),
+        );
+        endpoint_line(ui, &remote.name, remote.push.as_deref(), l);
+        ui.label(format!(
+            "{} · {}/{branch} ({})",
+            l.local("Target pinned to", "Alvo fixado em"),
+            remote.name,
+            &expected_oid[..expected_oid.len().min(12)]
+        ));
+        self.auth.show(
+            ui,
+            remote.push.as_deref().is_some_and(ssh_url),
+            linked && remote.push.as_deref().is_some_and(github_https),
+            l,
+        );
     }
 
     fn push_fields(
@@ -765,9 +856,32 @@ impl RemoteUi {
                 track: self.track,
                 auth: self.auth.take(remote.push.as_deref().is_some_and(ssh_url)),
             },
+            Dialog::ForcePush {
+                remote,
+                branch,
+                expected_oid,
+            } => Action::ForcePushWithLease {
+                remote: remote.name,
+                branch,
+                expected_remote_oid: expected_oid,
+                auth: self.auth.take(remote.push.as_deref().is_some_and(ssh_url)),
+            },
             Dialog::Abort => Action::AbortRebase,
         }
     }
+}
+
+fn force_push_dialog(view: &RemotesView, remote: &Remote, enabled: bool) -> Option<Dialog> {
+    if !enabled || view.rebase.in_progress() || view.current.is_none() || remote.push.is_none() {
+        return None;
+    }
+    let (_, branch) = view.upstream.as_ref()?;
+    let expected_oid = view.upstream_oid.as_ref()?;
+    Some(Dialog::ForcePush {
+        remote: remote.clone(),
+        branch: branch.clone(),
+        expected_oid: expected_oid.clone(),
+    })
 }
 
 fn github_https(endpoint: &str) -> bool {
@@ -864,6 +978,7 @@ fn dialog_title(dialog: &Dialog, l: Language) -> &'static str {
         Dialog::Fetch(_) => l.local("Confirm fetch", "Confirmar fetch"),
         Dialog::Pull(_) => l.local("Confirm pull", "Confirmar pull"),
         Dialog::Push(_) => l.local("Confirm push", "Confirmar push"),
+        Dialog::ForcePush { .. } => l.local("Force push with lease", "Forçar envio com lease"),
         Dialog::Abort => l.local("Confirm rebase abort", "Confirmar aborto do rebase"),
     }
 }

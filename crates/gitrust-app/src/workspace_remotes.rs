@@ -58,6 +58,10 @@ impl Coordinator {
             version: self.remotes.version,
             entries: Arc::from(snapshot.entries.clone()),
             upstream: snapshot.upstream.clone(),
+            upstream_oid: snapshot
+                .upstream_oid
+                .as_ref()
+                .map(|oid| oid.as_str().to_owned()),
             current: snapshot.current.clone(),
             ahead_behind: snapshot.divergence,
             worktree_dirty: snapshot.worktree_dirty,
@@ -117,6 +121,7 @@ impl Coordinator {
                 Some((Some(name), false))
             }
             RemoteAction::Push { remote, auth, .. }
+            | RemoteAction::ForcePushWithLease { remote, auth, .. }
                 if matches!(auth.credential, Credential::LinkedAccount) =>
             {
                 Some((Some(remote), true))

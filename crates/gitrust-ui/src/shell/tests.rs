@@ -1601,3 +1601,154 @@ fn discard_dialog_uses_trash_by_default_and_offers_permanent_fallback_only_after
                 )
     ));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)] // Exercise toolbar Pull/Diverged promotion and ForcePushWithLease confirmation.
+fn toolbar_promotes_pull_diverged_and_force_push_with_lease_confirmation() {
+    use gitrust_core::{
+        changes::ChangesView,
+        remotes::{Remote, RemoteAction, RemoteNotice, RemotesView},
+        workspaces::{
+            Activity, ChangeCounts, Checkout, RepositorySafety, RepositoryView, Workspace,
+        },
+    };
+
+    let ctx = Context::default();
+    let mut shell = Desktop::new(&ctx, UiOptions::default());
+    shell.enable_repository_management();
+    let pinned = "c".repeat(40);
+    let make_view = |ahead_behind, notice| RepositoryView {
+        git_available: true,
+        activity: Activity::Idle,
+        active: Some(Workspace {
+            path: "/fixture".into(),
+            checkout: Checkout::Branch("main".into()),
+            has_remote: true,
+            changes: Some(ChangeCounts::default()),
+            safety: RepositorySafety::default(),
+        }),
+        changes: Some(ChangesView::default()),
+        remotes: Some(RemotesView {
+            version: 14,
+            upstream: Some(("origin".into(), "main".into())),
+            upstream_oid: Some(pinned.clone()),
+            current: Some("main".into()),
+            ahead_behind,
+            notice,
+            entries: [Remote {
+                name: "origin".into(),
+                fetch: Some("https://github.com/fixture/example.git".into()),
+                push: Some("https://github.com/fixture/example.git".into()),
+            }]
+            .into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let labels = |shell: &mut Desktop, time: f64| -> Vec<String> {
+        let _ = render(&ctx, shell, input(time));
+        ctx.disable_accesskit();
+        ctx.enable_accesskit();
+        render(&ctx, shell, input(time + 0.01))
+            .platform_output
+            .accesskit_update
+            .expect("accessibility tree")
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().map(str::to_owned))
+            .collect()
+    };
+
+    // Behind-only promotes Pull origin (↓ 2 commits).
+    shell.set_repository_view(make_view(Some((0, 2)), None));
+    let seen = labels(&mut shell, 0.0);
+    assert!(
+        seen.iter()
+            .any(|label| label.contains("Pull origin") && label.contains("↓ 2 commits")),
+        "missing Pull promotion: {seen:?}"
+    );
+
+    // Diverged promotes Pull origin with ↓ 2 ↑ 3 indicator.
+    shell.set_repository_view(make_view(Some((3, 2)), Some(RemoteNotice::NonFastForward)));
+    let seen = labels(&mut shell, 0.1);
+    assert!(
+        seen.iter()
+            .any(|label| label.contains("Pull origin") && label.contains("↓ 2 ↑ 3")),
+        "missing Diverged promotion: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|label| label == "Force push with lease…"),
+        "missing force-push recovery button: {seen:?}"
+    );
+
+    // Click "Force push with lease…" -> opens confirmation modal, then confirm dispatches OID-pinned ForcePushWithLease.
+    let click = |shell: &mut Desktop, target: &str, time: f64| {
+        let _ = render(&ctx, shell, input(time));
+        ctx.disable_accesskit();
+        ctx.enable_accesskit();
+        let tree = render(&ctx, shell, input(time + 0.01))
+            .platform_output
+            .accesskit_update
+            .expect("accessibility tree");
+        let bounds = tree
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some(target))
+                    .then(|| node.bounds())
+                    .flatten()
+            })
+            .unwrap_or_else(|| panic!("missing button {target}"));
+        #[allow(clippy::cast_possible_truncation)]
+        let pos = Pos2::new(
+            f64::midpoint(bounds.x0, bounds.x1) as f32,
+            f64::midpoint(bounds.y0, bounds.y1) as f32,
+        );
+        let _ = render(
+            &ctx,
+            shell,
+            RawInput {
+                events: vec![Event::PointerMoved(pos)],
+                ..input(time + 0.02)
+            },
+        );
+        for (pressed, dt) in [(true, 0.03), (false, 0.04)] {
+            let _ = render(
+                &ctx,
+                shell,
+                RawInput {
+                    events: vec![Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..input(time + dt)
+                },
+            );
+        }
+    };
+
+    let _ = shell.take_repository_action();
+    click(&mut shell, "Force push with lease…", 0.2);
+    assert!(
+        shell.take_repository_action().is_none(),
+        "force push must require confirmation modal"
+    );
+    click(&mut shell, "Force push with lease", 0.4);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Remote(intent))
+            if intent.version == 14
+                && matches!(
+                    intent.action,
+                    RemoteAction::ForcePushWithLease {
+                        ref remote,
+                        ref branch,
+                        ref expected_remote_oid,
+                        ..
+                    } if remote == "origin" && branch == "main" && expected_remote_oid == &pinned
+                )
+    ));
+}

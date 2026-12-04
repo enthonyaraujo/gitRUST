@@ -31,6 +31,8 @@ pub struct RemoteSnapshot {
     pub entries: Vec<Remote>,
     /// Configured remote and upstream branch.
     pub upstream: Option<(String, String)>,
+    /// Last-fetched object ID of the remote-tracking upstream ref (`refs/remotes/<remote>/<branch>`).
+    pub upstream_oid: Option<ObjectId>,
     /// Current branch display name (lossy UTF-8 when raw branch bytes are non-UTF-8).
     pub current: Option<String>,
     /// Exact byte representation of the current local branch name (`refs/heads/<bytes>`).
@@ -233,11 +235,31 @@ impl Runner<'_> {
         } else {
             None
         };
+        let upstream_oid = parsed.upstream.as_ref().and_then(|(remote, branch)| {
+            let tracking = format!("refs/remotes/{remote}/{branch}^{{commit}}");
+            let out = self
+                .run(
+                    Some(cwd),
+                    GitCommandSpec::new(Builtin::RevParse).args([
+                        "--verify",
+                        "--end-of-options",
+                        &tracking,
+                    ]),
+                    &[],
+                    self.limits,
+                )
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            super::object(strip_line_end(&out.stdout).ok()?, width).ok()
+        });
         Ok(RemoteSnapshot {
             entries: parsed.entries,
             current,
             current_bytes,
             upstream: parsed.upstream,
+            upstream_oid,
             divergence: status.as_ref().and_then(|status| status.branch.divergence),
             worktree_dirty: status.is_some_and(|status| !status.entries.is_empty()),
             rebase: rebase_path(repo)?.is_some(),
@@ -268,6 +290,7 @@ impl Runner<'_> {
                 request.action,
                 RemoteAction::Pull(..)
                     | RemoteAction::Push { .. }
+                    | RemoteAction::ForcePushWithLease { .. }
                     | RemoteAction::Publish { .. }
                     | RemoteAction::RebaseLocal(_)
                     | RemoteAction::CheckoutReview { .. }
@@ -300,7 +323,22 @@ impl Runner<'_> {
                 branch,
                 track,
                 auth,
-            } => self.push(repo, width, request, remote, branch, *track, auth)?,
+            } => self.push(repo, width, request, remote, branch, *track, None, auth)?,
+            RemoteAction::ForcePushWithLease {
+                remote,
+                branch,
+                expected_remote_oid,
+                auth,
+            } => self.push(
+                repo,
+                width,
+                request,
+                remote,
+                branch,
+                false,
+                Some(expected_remote_oid.as_str()),
+                auth,
+            )?,
             RemoteAction::Publish {
                 remote,
                 url,
@@ -379,7 +417,7 @@ impl Runner<'_> {
         if selected(&updated.expected, name)?.push.as_deref() != Some(url) {
             return Err(GitError::StaleSnapshot);
         }
-        self.push(repo, width, &updated, name, branch, true, auth)
+        self.push(repo, width, &updated, name, branch, true, None, auth)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -772,6 +810,7 @@ impl Runner<'_> {
         remote: &str,
         target: &str,
         track: bool,
+        force_with_lease_oid: Option<&str>,
         auth: &Auth,
     ) -> Result<RemoteResult, GitError> {
         branch_name(target)?;
@@ -800,16 +839,24 @@ impl Runner<'_> {
             return Err(GitError::StaleSnapshot);
         }
         let refspec = format!("{}:refs/heads/{target}", head.as_str());
-        let command = GitCommandSpec::new(Builtin::Push).args([
+        let mut command = GitCommandSpec::new(Builtin::Push).args([
             "--porcelain",
             "--no-verify",
             "--no-follow-tags",
             "--recurse-submodules=no",
             "--progress",
-            "--",
-            endpoint.as_str(),
-            &refspec,
         ]);
+        if let Some(expected_oid) = force_with_lease_oid {
+            let expected = super::object(expected_oid.as_bytes(), width)?;
+            if snapshot.upstream_oid.as_ref() != Some(&expected) {
+                return Err(GitError::StaleSnapshot);
+            }
+            command = command.arg(format!(
+                "--force-with-lease=refs/heads/{target}:{}",
+                expected.as_str()
+            ));
+        }
+        let command = command.args(["--", endpoint.as_str(), &refspec]);
         let lines = self.transfer(cwd, command, &endpoint, auth, request, true)?;
         if track
             && (self.prepare(repo).is_err()

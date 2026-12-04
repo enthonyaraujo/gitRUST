@@ -19,6 +19,13 @@ use crate::{
     theme::{Palette, weight},
 };
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ToolbarRemote<'a> {
+    Push(&'a Remote, u64),
+    Pull(&'a Remote, u64),
+    Diverged(&'a Remote, u64, u64),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum FormKind {
     Open,
@@ -266,11 +273,17 @@ impl ManagerUi {
     }
 
     pub(super) fn pending_push(&self) -> Option<(&Remote, u64)> {
+        match self.toolbar_remote()? {
+            ToolbarRemote::Push(remote, ahead) => Some((remote, ahead)),
+            ToolbarRemote::Pull(..) | ToolbarRemote::Diverged(..) => None,
+        }
+    }
+
+    pub(super) fn toolbar_remote(&self) -> Option<ToolbarRemote<'_>> {
         let view = self.view.remotes.as_ref()?;
         let (ahead, behind) = view.ahead_behind?;
         let (upstream, _) = view.upstream.as_ref()?;
-        if ahead == 0
-            || behind != 0
+        if (ahead == 0 && behind == 0)
             || view.current.is_none()
             || view.rebase.in_progress()
             || self.view.active.as_ref()?.changes.is_none()
@@ -280,8 +293,15 @@ impl ManagerUi {
         let remote = view
             .entries
             .iter()
-            .find(|remote| &remote.name == upstream && remote.push.is_some())?;
-        Some((remote, ahead))
+            .find(|remote| &remote.name == upstream)?;
+        match (ahead > 0, behind > 0) {
+            (true, false) if remote.push.is_some() => Some(ToolbarRemote::Push(remote, ahead)),
+            (false, true) if remote.fetch.is_some() => Some(ToolbarRemote::Pull(remote, behind)),
+            (true, true) if remote.fetch.is_some() => {
+                Some(ToolbarRemote::Diverged(remote, ahead, behind))
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn remote_dialog(&self, action: Command) -> Option<RemoteDialog> {
@@ -290,10 +310,15 @@ impl ManagerUi {
         if !self.usable() || self.view.activity != Activity::Idle {
             return None;
         }
-        let remote = (action == Command::Push)
-            .then(|| self.pending_push().map(|(remote, _)| remote))
-            .flatten()
-            .or_else(|| self.remotes.selected(view))?;
+        let remote = match (action, self.toolbar_remote()) {
+            (Command::Push, Some(ToolbarRemote::Push(remote, _)))
+            | (
+                Command::Pull,
+                Some(ToolbarRemote::Pull(remote, _) | ToolbarRemote::Diverged(remote, ..)),
+            ) => Some(remote),
+            _ => None,
+        }
+        .or_else(|| self.remotes.selected(view))?;
         let tracked = view
             .upstream
             .as_ref()

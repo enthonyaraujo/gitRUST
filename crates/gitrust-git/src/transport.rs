@@ -471,6 +471,8 @@ pub(crate) fn network_notice(bytes: &[u8], writing: bool) -> RemoteNotice {
     .any(|cause| text.contains(cause))
     {
         RemoteNotice::Authentication
+    } else if text.contains("stale info") {
+        RemoteNotice::Stale
     } else if text.contains("non-fast-forward") || text.contains("fetch first") {
         RemoteNotice::NonFastForward
     } else if text.contains("[remote rejected]") || text.contains("pre-receive hook declined") {

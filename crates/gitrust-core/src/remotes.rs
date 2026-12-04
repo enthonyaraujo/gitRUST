@@ -87,6 +87,7 @@ pub struct RemotesView {
     pub version: u64,
     pub entries: Arc<[Remote]>,
     pub upstream: Option<(String, String)>,
+    pub upstream_oid: Option<String>,
     pub current: Option<String>,
     pub ahead_behind: Option<(u64, u64)>,
     pub worktree_dirty: bool,
@@ -131,6 +132,12 @@ pub enum RemoteAction {
         remote: String,
         branch: String,
         track: bool,
+        auth: Auth,
+    },
+    ForcePushWithLease {
+        remote: String,
+        branch: String,
+        expected_remote_oid: String,
         auth: Auth,
     },
     Publish {
