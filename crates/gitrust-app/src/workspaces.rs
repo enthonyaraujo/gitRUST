@@ -514,6 +514,23 @@ impl Coordinator {
         }
     }
 
+    pub(super) fn open_editor_file(&mut self, worktree: &Path, target: &Path) {
+        let allowed = worktree
+            .canonicalize()
+            .ok()
+            .zip(target.canonicalize().ok())
+            .filter(|(root, file)| file.starts_with(root) && file.is_file());
+        let Some((_, file)) = allowed else {
+            self.view.issue = Some(WorkspaceIssue::DesktopToolFailed);
+            self.view.issue_detail = None;
+            return;
+        };
+        if launch_desktop_tool(DesktopTool::Editor, &file).is_err() {
+            self.view.issue = Some(WorkspaceIssue::DesktopToolFailed);
+            self.view.issue_detail = None;
+        }
+    }
+
     fn folder_dialog(&mut self, for_destination: bool) {
         if self.dialog_open {
             return;
@@ -954,7 +971,7 @@ fn launch_desktop_tool(tool: DesktopTool, path: &Path) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
 
     let path = path.canonicalize()?;
-    if !path.is_dir() {
+    if !(path.is_dir() || (tool == DesktopTool::Editor && path.is_file())) {
         return Err(std::io::ErrorKind::NotADirectory.into());
     }
     let candidates: &[&str] = match tool {
@@ -973,7 +990,11 @@ fn launch_desktop_tool(tool: DesktopTool, path: &Path) -> std::io::Result<()> {
     let mut command = Command::new(executable);
     match tool {
         DesktopTool::Editor => {
-            command.args(["--new-window", "--"]).arg(&path);
+            if path.is_dir() {
+                command.args(["--new-window", "--"]).arg(&path);
+            } else {
+                command.arg("--").arg(&path);
+            }
         }
         DesktopTool::Terminal => {
             command

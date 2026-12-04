@@ -395,6 +395,13 @@ pub enum MutationAction {
         /// Expected HEAD commit object ID for compare-and-swap protection.
         expected_head: crate::ObjectId,
     },
+    /// Resolve a conflicted path using ours or theirs and stage the resolution.
+    ResolveConflict {
+        /// Repository-relative conflicted path.
+        path: PathBuf,
+        /// Side to keep.
+        strategy: gitrust_core::changes::ConflictResolution,
+    },
 }
 
 impl fmt::Debug for MutationAction {
@@ -406,6 +413,7 @@ impl fmt::Debug for MutationAction {
             Self::Discard { .. } => "Discard",
             Self::Commit(_) => "Commit",
             Self::UndoLastCommit { .. } => "UndoLastCommit",
+            Self::ResolveConflict { .. } => "ResolveConflict",
             Self::Navigate(_) => "Navigate",
         })
     }
@@ -418,6 +426,7 @@ impl Mutation {
             MutationAction::Discard { .. }
                 | MutationAction::Commit(CommitDraft { amend: true, .. })
                 | MutationAction::UndoLastCommit { .. }
+                | MutationAction::ResolveConflict { .. }
                 | MutationAction::Navigate(_)
         ) {
             OperationSafetyClass::DestructiveWrite
@@ -432,6 +441,18 @@ impl Mutation {
 /// # Errors
 /// Returns an error for paths unrepresentable on the current platform.
 pub fn change_rows(status: &RepositoryStatus) -> Result<Vec<ChangedPath>, GitError> {
+    change_rows_with_conflicts(None, status)
+}
+
+/// Convert porcelain entries into rows and, when a worktree root is supplied,
+/// count on-disk `<<<<<<<` conflict markers for unmerged entries safely without following symlinks.
+///
+/// # Errors
+/// Returns an error for paths unrepresentable on the current platform.
+pub fn change_rows_with_conflicts(
+    worktree: Option<&std::path::Path>,
+    status: &RepositoryStatus,
+) -> Result<Vec<ChangedPath>, GitError> {
     let mut rows = Vec::with_capacity(status.entries.len());
     for entry in &status.entries {
         let path = entry.path.to_path_buf()?;
@@ -440,7 +461,7 @@ pub fn change_rows(status: &RepositoryStatus) -> Result<Vec<ChangedPath>, GitErr
             _ => None,
         };
         let modes = entry.modes.unwrap_or_default();
-        let mut add = |side, status, mode_changed| {
+        let mut add = |side, status, mode_changed, conflict| {
             rows.push(ChangedPath {
                 key: ChangeKey {
                     path: path.clone(),
@@ -451,11 +472,30 @@ pub fn change_rows(status: &RepositoryStatus) -> Result<Vec<ChangedPath>, GitErr
                     .then(|| sources.clone())
                     .flatten(),
                 mode_changed,
+                conflict,
             });
         };
         match entry.kind {
-            EntryKind::Untracked => add(ChangeSide::Untracked, '?', false),
-            EntryKind::Unmerged { .. } => add(ChangeSide::Conflict, 'U', false),
+            EntryKind::Untracked => add(ChangeSide::Untracked, '?', false, None),
+            EntryKind::Unmerged { modes, .. } => {
+                let ours_present = modes[1] != 0;
+                let theirs_present = modes[2] != 0;
+                let kind = if ours_present && theirs_present {
+                    gitrust_core::changes::ConflictKind::Content
+                } else {
+                    gitrust_core::changes::ConflictKind::ModifyDelete {
+                        ours_present,
+                        theirs_present,
+                    }
+                };
+                let markers = worktree.and_then(|root| count_conflict_markers(root, &path));
+                add(
+                    ChangeSide::Conflict,
+                    'U',
+                    false,
+                    Some(gitrust_core::changes::ConflictInfo { kind, markers }),
+                );
+            }
             EntryKind::Ignored => {}
             _ => {
                 if let Some(mark) = entry.index.and_then(change_letter) {
@@ -463,6 +503,7 @@ pub fn change_rows(status: &RepositoryStatus) -> Result<Vec<ChangedPath>, GitErr
                         ChangeSide::Staged,
                         mark,
                         modes[0] != modes[1] && modes[0] != 0 && modes[1] != 0,
+                        None,
                     );
                 }
                 if let Some(mark) = entry.worktree.and_then(change_letter) {
@@ -470,12 +511,50 @@ pub fn change_rows(status: &RepositoryStatus) -> Result<Vec<ChangedPath>, GitErr
                         ChangeSide::Unstaged,
                         mark,
                         modes[1] != modes[2] && modes[1] != 0 && modes[2] != 0,
+                        None,
                     );
                 }
             }
         }
     }
     Ok(rows)
+}
+
+fn count_conflict_markers(root: &std::path::Path, relative: &std::path::Path) -> Option<usize> {
+    use std::io::Read as _;
+    const MAX_MARKER_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+    let resource = crate::RepoPath::new(relative.to_path_buf()).ok()?;
+    let mut current = root.to_path_buf();
+    let mut parts = resource.as_path().components().peekable();
+    while let Some(part) = parts.next() {
+        current.push(part);
+        let meta = std::fs::symlink_metadata(&current).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        if parts.peek().is_none() {
+            if !meta.is_file() || meta.len() > MAX_MARKER_SCAN_BYTES {
+                return None;
+            }
+        } else if !meta.is_dir() {
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&current)
+        .ok()?
+        .take(MAX_MARKER_SCAN_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_MARKER_SCAN_BYTES || bytes.iter().take(8192).any(|&byte| byte == 0)
+    {
+        return None;
+    }
+    let count = bytes
+        .split(|&byte| byte == b'\n')
+        .filter(|line| line.starts_with(b"<<<<<<<"))
+        .count();
+    Some(count)
 }
 
 const fn change_letter(change: FileChange) -> Option<char> {

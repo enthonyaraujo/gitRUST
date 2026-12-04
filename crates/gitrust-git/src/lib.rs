@@ -27,7 +27,9 @@ pub use history::{BranchInfo, BranchList, CommitInfo, CommitSignature, History, 
 pub use model::{
     FileChange, GitError, GitPath, HeadState, ObjectId, OutputStream, ProcessOutput, ReferenceName,
 };
-pub use mutation::{ChangePatch, Mutation, MutationAction, change_rows};
+pub use mutation::{
+    ChangePatch, Mutation, MutationAction, change_rows, change_rows_with_conflicts,
+};
 pub use repository::{RepositoryCandidate, RepositoryIdentity, RepositoryInfo, TrustedRepository};
 pub use status::{BranchStatus, EntryKind, RepositoryStatus, StatusEntry, SubmoduleState};
 pub use transport::{RemoteEndpoint, ssh_bridge};

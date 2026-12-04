@@ -10,8 +10,8 @@ use egui::{Id, Panel, RichText, ScrollArea, TextEdit, Ui};
 use gitrust_core::{
     changes::{
         ChangeKey, ChangeSide, ChangedPath, ChangesCommand, ChangesIntent, ChangesNotice,
-        ChangesView, CommitDraft, CommitSigning, DiscardMode, DiscardReview, LastCommitSummary,
-        PatchSelection,
+        ChangesView, CommitDraft, CommitSigning, ConflictInfo, ConflictKind, ConflictResolution,
+        DiscardMode, DiscardReview, LastCommitSummary, PatchSelection,
     },
     workspaces::{Checkout, Workspace},
 };
@@ -338,6 +338,44 @@ impl ChangesUi {
             self.filter(&view.rows);
         }
         let mut action = self.file_header(ui, view, &count, l, p);
+        if self.counts[3] > 0 {
+            let conflicts = self.counts[3];
+            let resolved_markers = view
+                .rows
+                .iter()
+                .filter(|row| {
+                    row.key.side == ChangeSide::Conflict
+                        && row.conflict.is_some_and(|info| info.markers == Some(0))
+                })
+                .count();
+            let banner = if conflicts == 1 {
+                l.local(
+                    "1 conflicted file remaining",
+                    "1 arquivo em conflito pendente",
+                )
+                .to_owned()
+            } else {
+                format!(
+                    "{conflicts} {}",
+                    l.local(
+                        "conflicted files remaining",
+                        "arquivos em conflito pendentes"
+                    )
+                )
+            };
+            let banner = if resolved_markers > 0 {
+                format!(
+                    "{banner} ({resolved_markers} {})",
+                    l.local(
+                        "marker-free, ready to stage",
+                        "sem marcadores, pronto para preparar"
+                    )
+                )
+            } else {
+                banner
+            };
+            ui.colored_label(p.warning, banner);
+        }
         if view.rows.is_empty() && !self.reveal_filter {
             return action;
         }
@@ -530,7 +568,11 @@ impl ChangesUi {
                     .color(p.accent),
             );
             let layer = side_name(row.key.side, l);
-            let caption = format!("{layer} · {path}");
+            let caption = if let Some(info) = row.conflict {
+                format!("{layer} · {path} ({})", conflict_badge(info, l))
+            } else {
+                format!("{layer} · {path}")
+            };
             let response = ui
                 .add(
                     egui::Button::selectable(self.selected.contains(&row.key), &caption).truncate(),
@@ -689,7 +731,14 @@ impl ChangesUi {
         if patch.binary {
             ui.colored_label(p.warning, l.text(Text::Binary));
         }
-        let action = if patch.partial {
+        let action = if side == ChangeSide::Conflict {
+            let info = view
+                .rows
+                .iter()
+                .find(|row| row.key == patch.key)
+                .and_then(|row| row.conflict);
+            conflict_resolution_bar(ui, &patch.key, info, l, p)
+        } else if patch.partial {
             let label = if side == ChangeSide::Staged {
                 l.local("Unstage selection", "Retirar seleção")
             } else {
@@ -919,6 +968,105 @@ impl ChangesUi {
             expected_head: summary.id,
         })
     }
+}
+
+fn conflict_badge(info: ConflictInfo, l: Language) -> String {
+    match info.kind {
+        ConflictKind::ModifyDelete { .. } => {
+            l.local("modify/delete", "modificado/excluído").to_owned()
+        }
+        ConflictKind::Content => match info.markers {
+            Some(0) => l
+                .local("0 markers · ready", "0 marcadores · pronto")
+                .to_owned(),
+            Some(1) => l.local("1 conflict", "1 conflito").to_owned(),
+            Some(count) => format!("{count} {}", l.local("conflicts", "conflitos")),
+            None => l.local("unresolved", "não resolvido").to_owned(),
+        },
+    }
+}
+
+fn conflict_resolution_bar(
+    ui: &mut Ui,
+    key: &ChangeKey,
+    info: Option<ConflictInfo>,
+    l: Language,
+    p: Palette,
+) -> Option<ChangesCommand> {
+    let mut action = None;
+    let (ours_label, theirs_label) = match info.map(|info| info.kind) {
+        Some(ConflictKind::ModifyDelete {
+            ours_present,
+            theirs_present,
+        }) => (
+            if ours_present {
+                l.local("Keep Ours", "Manter nosso")
+            } else {
+                l.local("Delete (Ours)", "Excluir (nosso)")
+            },
+            if theirs_present {
+                l.local("Keep Theirs", "Manter deles")
+            } else {
+                l.local("Delete (Theirs)", "Excluir (deles)")
+            },
+        ),
+        _ => (
+            l.local("Use Ours", "Usar nosso"),
+            l.local("Use Theirs", "Usar deles"),
+        ),
+    };
+    if let Some(info) = info {
+        let status = match (info.kind, info.markers) {
+            (ConflictKind::Content, Some(0)) => l.local(
+                "No conflict markers left on disk. Review and mark resolved.",
+                "Nenhum marcador de conflito restante no disco. Revise e marque como resolvido.",
+            ),
+            (ConflictKind::Content, Some(_)) => l.local(
+                "Resolve conflict markers in your editor or choose one side below.",
+                "Resolva os marcadores de conflito no editor ou escolha um lado abaixo.",
+            ),
+            (ConflictKind::ModifyDelete { .. }, _) => l.local(
+                "One side deleted this file while the other modified it. Choose whether to keep or delete.",
+                "Um lado excluiu este arquivo enquanto o outro o modificou. Escolha manter ou excluir.",
+            ),
+            _ => l.local(
+                "Choose a resolution strategy or edit the file externally.",
+                "Escolha uma estratégia de resolução ou edite o arquivo externamente.",
+            ),
+        };
+        ui.colored_label(
+            if info.markers == Some(0) {
+                p.success
+            } else {
+                p.warning
+            },
+            status,
+        );
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button(l.local("Open in Editor", "Abrir no editor"))
+            .clicked()
+        {
+            action = Some(ChangesCommand::OpenInEditor(key.path.clone()));
+        }
+        if ui.button(ours_label).clicked() {
+            action = Some(ChangesCommand::ResolveConflict {
+                path: key.path.clone(),
+                strategy: ConflictResolution::Ours,
+            });
+        }
+        if ui.button(theirs_label).clicked() {
+            action = Some(ChangesCommand::ResolveConflict {
+                path: key.path.clone(),
+                strategy: ConflictResolution::Theirs,
+            });
+        }
+        if c::primary(ui, l.local("Mark Resolved", "Marcar como resolvido"), p).clicked() {
+            action = Some(ChangesCommand::Stage(vec![key.clone()]));
+        }
+    });
+    action
 }
 
 fn fill_missing_author(

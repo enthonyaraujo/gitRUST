@@ -24,6 +24,38 @@ pub struct ChangeKey {
     pub side: ChangeSide,
 }
 
+/// How to resolve an unmerged conflict entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConflictResolution {
+    /// Keep the local ("ours" / stage 2) version and mark resolved.
+    Ours,
+    /// Keep the incoming ("theirs" / stage 3) version and mark resolved.
+    Theirs,
+}
+
+/// Structural classification of an unmerged conflict.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConflictKind {
+    /// Both sides exist in the index (content conflict).
+    Content,
+    /// One side modified or added the path while the other deleted it.
+    ModifyDelete {
+        /// Whether "ours" (stage 2) contains the file.
+        ours_present: bool,
+        /// Whether "theirs" (stage 3) contains the file.
+        theirs_present: bool,
+    },
+}
+
+/// Guided conflict metadata for one unmerged file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConflictInfo {
+    /// Whether both sides exist or one side deleted the file.
+    pub kind: ConflictKind,
+    /// Number of `<<<<<<<` conflict marker regions currently on disk, when readable as text.
+    pub markers: Option<usize>,
+}
+
 /// A row in the real changes workspace.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChangedPath {
@@ -35,6 +67,8 @@ pub struct ChangedPath {
     pub from: Option<PathBuf>,
     /// Permission or file type changed.
     pub mode_changed: bool,
+    /// Guided conflict metadata when `key.side == ChangeSide::Conflict`.
+    pub conflict: Option<ConflictInfo>,
 }
 
 /// A changed line or an entire hunk in the selected preview.
@@ -230,6 +264,15 @@ pub enum ChangesCommand {
         /// Expected HEAD commit object ID.
         expected_head: String,
     },
+    /// Resolve a conflicted path by choosing ours or theirs and staging the result.
+    ResolveConflict {
+        /// Repository-relative conflicted path.
+        path: PathBuf,
+        /// Resolution side.
+        strategy: ConflictResolution,
+    },
+    /// Open a specific repository-relative file in the configured external editor.
+    OpenInEditor(PathBuf),
 }
 
 /// Non-sensitive terminal feedback.

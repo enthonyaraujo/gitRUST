@@ -230,6 +230,11 @@ impl Runner<'_> {
                     self.undo_last_commit(repo, &head, &rows, width, expected_head)?;
                 return Ok(TaskValue::UndoneCommit { title, description });
             }
+            MutationAction::ResolveConflict { path, strategy } => {
+                check_submodule_targets(&actual.entries, std::iter::once(path.as_path()))?;
+                self.resolve_conflict(cwd, &mut edit, &actual.entries, path, *strategy)?;
+                return Ok(TaskValue::Changed(None));
+            }
         }
         self.control.check()?;
         edit.publish()?;
@@ -680,6 +685,70 @@ impl Runner<'_> {
             false,
         )?;
         Ok((title, description))
+    }
+
+    fn resolve_conflict(
+        &self,
+        cwd: &Path,
+        edit: &mut IndexEdit,
+        entries: &[crate::StatusEntry],
+        path: &Path,
+        strategy: gitrust_core::changes::ConflictResolution,
+    ) -> Result<(), GitError> {
+        let resource = RepoPath::new(path.to_path_buf())?;
+        inspect_path(cwd, resource.as_path(), false)?;
+        let raw_path = git_path(resource.as_path());
+        let entry = entries
+            .iter()
+            .find(|entry| entry.path.as_bytes() == raw_path.as_encoded_bytes())
+            .ok_or(GitError::StaleSnapshot)?;
+        let crate::EntryKind::Unmerged { modes, .. } = entry.kind else {
+            return Err(GitError::StaleSnapshot);
+        };
+        let keep = match strategy {
+            gitrust_core::changes::ConflictResolution::Ours => modes[1] != 0,
+            gitrust_core::changes::ConflictResolution::Theirs => modes[2] != 0,
+        };
+        self.control.check()?;
+        if keep {
+            let side_flag = match strategy {
+                gitrust_core::changes::ConflictResolution::Ours => "--ours",
+                gitrust_core::changes::ConflictResolution::Theirs => "--theirs",
+            };
+            self.run_index(
+                cwd,
+                edit,
+                GitCommandSpec::new(Builtin::Restore)
+                    .args([side_flag, "--worktree", "--"])
+                    .arg(&raw_path),
+                &[],
+            )?;
+            self.run_index(
+                cwd,
+                edit,
+                GitCommandSpec::new(Builtin::Add).arg("--").arg(&raw_path),
+                &[],
+            )?;
+            self.control.check()?;
+            edit.publish()?;
+        } else {
+            self.run_index(
+                cwd,
+                edit,
+                GitCommandSpec::new(Builtin::Rm)
+                    .args(["--cached", "-f", "--"])
+                    .arg(&raw_path),
+                &[],
+            )?;
+            self.control.check()?;
+            edit.publish()?;
+            match fs::symlink_metadata(cwd.join(resource.as_path())) {
+                Ok(_) => remove_untracked(cwd, resource.as_path())?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(GitError::io(error)),
+            }
+        }
+        Ok(())
     }
 }
 

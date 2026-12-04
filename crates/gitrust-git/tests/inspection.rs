@@ -2347,6 +2347,114 @@ mod writes {
             String::from_utf8_lossy(&fail_out.stderr)
         );
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Exercise marker counting, content Ours/Theirs, and modify/delete resolution.
+    fn guided_conflict_resolution_counts_markers_and_resolves_content_and_modify_delete() {
+        use gitrust_core::changes::{ConflictKind, ConflictResolution};
+        use gitrust_git::change_rows_with_conflicts;
+
+        let f = Fixture::new(&[]);
+        f.write("both.txt", "line1\nctx1\nctx2\nctx3\nctx4\nline6\n");
+        f.write("ours_keep.txt", "orig\n");
+        f.write("mod_del.txt", "base\n");
+        f.commit("base");
+
+        f.git(["switch", "-c", "topic"]);
+        f.write("both.txt", "topic1\nctx1\nctx2\nctx3\nctx4\ntopic6\n");
+        f.write("ours_keep.txt", "topic_ours\n");
+        f.git(["rm", "--", "mod_del.txt"]);
+        f.commit("topic edits");
+
+        f.git(["switch", "main"]);
+        f.write("both.txt", "main1\nctx1\nctx2\nctx3\nctx4\nmain6\n");
+        f.write("ours_keep.txt", "main_ours\n");
+        f.write("mod_del.txt", "main modified\n");
+        f.commit("main edits");
+
+        let merge = fixture_command(f.path())
+            .args(["merge", "topic"])
+            .output()
+            .expect("start conflicting merge");
+        assert!(!merge.status.success(), "expected merge conflict");
+
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+        let st = status(&e, &r, false);
+        let rows = change_rows_with_conflicts(Some(f.path()), &st).expect("rows with conflicts");
+
+        let both_row = rows
+            .iter()
+            .find(|row| row.key == key(ChangeSide::Conflict, "both.txt"))
+            .expect("both.txt conflict");
+        let both_info = both_row.conflict.expect("conflict info");
+        assert_eq!(both_info.kind, ConflictKind::Content);
+        assert_eq!(both_info.markers, Some(2));
+
+        let mod_del_row = rows
+            .iter()
+            .find(|row| row.key == key(ChangeSide::Conflict, "mod_del.txt"))
+            .expect("mod_del.txt conflict");
+        assert_eq!(
+            mod_del_row.conflict.expect("mod_del info").kind,
+            ConflictKind::ModifyDelete {
+                ours_present: true,
+                theirs_present: false,
+            }
+        );
+
+        // Resolve content conflict with Theirs.
+        write(
+            &e,
+            &r,
+            MutationAction::ResolveConflict {
+                path: "both.txt".into(),
+                strategy: ConflictResolution::Theirs,
+            },
+        )
+        .expect("resolve both.txt with theirs");
+        assert_eq!(
+            fs::read(f.path().join("both.txt")).expect("resolved both"),
+            b"topic1\nctx1\nctx2\nctx3\nctx4\ntopic6\n"
+        );
+
+        // Resolve content conflict with Ours.
+        write(
+            &e,
+            &r,
+            MutationAction::ResolveConflict {
+                path: "ours_keep.txt".into(),
+                strategy: ConflictResolution::Ours,
+            },
+        )
+        .expect("resolve ours_keep.txt with ours");
+        assert_eq!(
+            fs::read(f.path().join("ours_keep.txt")).expect("resolved ours"),
+            b"main_ours\n"
+        );
+
+        // Resolve modify/delete conflict choosing Theirs (deletion).
+        write(
+            &e,
+            &r,
+            MutationAction::ResolveConflict {
+                path: "mod_del.txt".into(),
+                strategy: ConflictResolution::Theirs,
+            },
+        )
+        .expect("resolve mod_del.txt with theirs deletion");
+        assert!(!f.path().join("mod_del.txt").exists());
+
+        let after = status(&e, &r, false);
+        assert!(
+            after
+                .entries
+                .iter()
+                .all(|entry| !matches!(entry.kind, EntryKind::Unmerged { .. })),
+            "all conflicts should now be resolved: {:?}",
+            after.entries
+        );
+    }
 }
 
 #[path = "support/navigation.rs"]

@@ -1752,3 +1752,164 @@ fn toolbar_promotes_pull_diverged_and_force_push_with_lease_confirmation() {
                 )
     ));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)] // Exercise conflict banner, marker count badge, Use Theirs, and Open in Editor.
+fn guided_conflict_bar_displays_marker_counts_and_dispatches_ours_theirs_and_editor() {
+    use gitrust_core::{
+        changes::{
+            ChangeKey, ChangePreview, ChangeSide, ChangedPath, ChangesCommand, ChangesView,
+            ConflictInfo, ConflictKind, ConflictResolution,
+        },
+        workspaces::{
+            Activity, ChangeCounts, Checkout, RepositorySafety, RepositoryView, Workspace,
+        },
+    };
+
+    let ctx = Context::default();
+    let mut shell = Desktop::new(&ctx, UiOptions::default());
+    shell.enable_repository_management();
+    let conflict_key = ChangeKey {
+        path: "conflict.txt".into(),
+        side: ChangeSide::Conflict,
+    };
+    let view = RepositoryView {
+        git_available: true,
+        activity: Activity::Idle,
+        active: Some(Workspace {
+            path: "/fixture".into(),
+            checkout: Checkout::Branch("main".into()),
+            has_remote: false,
+            changes: Some(ChangeCounts {
+                conflicted: 1,
+                ..Default::default()
+            }),
+            safety: RepositorySafety::default(),
+        }),
+        changes: Some(ChangesView {
+            identity: 1,
+            version: 6,
+            rows: [ChangedPath {
+                key: conflict_key.clone(),
+                status: 'U',
+                from: None,
+                mode_changed: false,
+                conflict: Some(ConflictInfo {
+                    kind: ConflictKind::Content,
+                    markers: Some(2),
+                }),
+            }]
+            .into(),
+            preview: Some(std::sync::Arc::new(ChangePreview {
+                key: conflict_key,
+                text: "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> topic\n".into(),
+                binary: false,
+                hunks: Vec::new(),
+                metadata: Vec::new(),
+                unified: Vec::new(),
+                split: Vec::new(),
+                columns: 20,
+                partial: false,
+            })),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    shell.set_repository_view(view);
+
+    let click = |shell: &mut Desktop, target: &str, time: f64| {
+        let _ = render(&ctx, shell, input(time));
+        ctx.disable_accesskit();
+        ctx.enable_accesskit();
+        let tree = render(&ctx, shell, input(time + 0.01))
+            .platform_output
+            .accesskit_update
+            .expect("accessibility tree");
+        let bounds = tree
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some(target))
+                    .then(|| node.bounds())
+                    .flatten()
+            })
+            .unwrap_or_else(|| panic!("missing control {target}"));
+        #[allow(clippy::cast_possible_truncation)]
+        let pos = Pos2::new(
+            f64::midpoint(bounds.x0, bounds.x1) as f32,
+            f64::midpoint(bounds.y0, bounds.y1) as f32,
+        );
+        let _ = render(
+            &ctx,
+            shell,
+            RawInput {
+                events: vec![Event::PointerMoved(pos)],
+                ..input(time + 0.02)
+            },
+        );
+        for (pressed, dt) in [(true, 0.03), (false, 0.04)] {
+            let _ = render(
+                &ctx,
+                shell,
+                RawInput {
+                    events: vec![Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..input(time + dt)
+                },
+            );
+        }
+    };
+
+    let _ = render(&ctx, &mut shell, input(0.0));
+    let _ = shell.take_repository_action();
+    ctx.disable_accesskit();
+    ctx.enable_accesskit();
+    let tree = render(&ctx, &mut shell, input(0.05))
+        .platform_output
+        .accesskit_update
+        .expect("accessibility tree");
+    let labels: Vec<&str> = tree
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| node.label().or(node.value()))
+        .collect();
+    assert!(
+        labels
+            .iter()
+            .any(|text| text.contains("1 conflicted file remaining")),
+        "missing conflict banner: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|text| text.contains("2 conflicts")),
+        "missing conflict marker count badge: {labels:?}"
+    );
+
+    click(&mut shell, "Use Theirs", 0.1);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Changes(intent))
+            if intent.version == 6
+                && matches!(
+                    intent.command,
+                    ChangesCommand::ResolveConflict {
+                        ref path,
+                        strategy: ConflictResolution::Theirs,
+                    } if path == std::path::Path::new("conflict.txt")
+                )
+    ));
+
+    click(&mut shell, "Open in Editor", 0.3);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Changes(intent))
+            if intent.version == 6
+                && matches!(
+                    intent.command,
+                    ChangesCommand::OpenInEditor(ref path) if path == std::path::Path::new("conflict.txt")
+                )
+    ));
+}

@@ -8,8 +8,8 @@ use gitrust_core::{
     workspaces::Activity,
 };
 use gitrust_git::{
-    ChangePatch, GitError, Inspection, Mutation, MutationAction, ObjectId, RepositoryStatus,
-    Request, TaskValue, change_rows,
+    ChangePatch, GitError, Inspection, Mutation, MutationAction, ObjectId, RepoPath,
+    RepositoryStatus, Request, TaskValue, change_rows_with_conflicts,
 };
 
 use super::{Coordinator, Operation};
@@ -55,11 +55,22 @@ impl Coordinator {
         } else {
             None
         };
-        let shared_rows = if !switched && self.changes.status.as_deref() == status.as_ref() {
-            self.view.changes.as_ref().map(|view| view.rows.clone())
-        } else {
-            None
-        };
+        let worktree = self
+            .view
+            .active
+            .as_ref()
+            .map(|workspace| workspace.path.clone());
+        let has_conflicts = status.as_ref().is_some_and(|st| {
+            st.entries
+                .iter()
+                .any(|entry| matches!(entry.kind, gitrust_git::EntryKind::Unmerged { .. }))
+        });
+        let shared_rows =
+            if !switched && !has_conflicts && self.changes.status.as_deref() == status.as_ref() {
+                self.view.changes.as_ref().map(|view| view.rows.clone())
+            } else {
+                None
+            };
         self.changes.status = status.map(Arc::new);
         let notice = self.changes.result.take().or_else(|| {
             self.view
@@ -76,7 +87,11 @@ impl Coordinator {
                 .and_then(|view| view.restored_message.clone())
         });
         self.view.changes = self.changes.status.as_ref().and_then(|status| {
-            let rows = shared_rows.or_else(|| change_rows(status).ok().map(Into::into))?;
+            let rows = shared_rows.or_else(|| {
+                change_rows_with_conflicts(worktree.as_deref(), status)
+                    .ok()
+                    .map(Into::into)
+            })?;
             Some(ChangesView {
                 identity: self.changes.identity,
                 version: self.changes.version,
@@ -169,6 +184,16 @@ impl Coordinator {
                 let amend = matches!(intent.command, ChangesCommand::LoadAmend);
                 return self
                     .read_changes(Request::Inspect(trust, Inspection::CommitDraft { amend }));
+            }
+            ChangesCommand::OpenInEditor(relative) => {
+                let Some(worktree) = trust.repository().worktree() else {
+                    return;
+                };
+                if let Ok(safe) = RepoPath::new(relative) {
+                    let target = worktree.join(safe.as_path());
+                    self.open_editor_file(worktree, &target);
+                }
+                return;
             }
             command => match prepare_changes_write(&mut self.changes, command, &status) {
                 Ok(write) => write,
@@ -297,6 +322,9 @@ fn prepare_changes_write(
                 return Err(ChangesNotice::Stale);
             }
             Ok(MutationAction::UndoLastCommit { expected_head })
+        }
+        ChangesCommand::ResolveConflict { path, strategy } => {
+            Ok(MutationAction::ResolveConflict { path, strategy })
         }
         _ => Err(ChangesNotice::Unsupported),
     }
