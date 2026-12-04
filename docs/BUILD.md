@@ -113,7 +113,17 @@ Run `python3 scripts/trello-gitrust.py` from the repository root to read the ope
 
 Use a [Trello API key and a token with the `read` scope](https://developer.atlassian.com/cloud/trello/guides/rest-api/authorization/) from an account with access to the board. Keep the JSON file outside the repository with permissions `600` on POSIX systems. It must contain `key` and `token` string fields. The script checks `$XDG_CONFIG_HOME/gitrust/trello.json` first and falls back to `$XDG_CONFIG_HOME/layout-studio/trello.json` when the first file is absent. The default configuration directory is `~/.config` when `XDG_CONFIG_HOME` is unset. Use `--config /absolute/path/to/trello.json` to select credentials explicitly.
 
-Local Codex chats running under the same OS account can reuse the file. Each teammate running the script under a different account or on another machine needs local credentials from a Trello account with access to the board. The script only sends GET requests.
+Local Codex chats running under the same OS account can reuse the file. Each teammate running the script under a different account or on another machine needs local credentials from a Trello account with access to the board. Read mode only sends GET requests.
+
+To update a card, authorize a separate Trello token with `read,write` using the same API key. On Linux, store the token in the system keyring through `secret-tool`. The command prompts for the token locally.
+
+```sh
+secret-tool store --label='gitRUST Trello write token' service gitrust-trello access write
+python3 scripts/trello-gitrust.py --update CARD_ID \
+  --move-to 'REVISÃO (BACK END)' --append-report /absolute/path/to/report.md
+```
+
+Use the eight-character ID from the card URL. The command keeps the original description, appends the report once, and verifies the list and description after the update. It accepts only open cards on gitRUST and permits moves to `Em andamento` or either review list. The write token is retrieved from the keyring and the API key is read from the existing local configuration.
 
 ## 4. Running the Desktop Application
 
