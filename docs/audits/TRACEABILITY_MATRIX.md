@@ -67,8 +67,10 @@ This document links **every P0 item (`P0-01`..`P0-20`)**, **every P1 item (`P1-0
 
 ## 3. Wave 2 Verification Progress
 
-- For `P1-18` / `PERF-08`, inspection reports release the raw stdout buffer after parsing and retain process exit status, timing, and stderr. The diff and discard review fixtures check that stdout capacity is zero. Lazy split-diff generation remains open.
-- For `P1-18` / `PERF-09`, multi-file discard review uses one porcelain status snapshot. The regression fixture verifies both the rename and modification patches, and Linux `execve` tracing counted one `git status` invocation. Commit patch command consolidation remains open.
+- **T2.1 / `PERF-01`** caches read validation on supported local Linux filesystems. Config and HEAD fingerprints, live topology checks, and directory watches guard reuse. Writes and reads without watch coverage run the full validation. Tests cover external config edits, config and nested metadata symlinks, and concurrent readers. Linux `execve` tracing found one cold validation across two successful reads. In same-host runs, `engine_status_100000` p50 was 67.910 ms at `17a7028` and 62.850 ms after T2.1. The historical baseline remains 60.71 ms.
+- **T2.1 / `PERF-04`** stages and commits from split indexes and stages through a fixture larger than 64 MiB. Git expands split indexes in the private copy before modification. The writer streams one copy and publishes it through `index.lock` without a second full copy. The index size bound is 1 GiB. (`6bd3c82`)
+- **T2.1 / `PERF-08`** releases stdout buffers after parsing and computes side-by-side rows on first use. Tests check zero retained stdout capacity and the alignment of missing-newline markers. (`fbe11d5`, `7c9588b`)
+- **T2.1 / `PERF-09`** uses one porcelain status for discard review and takes the previous path for commit patches from the selected comparison. Tests cover multi-file discard and commit renames. Linux `execve` tracing confirmed one discard status call and no `--name-status` call for the commit rename. (`fbe11d5`, `7c9588b`)
 
 ---
 

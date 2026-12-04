@@ -574,7 +574,7 @@ impl Runner<'_> {
         trusted: &TrustedRepository,
         operation: &Inspection,
     ) -> Result<TaskValue, GitError> {
-        let prepared = self.prepare(trusted)?;
+        let prepared = self.prepare_read(trusted)?;
         let (format, width, has_remote) = (prepared.format, prepared.width, prepared.has_remote);
         let repo = trusted.repository();
         let location = repo.location();
@@ -684,14 +684,73 @@ impl Runner<'_> {
         RepositoryStatus::parse_with_head(&data, symbolic.as_ref(), Some(width))
     }
 
-    fn prepare(&self, trusted: &TrustedRepository) -> Result<PreparedRepository, GitError> {
+    #[cfg(not(target_os = "linux"))]
+    fn prepare_read(&self, trusted: &TrustedRepository) -> Result<PreparedRepository, GitError> {
+        self.prepare(trusted)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_read(&self, trusted: &TrustedRepository) -> Result<PreparedRepository, GitError> {
+        use crate::repository::cache::{CachedRead, ConfigStamp, MetadataWatch};
+
         let repo = trusted.repository();
-        let location = repo.location();
+        let head = repo.git_dir().join("HEAD");
+        let mut cache = trusted.read_cache()?;
+        let config_paths = trusted.preflight(self.control)?;
+        let stamp = ConfigStamp::read(&config_paths, head.clone())?;
+        let (config, format, width) =
+            if let Some(validated) = cache.as_ref().and_then(|entry| entry.validated(&stamp)) {
+                validated
+            } else {
+                *cache = None;
+                let mut watch = MetadataWatch::new();
+                MetadataWatch::observe(&mut watch, repo.git_dir());
+                MetadataWatch::observe(&mut watch, repo.identity().common_dir());
+                for path in config_paths.iter().chain([&head]) {
+                    MetadataWatch::observe_config(&mut watch, path);
+                }
+                trusted.validate_metadata_trees(self.control, |path| {
+                    MetadataWatch::observe(&mut watch, path);
+                })?;
+                let (config, format, width) = self.inspect_config(trusted, &config_paths)?;
+                let confirmed_paths = trusted.preflight(self.control)?;
+                if stamp != ConfigStamp::read(&confirmed_paths, head)? {
+                    return Err(GitError::StaleSnapshot);
+                }
+                if let Some(watch) = watch {
+                    if !watch.is_clean() {
+                        return Err(GitError::StaleSnapshot);
+                    }
+                    *cache = Some(CachedRead::new(stamp, watch, config, format, width));
+                }
+                (config, format, width)
+            };
+        drop(cache);
+        Self::prepared(trusted, config, format, width)
+    }
+
+    fn prepare(&self, trusted: &TrustedRepository) -> Result<PreparedRepository, GitError> {
+        #[cfg(target_os = "linux")]
+        {
+            *trusted.read_cache()? = None;
+        }
+        let paths = trusted.preflight(self.control)?;
+        trusted.validate_metadata_trees(self.control, |_| {})?;
+        let (config, format, width) = self.inspect_config(trusted, &paths)?;
+        Self::prepared(trusted, config, format, width)
+    }
+
+    fn inspect_config(
+        &self,
+        trusted: &TrustedRepository,
+        paths: &[std::path::PathBuf],
+    ) -> Result<(ConfigInspection, &'static str, usize), GitError> {
+        let repo = trusted.repository();
         let mut config = ConfigInspection::default();
-        for path in trusted.preflight(self.control)? {
+        for path in paths {
             let spec = GitCommandSpec::new(Builtin::Config)
                 .arg("--file")
-                .arg(git_path(&path))
+                .arg(git_path(path))
                 .args(["--no-includes", "--null", "--list"]);
             let raw = self.run(
                 None,
@@ -709,7 +768,10 @@ impl Runner<'_> {
         }
         let spec = GitCommandSpec::new(Builtin::RevParse)
             .args(["--is-bare-repository", "--show-object-format"]);
-        let identity = checked(self.run(Some(location), spec, &[], self.limits)?, false)?;
+        let identity = checked(
+            self.run(Some(repo.location()), spec, &[], self.limits)?,
+            false,
+        )?;
         let mut fields = terminated_lines(&identity.stdout)?;
         let (is_bare, format, width) = match (fields.next(), fields.next(), fields.next()) {
             (Some(is_bare @ (b"true" | b"false")), Some(format), None) => {
@@ -729,6 +791,15 @@ impl Runner<'_> {
         if is_bare != repo.worktree().is_none() {
             return Err(GitError::security("unexpected repository mode"));
         }
+        Ok((config, format, width))
+    }
+
+    fn prepared(
+        trusted: &TrustedRepository,
+        config: ConfigInspection,
+        format: &'static str,
+        width: usize,
+    ) -> Result<PreparedRepository, GitError> {
         let safety = trusted.safety_inspection(config)?;
         Ok(PreparedRepository {
             format,

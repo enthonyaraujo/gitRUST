@@ -1702,6 +1702,95 @@ mod writes {
         assert_eq!(display, before);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preflight_read_cache_rejects_config_changes_across_workers() {
+        use std::io::Write as _;
+        let fixture = Fixture::new(&[]);
+        let engine = engine(EngineOptions {
+            workers: 4,
+            ..EngineOptions::default()
+        });
+        let repo = trust(&engine, fixture.path());
+        let _ = status(&engine, &repo, false);
+        let _ = status(&engine, &repo, false);
+        let config_path = fixture.path().join(".git/config");
+        let mut config = fs::OpenOptions::new()
+            .append(true)
+            .open(config_path)
+            .expect("config");
+        config
+            .write_all(b"\n[include]\npath = missing-fixture\n")
+            .expect("external edit");
+        drop(config);
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                engine
+                    .submit(Request::Inspect(
+                        repo.clone(),
+                        Inspection::Status {
+                            include_ignored: false,
+                        },
+                    ))
+                    .expect("submit cached read")
+            })
+            .collect();
+        for task in tasks {
+            assert!(matches!(
+                task.wait().expect("worker report").result,
+                Err(GitError::SecurityPolicyViolation(_))
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preflight_read_cache_revalidates_config_and_nested_metadata_links() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new(&[]);
+        fixture.write("tracked", b"content\n");
+        fixture.commit("base");
+        let engine = engine(EngineOptions::default());
+        let repo = trust(&engine, fixture.path());
+        let git_dir = repo.repository().git_dir();
+        let config = git_dir.join("config");
+        let original = git_dir.join("config.fixture");
+        let _ = status(&engine, &repo, false);
+        fs::rename(&config, &original).expect("move config");
+        symlink(&original, &config).expect("link config");
+        let inspect_status = || {
+            submit(
+                &engine,
+                Request::Inspect(
+                    repo.clone(),
+                    Inspection::Status {
+                        include_ignored: false,
+                    },
+                ),
+            )
+            .result
+        };
+        assert!(matches!(
+            inspect_status(),
+            Err(GitError::SecurityPolicyViolation(_))
+        ));
+        fs::remove_file(&config).expect("remove config link");
+        fs::rename(&original, &config).expect("restore config");
+        let _ = status(&engine, &repo, false);
+
+        let nested = fs::read_dir(git_dir.join("objects"))
+            .expect("object entries")
+            .filter_map(Result::ok)
+            .find(|entry| entry.file_name().len() == 2)
+            .expect("loose object directory")
+            .path();
+        symlink(&config, nested.join("fixture-link")).expect("link nested metadata");
+        assert!(matches!(
+            inspect_status(),
+            Err(GitError::SecurityPolicyViolation(_))
+        ));
+    }
+
     #[test]
     fn rejects_concurrent_snapshots_and_configuration_changes() {
         let f = Fixture::new(&[]);

@@ -14,6 +14,10 @@ use crate::{
     process::Control,
 };
 
+#[cfg(target_os = "linux")]
+#[path = "repository_cache.rs"]
+pub(crate) mod cache;
+
 const POINTER_BYTES: u64 = 16 * 1024;
 const CONFIG_BYTES: u64 = 1024 * 1024;
 const ATTRIBUTES_BYTES: u64 = 256 * 1024;
@@ -44,8 +48,19 @@ pub struct RepositoryCandidate {
 /// An application decision that the identified metadata is local, controlled
 /// by the user and cannot be concurrently changed by an untrusted writer.
 /// The engine still validates topology, ownership and configuration.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TrustedRepository(RepositoryCandidate);
+#[derive(Clone, Debug)]
+pub struct TrustedRepository(
+    RepositoryCandidate,
+    #[cfg(target_os = "linux")] std::sync::Arc<std::sync::Mutex<Option<cache::CachedRead>>>,
+);
+
+impl PartialEq for TrustedRepository {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for TrustedRepository {}
 
 /// Verified repository context and the observed HEAD.
 #[derive(Debug, Eq, PartialEq)]
@@ -138,7 +153,11 @@ impl RepositoryCandidate {
     /// this repository. This still does not authorize scripts or network use.
     #[must_use]
     pub fn authorize_local_metadata(self) -> TrustedRepository {
-        TrustedRepository(self)
+        TrustedRepository(
+            self,
+            #[cfg(target_os = "linux")]
+            std::sync::Arc::default(),
+        )
     }
 
     pub(crate) fn discover(path: &Path, control: Control<'_>) -> Result<Self, GitError> {
@@ -245,6 +264,15 @@ impl TrustedRepository {
         &self.0
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read_cache(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Option<cache::CachedRead>>, GitError> {
+        self.1
+            .lock()
+            .map_err(|_| GitError::security("repository validation cache unavailable"))
+    }
+
     pub(crate) fn preflight(&self, control: Control<'_>) -> Result<Vec<PathBuf>, GitError> {
         let original = &self.0;
         let current = RepositoryCandidate::discover(original.location(), control)?;
@@ -315,17 +343,6 @@ impl TrustedRepository {
                 required_regular(&path)?;
             }
         }
-        for path in [
-            common.join("objects"),
-            common.join("refs"),
-            git_dir.join("refs"),
-            common.join("info"),
-            git_dir.join("info"),
-        ] {
-            if metadata(&path)?.is_some() {
-                validate_tree(&path, control)?;
-            }
-        }
         for base in [common, git_dir] {
             for entry in fs::read_dir(base).map_err(GitError::io)? {
                 let entry = entry.map_err(GitError::io)?;
@@ -339,6 +356,27 @@ impl TrustedRepository {
             }
         }
         Ok(config)
+    }
+
+    pub(crate) fn validate_metadata_trees(
+        &self,
+        control: Control<'_>,
+        mut observe_directory: impl FnMut(&Path),
+    ) -> Result<(), GitError> {
+        let common = self.0.identity.common_dir();
+        let git_dir = self.0.git_dir();
+        for path in [
+            common.join("objects"),
+            common.join("refs"),
+            git_dir.join("refs"),
+            common.join("info"),
+            git_dir.join("info"),
+        ] {
+            if metadata(&path)?.is_some() {
+                validate_tree_with(&path, control, &mut observe_directory)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn validate_rebase_metadata(&self, control: Control<'_>) -> Result<(), GitError> {
@@ -464,7 +502,7 @@ fn metadata(path: &Path) -> Result<Option<fs::Metadata>, GitError> {
     }
 }
 
-fn is_link(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
@@ -549,7 +587,20 @@ fn resolve_pointer(base: &Path, bytes: &[u8]) -> Result<PathBuf, GitError> {
 }
 
 fn validate_tree(path: &Path, control: Control<'_>) -> Result<(), GitError> {
-    fn visit(path: &Path, depth: u8, control: Control<'_>) -> Result<(), GitError> {
+    validate_tree_with(path, control, &mut |_| {})
+}
+
+fn validate_tree_with(
+    path: &Path,
+    control: Control<'_>,
+    observe_directory: &mut impl FnMut(&Path),
+) -> Result<(), GitError> {
+    fn visit(
+        path: &Path,
+        depth: u8,
+        control: Control<'_>,
+        observe_directory: &mut impl FnMut(&Path),
+    ) -> Result<(), GitError> {
         control.check()?;
         if depth > 64 {
             return Err(GitError::UnsupportedRepositoryFeature(
@@ -563,6 +614,7 @@ fn validate_tree(path: &Path, control: Control<'_>) -> Result<(), GitError> {
                 Err(GitError::InvalidRepository)
             };
         }
+        observe_directory(path);
         let entries = match fs::read_dir(path) {
             Ok(entries) => entries,
             Err(error) if depth > 0 && error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -583,12 +635,12 @@ fn validate_tree(path: &Path, control: Control<'_>) -> Result<(), GitError> {
                 return Err(GitError::UnsupportedRepositoryFeature("promisor objects"));
             }
             if meta.is_dir() {
-                visit(&entry.path(), depth + 1, control)?;
+                visit(&entry.path(), depth + 1, control, observe_directory)?;
             }
         }
         Ok(())
     }
-    visit(path, 0, control)
+    visit(path, 0, control, observe_directory)
 }
 
 pub(crate) fn validate_config(bytes: &[u8]) -> Result<ConfigInspection, GitError> {

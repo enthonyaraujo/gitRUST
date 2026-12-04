@@ -59,7 +59,7 @@
 - [ ] Zero unresolved Critical or High vulnerabilities (`SEC-01`..`SEC-17` verified closed or accepted residual risk explicitly documented for `SEC-05`).
 - [ ] Zero known data-loss bugs (OS Trash discard, atomic worktree/index writes, CAS OID checks, fail-closed unsupported-repo guards).
 - [ ] Mandatory security regression suite verified:
-  - [ ] Security cache invalidation (`PERF-01`: external `.git/config` tamper invalidates cache and rejects forbidden keys).
+  - [x] Security cache invalidation (`PERF-01`). T2.1 tests cover external config edits, symlink replacements, and concurrent readers on Linux.
   - [ ] External repository modifications (commits, checkouts, index edits, moves while app is open).
   - [ ] Concurrency & exclusive `common_dir` write locking (linked worktrees & multi-repo).
   - [ ] Symlink & hardlink rejection (`O_NOFOLLOW` across repo metadata, `.gitignore`, discard, and storage).
@@ -69,6 +69,8 @@
 ---
 
 ## 4. Performance & Real Graphical Session Gates (Stage D)
+
+- T2.1 passed the full Linux Cargo gate, `cargo-deny`, and Wayland and XWayland smoke tests. Same-host `engine_status_100000` p50 improved from 67.910 ms to 62.850 ms. The historical comparison and final release profile measurement remain scheduled for T2.5.
 
 - [ ] **Tier A (Headless):** `cargo bench --locked -p gitrust-git --bench engine` (`engine_status_100000 <= 100 ms` p50, measurable improvement over `2026-12-02` baseline) and `profile_virtualized_views` (`<= 1.0 ms` p95 at 100k lines with syntax highlighting enabled).
 - [ ] **Tier B (Isolated Virtual Monitor, Wayland & XWayland):**

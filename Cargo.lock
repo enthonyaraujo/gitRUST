@@ -1395,6 +1395,7 @@ dependencies = [
  "gitrust-core",
  "process-wrap",
  "rustix 1.1.6",
+ "sha2",
  "tempfile",
  "trash",
  "url",
