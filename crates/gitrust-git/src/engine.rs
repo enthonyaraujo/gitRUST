@@ -305,7 +305,7 @@ impl GitEngine {
         request: Request,
         completion: Option<crossbeam_channel::Sender<GitTaskId>>,
     ) -> Result<GitTask, GitError> {
-        let mut queue = self.scheduler.lock();
+        let mut queue = self.scheduler.lock().ok_or(GitError::ExecutorClosed)?;
         if self.scheduler.shutdown.load(Ordering::Acquire) {
             return Err(GitError::ExecutorClosed);
         }
@@ -445,14 +445,26 @@ struct Scheduler {
 }
 
 impl Scheduler {
-    fn lock(&self) -> MutexGuard<'_, Queue> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn lock(&self) -> Option<MutexGuard<'_, Queue>> {
+        self.check_lock(self.inner.lock())
+    }
+
+    fn check_lock<'a>(
+        &self,
+        result: std::sync::LockResult<MutexGuard<'a, Queue>>,
+    ) -> Option<MutexGuard<'a, Queue>> {
+        match result {
+            Ok(queue) => Some(queue),
+            Err(poisoned) => {
+                // The queue can be drained for failure notifications only.
+                self.stop(poisoned.into_inner(), || GitError::ExecutorClosed);
+                None
+            }
+        }
     }
 
     fn next(&self) -> Option<Job> {
-        let mut queue = self.lock();
+        let mut queue = self.lock()?;
         loop {
             if self.shutdown.load(Ordering::Acquire) {
                 return None;
@@ -465,22 +477,20 @@ impl Scheduler {
                 queue.active.push((job.id, job.access.clone()));
                 return Some(job);
             }
-            queue = self
-                .wake
-                .wait(queue)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue = self.check_lock(self.wake.wait(queue))?;
         }
     }
 
     fn release(&self, id: GitTaskId) {
-        let mut queue = self.lock();
-        queue.active.retain(|(active, _)| *active != id);
-        self.wake.notify_all();
+        if let Some(mut queue) = self.lock() {
+            queue.active.retain(|(active, _)| *active != id);
+            self.wake.notify_all();
+        }
     }
 
     fn cancel_queued(&self, id: GitTaskId) {
-        let mut queue = self.lock();
-        if let Some(index) = queue.pending.iter().position(|job| job.id == id)
+        if let Some(mut queue) = self.lock()
+            && let Some(index) = queue.pending.iter().position(|job| job.id == id)
             && let Some(job) = queue.pending.remove(index)
         {
             job.finish(Err(GitError::Cancelled), Vec::new());
@@ -489,10 +499,15 @@ impl Scheduler {
     }
 
     fn close(&self) {
-        let mut queue = self.lock();
+        if let Some(queue) = self.lock() {
+            self.stop(queue, || GitError::Cancelled);
+        }
+    }
+
+    fn stop(&self, mut queue: MutexGuard<'_, Queue>, terminal: fn() -> GitError) {
         self.shutdown.store(true, Ordering::Release);
         for job in queue.pending.drain(..) {
-            job.finish(Err(GitError::Cancelled), Vec::new());
+            job.finish(Err(terminal()), Vec::new());
         }
         self.wake.notify_all();
     }
@@ -1221,6 +1236,38 @@ mod tests {
     }
 
     #[test]
+    fn a_poisoned_scheduler_fails_pending_work_without_running_it() {
+        let temporary = tempfile::tempdir().expect("repository");
+        let (job, report) = scheduled(
+            1,
+            identity(temporary.path()),
+            OperationSafetyClass::ReadOnly,
+        );
+        let scheduler = Scheduler {
+            inner: Mutex::new(Queue {
+                pending: VecDeque::from([job]),
+                active: Vec::new(),
+            }),
+            wake: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            capacity: 2,
+        };
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _lock = scheduler.inner.lock().expect("lock for fixture panic");
+                panic!("fixture poison");
+            })
+            .is_err()
+        );
+        assert!(scheduler.next().is_none());
+        assert!(scheduler.shutdown.load(Ordering::Acquire));
+        assert!(matches!(
+            report.try_recv().expect("terminal report").result,
+            Err(GitError::ExecutorClosed)
+        ));
+    }
+
+    #[test]
     fn cancel_queued_removes_immediately_and_close_drains() {
         let directory = tempfile::tempdir().expect("fixture");
         let identity = identity(directory.path());
@@ -1248,7 +1295,7 @@ mod tests {
             state.state.load(Ordering::Acquire),
             GitTaskState::Cancelled as u8
         );
-        assert_eq!(scheduler.lock().pending.len(), 1);
+        assert_eq!(scheduler.lock().expect("scheduler lock").pending.len(), 1);
         scheduler.close();
         assert!(matches!(
             next_result.try_recv().expect("shutdown report").result,
