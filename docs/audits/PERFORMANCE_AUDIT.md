@@ -153,3 +153,24 @@ Every performance optimization **must preserve all existing security invariants*
 | Distributed Release Binary Size | `<= 30 MB` | `38.23 MB` (unstripped) | FAIL — fix via `PERF-11` |
 | 60-Minute Soak Test (`USS` drift, threads, FDs) | `< 5 MB` drift, stable threads/FDs | Not executed | PENDING (Stage D) |
 | Real Physical Desktop Validation (Fedora/Ubuntu Wayland & XWayland) | Smooth interaction, zero UI-thread stalls | Partial historical stages only | PENDING (Stage D) |
+
+## 6. Wave 2 Follow-up Measurements (2026-12-04)
+
+The Linux x86_64 release executable fell from **38,721,984 bytes** before T2.5 to **25,658,448 bytes** after symbol stripping, thin LTO, and one codegen unit. The measured binary is below the 30,000,000-byte target. The `release-debug` profile inherits those optimizations and retains the symbol table and line information for profiling. Build the app for profiling with `cargo build --locked -p gitrust-app --profile release-debug`.
+
+`cargo bench --locked -p gitrust-git --bench engine` used Git 2.56.1, two warmups and 21 measured samples on Linux x86_64 with 12 logical CPUs. The original baseline in Section 2 remains unchanged.
+
+| Case | 2026-12-02 p50 (ms) | Wave 2 p50 (ms) |
+| --- | ---: | ---: |
+| `engine_status_100` | 5.840 | 4.565 |
+| `engine_status_1000` | 12.934 | 8.661 |
+| `engine_status_10000` | 34.374 | 31.644 |
+| `engine_status_100000` | 60.713 | 72.624 |
+| `cli_status_100000` | 48.500 | 78.700 |
+| `engine_diff_100000_lines` | 35.502 | 33.103 |
+| `engine_history_3000_page_50` | 21.960 | 22.206 |
+| `engine_status_batch_workers_1` | 149.149 | 74.894 |
+| `engine_status_batch_workers_2` | 74.222 | 37.579 |
+| `engine_status_batch_workers_4` | 35.749 | 20.958 |
+
+The 100,000-file case met its 100 ms target, but its absolute p50 was higher than the historical run. The native Git control also slowed in that run. The shorter status cases, large diff, and all three batch cases improved. The local smoke tests exercised Wayland and XWayland on the Intel Vulkan adapter. The Stage D physical-session and soak gates remain open.

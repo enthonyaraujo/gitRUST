@@ -57,3 +57,14 @@ dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
 unwrap_used = "warn"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+
+[profile.release-debug]
+inherits = "release"
+strip = "none"
+debug = "line-tables-only"

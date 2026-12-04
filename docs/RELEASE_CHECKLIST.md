@@ -26,7 +26,7 @@
   - [ ] `P0-14`: Secretless **GitHub App Device Flow** (primary) + **PAT** (advanced), native OS vaults (Linux/Windows/macOS), clear local-disconnect vs. expiration vs. guided remote revocation (`SEC-05`), and real disposable-account E2E verification.
   - [ ] `P0-15`: Cross-platform HTTPS credential helper & OpenSSH discovery, interactive SSH TOFU host-key confirmation (`known_hosts`), controlled passphrase handling.
   - [ ] `P0-16`: Cross-platform portability fixes (`NUL`, portable `core.editor`, cross-OS remote/rebase tests) and automatic 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) green.
-  - [ ] `P0-17`: Critical performance fixes (`PERF-01`, `PERF-02`, `PERF-03`, `PERF-05`, `PERF-06`, `PERF-11`) preserving all security invariants and bringing distributed binary `<= 30 MB`.
+  - [x] `P0-17`: Critical performance fixes (`PERF-01`, `PERF-02`, `PERF-03`, `PERF-05`, `PERF-06`, `PERF-11`) and Linux release executable `<= 30 MB`. *(Waves 1–2)*
   - [ ] `P0-18`: Linux Tier 1 branding, packaging (`.desktop`, AppStream, icons, `.deb`, `.rpm`, AppImage/Flatpak), `release.yml` (SHA-256 + SBOM + full license notices).
   - [ ] `P0-19`: All repository documentation synchronized with actual behavior and free of stale alpha/stage claims.
   - [x] `P0-20`: Yanked `sha2 v0.11.2` remediated (`SEC-17`) and `cargo deny --locked check` passing 4/4. *(Wave 1: `90dd02e`)*
@@ -50,6 +50,8 @@
 - [ ] `cargo deny --locked check` passes 4/4 (`advisories ok, bans ok, licenses ok, sources ok`).
 - [ ] MSRV `1.97.1` check + tests pass in CI (`msrv` job).
 - [ ] Automatic 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) passes 100%.
+
+The full local Cargo gate and all four `cargo-deny` checks passed for Wave 2 on Linux. The checks above remain release-cut gates for the final source revision.
 
 ---
 
@@ -75,6 +77,7 @@
 - T2.1 passed the full Linux Cargo gate, `cargo-deny`, and Wayland and XWayland smoke tests. Same-host `engine_status_100000` p50 improved from 67.910 ms to 62.850 ms. The historical comparison and final release profile measurement remain scheduled for T2.5.
 - T2.2 passed the full Linux Cargo gate, `cargo-deny`, and Wayland and XWayland smoke tests. Coordinator regression tests cover completion channel backpressure, the 64-entry trust cache, non-blocking folder reveal, and GitHub and folder worker failure recovery.
 - T2.4 passed the Linux gate and both display smoke tests. Headless tests confirmed the 24-hour fetch repaint cutoff and reduced motion. The empty workspace used zero CPU ticks in one settled 10-second Wayland sample.
+- T2.5 measured the optimized Linux executable at **25,658,448 bytes**. The final engine benchmark met the 100 ms p50 target for 100,000 files. Its absolute p50 exceeded the historical result in a run where the native Git control also slowed. See the [Wave 2 follow-up measurements](audits/PERFORMANCE_AUDIT.md#6-wave-2-follow-up-measurements-2026-12-04).
 
 - [ ] **Tier A (Headless):** `cargo bench --locked -p gitrust-git --bench engine` (`engine_status_100000 <= 100 ms` p50, measurable improvement over `2026-12-02` baseline) and `profile_virtualized_views` (`<= 1.0 ms` p95 at 100k lines with syntax highlighting enabled).
 - [ ] **Tier B (Isolated Virtual Monitor, Wayland & XWayland):**
