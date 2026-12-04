@@ -153,6 +153,7 @@ pub(super) struct ManagerUi {
     pub(super) view: RepositoryView,
     pub(super) sidebar_width: Option<f32>,
     pub(super) fetch: super::fetch::FetchState,
+    pub(super) reduce_motion: bool,
     query: String,
     changes: super::changes::ChangesUi,
     pub(super) navigation: super::navigation::NavigationUi,
@@ -1070,29 +1071,22 @@ impl ManagerUi {
                 .as_ref()
                 .is_some_and(|active| active.path == path)
         {
-            let dialog = c::modal(
+            let dialog = c::destructive_dialog(
                 ui,
                 "forget-workspace",
                 p,
                 l.local("Remove repository?", "Remover repositório?"),
+                (
+                    l.text(Text::Cancel),
+                    l.local("Remove repository", "Remover repositório"),
+                ),
+                true,
                 |ui| {
                     ui.label(filename(&path));
                     ui.label(l.local(
                     "Remove this entry from gitRUST. Its files and Git history stay on disk.",
                     "Remova esta entrada do gitRUST. Os arquivos e o histórico Git ficam no disco.",
                 ));
-                    ui.horizontal_wrapped(|ui| {
-                        let cancel = ui.button(l.text(Text::Cancel));
-                        if ui.memory(|memory| memory.focused().is_none()) {
-                            cancel.request_focus();
-                        }
-                        (
-                            ui.button(l.local("Remove repository", "Remover repositório"))
-                                .clicked(),
-                            cancel.clicked(),
-                        )
-                    })
-                    .inner
                 },
             );
             if dialog.inner.0 {
@@ -1243,7 +1237,10 @@ fn issue_text(l: Language, issue: WorkspaceIssue) -> &'static str {
 impl Desktop {
     /// Enable the real repository workspace for interactive launches.
     pub fn enable_repository_management(&mut self) {
-        self.managed = Some(ManagerUi::default());
+        self.managed = Some(ManagerUi {
+            reduce_motion: self.options.reduce_motion,
+            ..ManagerUi::default()
+        });
     }
 
     /// Replace the repository presentation snapshot.

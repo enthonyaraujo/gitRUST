@@ -70,6 +70,8 @@ pub struct UiOptions {
     pub language: Language,
     /// User scale, multiplying the monitor scale.
     pub zoom: f32,
+    /// Use a static indicator during fetches.
+    pub reduce_motion: bool,
     /// Optional opt-in diagnostics screen.
     pub diagnostics: Option<DiagnosticView>,
 }
@@ -80,6 +82,7 @@ impl Default for UiOptions {
             theme: ThemePreference::System,
             language: Language::English,
             zoom: 1.0,
+            reduce_motion: false,
             diagnostics: None,
         }
     }

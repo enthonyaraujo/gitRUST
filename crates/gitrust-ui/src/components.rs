@@ -665,25 +665,68 @@ pub(crate) fn modal<R>(
 }
 
 pub(crate) fn confirmation(ui: &Ui, p: Palette, l: Language) -> Option<bool> {
-    let r = modal(ui, "discard-draft", p, l.text(Text::Destructive), |ui| {
-        ui.label(l.text(Text::DiscardDetails));
-        ui.add_space(f32::from(size::SM));
-        ui.horizontal(|ui| {
-            let cancel = ui.button(l.text(Text::Cancel));
-            if !ui.memory(|m| m.has_focus(cancel.id) || m.focused().is_some()) {
-                cancel.request_focus();
-            }
-            if cancel.clicked() {
-                return Some(false);
-            }
-            if primary(ui, l.text(Text::Confirm), p).clicked() {
-                return Some(true);
-            }
-            None
-        })
-        .inner
+    let r = destructive_dialog(
+        ui,
+        "discard-draft",
+        p,
+        l.text(Text::Destructive),
+        (l.text(Text::Cancel), l.text(Text::Confirm)),
+        true,
+        |ui| {
+            ui.label(l.text(Text::DiscardDetails));
+        },
+    );
+    if r.inner.0 {
+        Some(true)
+    } else {
+        (r.inner.1 || r.should_close()).then_some(false)
+    }
+}
+
+pub(crate) fn destructive_dialog(
+    ui: &Ui,
+    id: &'static str,
+    p: Palette,
+    title: &str,
+    labels: (&str, &str),
+    enabled: bool,
+    body: impl FnOnce(&mut Ui),
+) -> egui::ModalResponse<(bool, bool)> {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let focus = Id::unique((id, title, "destructive-dialog-focus"));
+    let first_frame = ui.ctx().data_mut(|data| {
+        let last = data.get_temp::<u64>(focus);
+        data.insert_temp(focus, frame);
+        last.is_none_or(|last| frame.saturating_sub(last) > 1)
     });
-    r.inner.or_else(|| r.should_close().then_some(false))
+    modal(ui, id, p, title, |ui| {
+        body(ui);
+        ui.add_space(f32::from(size::SM));
+        ui.with_layout(
+            Layout::right_to_left(Align::Center).with_main_wrap(true),
+            |ui| {
+                let danger = Palette {
+                    accent: p.error,
+                    on_accent: p.background,
+                    ..p
+                };
+                let confirm = ui
+                    .add_enabled_ui(enabled, |ui| primary(ui, labels.1, danger))
+                    .inner;
+                let cancel = ui.button(labels.0);
+                if first_frame {
+                    cancel.request_focus();
+                }
+                // A key press carried into a newly opened modal must not confirm it.
+                (
+                    (!first_frame || confirm.clicked_by(egui::PointerButton::Primary))
+                        && confirm.clicked(),
+                    cancel.clicked(),
+                )
+            },
+        )
+        .inner
+    })
 }
 
 pub(crate) fn truncated(ui: &mut Ui, value: &str, width: f32, style: TextStyle) {
@@ -1011,6 +1054,47 @@ mod tests {
             assert_eq!(node.is_selected(), Some(selected));
             assert_ne!(*id, tree.focus);
         }
+    }
+
+    #[test]
+    fn destructive_modal_focuses_cancel_and_aligns_confirmation_to_the_right() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let draw = |ui: &mut Ui| {
+            let response = destructive_dialog(
+                ui,
+                "test-destructive",
+                Palette::for_theme(egui::Theme::Dark),
+                "Confirm discard",
+                ("Cancel", "Discard"),
+                true,
+                |_| {},
+            );
+            assert!(!response.inner.0);
+        };
+        ctx.run_ui(egui::RawInput::default(), draw)
+            .textures_delta
+            .clear();
+        ctx.disable_accesskit();
+        ctx.enable_accesskit();
+        let mut output = ctx.run_ui(egui::RawInput::default(), draw);
+        output.textures_delta.clear();
+        let tree = output
+            .platform_output
+            .accesskit_update
+            .expect("confirmation accessibility tree");
+        let button = |label| {
+            tree.nodes
+                .iter()
+                .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+                .expect("button")
+        };
+        let (cancel, left) = button("Cancel");
+        let (_, right) = button("Discard");
+        assert_eq!(*cancel, tree.focus);
+        assert!(
+            left.bounds().expect("cancel bounds").x0 < right.bounds().expect("confirm bounds").x0
+        );
     }
 
     #[test]

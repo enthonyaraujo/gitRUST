@@ -1147,19 +1147,34 @@ impl GithubUi {
             Form::Disconnect(_) => l.local("Disconnect account", "Desconectar conta"),
             Form::Sync(..) => l.local("Sync fork", "Atualizar fork"),
         };
-        let dialog = c::modal(ui, "github-review", p, title, |ui| {
+        let mut content = |ui: &mut Ui| {
             ScrollArea::vertical()
                 .max_height((ui.ctx().content_rect().height() - 125.0).max(50.0))
                 .show(ui, |ui| {
                     self.form_fields(ui, view, &form, l);
                 });
-            ui.horizontal_wrapped(|ui| {
-                let confirm = c::primary(ui, title, p).clicked();
-                let cancel = ui.button(l.text(Text::Cancel)).clicked();
-                (confirm, cancel)
+        };
+        let dialog = if matches!(form, Form::Disconnect(_)) {
+            c::destructive_dialog(
+                ui,
+                "github-review",
+                p,
+                title,
+                (l.text(Text::Cancel), title),
+                !view.busy,
+                content,
+            )
+        } else {
+            c::modal(ui, "github-review", p, title, |ui| {
+                content(ui);
+                ui.horizontal_wrapped(|ui| {
+                    let confirm = c::primary(ui, title, p).clicked();
+                    let cancel = ui.button(l.text(Text::Cancel)).clicked();
+                    (confirm, cancel)
+                })
+                .inner
             })
-            .inner
-        });
+        };
         if dialog.inner.0 {
             if let Some(action) = self.form_action(view, &form) {
                 self.send(action);

@@ -895,27 +895,21 @@ impl ChangesUi {
         l: Language,
         p: Palette,
     ) -> Option<ChangesCommand> {
-        let modal = c::modal(
+        let modal = c::destructive_dialog(
             ui,
             "confirm-rewrite",
             p,
             l.local("Rewrite last commit?", "Reescrever último commit?"),
+            (
+                l.text(Text::Cancel),
+                l.local("Rewrite commit", "Reescrever commit"),
+            ),
+            enabled,
             |ui| {
                 ui.label(l.local(
                     "This replaces the current branch tip with a new commit ID.",
                     "Isso substitui a ponta da branch atual por um novo ID de commit.",
                 ));
-                ui.horizontal_wrapped(|ui| {
-                    let amend = ui
-                        .add_enabled(
-                            enabled,
-                            egui::Button::new(l.local("Rewrite commit", "Reescrever commit")),
-                        )
-                        .clicked();
-                    let cancel = ui.button(l.text(Text::Cancel)).clicked();
-                    (amend, cancel)
-                })
-                .inner
             },
         );
         if modal.inner.0 || modal.inner.1 || modal.should_close() {
@@ -936,11 +930,16 @@ impl ChangesUi {
         p: Palette,
     ) -> Option<ChangesCommand> {
         let (_, summary) = self.undo_confirmation.clone()?;
-        let modal = c::modal(
+        let modal = c::destructive_dialog(
             ui,
             "undo-last-commit-confirm",
             p,
             l.local("Confirm undo commit", "Confirmar desfazer commit"),
+            (
+                l.text(Text::Cancel),
+                l.local("Undo commit", "Desfazer commit"),
+            ),
+            enabled,
             |ui| {
                 ui.strong(&summary.subject);
                 if summary.pushed {
@@ -958,20 +957,6 @@ impl ChangesUi {
                         "Você tem alterações não commitadas. As alterações do commit desfeito serão combinadas no index junto às suas edições atuais.",
                     ));
                 }
-                ui.horizontal_wrapped(|ui| {
-                    let cancel = ui.button(l.text(Text::Cancel));
-                    if ui.memory(|memory| memory.focused().is_none()) {
-                        cancel.request_focus();
-                    }
-                    let confirm = ui
-                        .add_enabled_ui(enabled, |ui| {
-                            c::primary(ui, l.local("Undo commit", "Desfazer commit"), p)
-                        })
-                        .inner
-                        .clicked();
-                    (confirm, cancel.clicked())
-                })
-                .inner
             },
         );
         if modal.inner.0 || modal.inner.1 || modal.should_close() {
@@ -1137,17 +1122,46 @@ fn discard_dialog(
     } else {
         l.local("Review discard", "Revisar descarte")
     };
-    let modal = c::modal(ui, "discard-real-changes", p, title, |ui| {
-        if review.trash_failed {
-            ui.colored_label(
+    let (label, mode) = if review.trash_failed {
+        (
+            l.local(
+                "Delete untracked files permanently",
+                "Excluir arquivos não rastreados permanentemente",
+            ),
+            DiscardMode::Permanent,
+        )
+    } else if contains_untracked {
+        (
+            l.local(
+                "Discard and move untracked to Trash",
+                "Descartar e mover não rastreados para a Lixeira",
+            ),
+            DiscardMode::Trash,
+        )
+    } else {
+        (
+            l.local("Discard changes", "Descartar alterações"),
+            DiscardMode::Trash,
+        )
+    };
+    let modal = c::destructive_dialog(
+        ui,
+        "discard-real-changes",
+        p,
+        title,
+        (l.text(Text::Cancel), label),
+        enabled,
+        |ui| {
+            if review.trash_failed {
+                ui.colored_label(
                 p.error,
                 l.local(
                     "Moving untracked files to the OS Trash failed. Confirm only if you want to delete them permanently.",
                     "Não foi possível mover arquivos não rastreados para a Lixeira. Confirme apenas se deseja excluí-los permanentemente.",
                 ),
             );
-        } else {
-            ui.colored_label(
+            } else {
+                ui.colored_label(
                 p.warning,
                 if contains_untracked {
                     l.local(
@@ -1161,47 +1175,17 @@ fn discard_dialog(
                     )
                 },
             );
-        }
-        ScrollArea::vertical()
-            .max_height((ui.ctx().content_rect().height() - 185.0).clamp(55.0, 270.0))
-            .show(ui, |ui| {
-                for file in &review.files {
-                    discard_file_entry(ui, file, review.trash_failed, l, p);
-                }
-            });
-        let (label, mode) = if review.trash_failed {
-            (
-                l.local(
-                    "Delete untracked files permanently",
-                    "Excluir arquivos não rastreados permanentemente",
-                ),
-                DiscardMode::Permanent,
-            )
-        } else if contains_untracked {
-            (
-                l.local(
-                    "Discard and move untracked to Trash",
-                    "Descartar e mover não rastreados para a Lixeira",
-                ),
-                DiscardMode::Trash,
-            )
-        } else {
-            (
-                l.local("Discard changes", "Descartar alterações"),
-                DiscardMode::Trash,
-            )
-        };
-        ui.horizontal_wrapped(|ui| {
-            let cancel = ui.button(l.text(Text::Cancel));
-            if ui.memory(|memory| memory.focused().is_none()) {
-                cancel.request_focus();
             }
-            let confirm = ui.add_enabled(enabled, egui::Button::new(label)).clicked();
-            (confirm.then_some(mode), cancel.clicked())
-        })
-        .inner
-    });
-    if let Some(mode) = modal.inner.0 {
+            ScrollArea::vertical()
+                .max_height((ui.ctx().content_rect().height() - 185.0).clamp(55.0, 270.0))
+                .show(ui, |ui| {
+                    for file in &review.files {
+                        discard_file_entry(ui, file, review.trash_failed, l, p);
+                    }
+                });
+        },
+    );
+    if modal.inner.0 {
         Some(ChangesCommand::Discard {
             id: review.id,
             mode,

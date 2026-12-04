@@ -589,38 +589,40 @@ impl RemoteUi {
             return None;
         }
         let label = dialog_title(&dialog, l);
-        let modal = c::modal(ui, "remote-confirmation", p, label, |ui| {
+        let mut content = |ui: &mut Ui| {
             ScrollArea::vertical()
                 .max_height((ui.ctx().content_rect().height() - 130.0).max(70.0))
                 .show(ui, |ui| {
                     self.form(ui, view, &dialog, linked, l, p);
                 });
-            ui.horizontal_wrapped(|ui| {
-                let destructive = matches!(
-                    dialog,
-                    Dialog::ForcePush { .. } | Dialog::Remove(_) | Dialog::Abort
-                );
-                if destructive {
-                    let cancel = ui.button(l.text(Text::Cancel));
-                    if ui.memory(|memory| memory.focused().is_none()) {
-                        cancel.request_focus();
-                    }
-                    let submit = ui
-                        .add_enabled_ui(!view.busy, |ui| c::primary(ui, label, p))
-                        .inner
-                        .clicked();
-                    (submit, cancel.clicked())
-                } else {
+        };
+        let modal = if matches!(
+            dialog,
+            Dialog::ForcePush { .. } | Dialog::Remove(_) | Dialog::Abort
+        ) {
+            c::destructive_dialog(
+                ui,
+                "remote-confirmation",
+                p,
+                label,
+                (l.text(Text::Cancel), label),
+                !view.busy,
+                content,
+            )
+        } else {
+            c::modal(ui, "remote-confirmation", p, label, |ui| {
+                content(ui);
+                ui.horizontal_wrapped(|ui| {
                     let submit = ui
                         .add_enabled_ui(!view.busy, |ui| c::primary(ui, label, p))
                         .inner
                         .clicked();
                     let cancel = ui.button(l.text(Text::Cancel)).clicked();
                     (submit, cancel)
-                }
+                })
+                .inner
             })
-            .inner
-        });
+        };
         if modal.inner.0 {
             return Some(send(view, self.action(dialog)));
         }
@@ -951,7 +953,10 @@ pub(super) fn last_fetch_text(ctx: &egui::Context, seconds: u64, l: Language) ->
         .unwrap_or_default()
         .as_secs()
         .saturating_sub(seconds);
-    ctx.request_repaint_after(Duration::from_secs(30));
+    let delay = fetch_timestamp_repaint(age);
+    if delay != Duration::MAX {
+        ctx.request_repaint_after(delay);
+    }
     let suffix = match age {
         0..60 => l.local("just now", "agora mesmo").to_owned(),
         60..120 => l.local("1 minute ago", "há 1 minuto").to_owned(),
@@ -966,6 +971,17 @@ pub(super) fn last_fetch_text(ctx: &egui::Context, seconds: u64, l: Language) ->
         _ => format!("{} UTC", utc(seconds)),
     };
     format!("{} {suffix}", l.local("Last fetch:", "Última busca:"))
+}
+
+fn fetch_timestamp_repaint(age: u64) -> std::time::Duration {
+    use std::time::Duration;
+    let seconds = match age {
+        0..60 => 30.min(60 - age),
+        60..3600 => 60 - age % 60,
+        3600..86400 => 3600 - age % 3600,
+        _ => return Duration::MAX,
+    };
+    Duration::from_secs(seconds)
 }
 
 fn utc(seconds: u64) -> String {
@@ -1110,6 +1126,17 @@ fn actionable_notice(notice: RemoteNotice) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_fetch_timestamp_stops_repainting_after_one_day() {
+        use std::time::Duration;
+        assert_eq!(fetch_timestamp_repaint(0), Duration::from_secs(30));
+        assert_eq!(fetch_timestamp_repaint(60), Duration::from_secs(60));
+        assert_eq!(fetch_timestamp_repaint(3600), Duration::from_secs(3600));
+        assert_eq!(fetch_timestamp_repaint(86399), Duration::from_secs(1));
+        assert_eq!(fetch_timestamp_repaint(86400), Duration::MAX);
+        assert_eq!(fetch_timestamp_repaint(u64::MAX), Duration::MAX);
+    }
 
     #[test]
     fn stale_confirmation_clears_credentials() {

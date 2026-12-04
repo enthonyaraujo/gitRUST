@@ -449,41 +449,40 @@ impl NavigationUi {
             return self.choose_dialog(ui, view, l, p, command);
         }
         let heading = form_heading(&form, l);
-        let dialog = c::modal(ui, "navigation-operation", p, heading, |ui| {
+        let mut content = |ui: &mut Ui| {
             ScrollArea::vertical()
                 .max_height((ui.ctx().content_rect().height() - 124.0).max(76.0))
                 .show(ui, |ui| {
                     self.form_content(ui, &form, checkout, l, p);
                 });
-            ui.horizontal_wrapped(|ui| {
-                let destructive = matches!(
-                    form,
-                    Form::DropStash { .. }
-                        | Form::Delete(_)
-                        | Form::Abort { .. }
-                        | Form::AbortSequencer(_)
-                );
-                if destructive {
-                    let cancel = ui.button(l.text(Text::Cancel));
-                    if ui.memory(|memory| memory.focused().is_none()) {
-                        cancel.request_focus();
-                    }
-                    let confirm = ui
-                        .add_enabled_ui(!view.busy, |ui| c::primary(ui, heading, p))
-                        .inner
-                        .clicked();
-                    (confirm, cancel.clicked())
-                } else {
+        };
+        let dialog = if matches!(
+            form,
+            Form::DropStash { .. } | Form::Delete(_) | Form::Abort { .. } | Form::AbortSequencer(_)
+        ) {
+            c::destructive_dialog(
+                ui,
+                "navigation-operation",
+                p,
+                heading,
+                (l.text(Text::Cancel), heading),
+                !view.busy,
+                content,
+            )
+        } else {
+            c::modal(ui, "navigation-operation", p, heading, |ui| {
+                content(ui);
+                ui.horizontal_wrapped(|ui| {
                     let confirm = ui
                         .add_enabled_ui(!view.busy, |ui| c::primary(ui, heading, p))
                         .inner
                         .clicked();
                     let cancel = ui.button(l.text(Text::Cancel)).clicked();
                     (confirm, cancel)
-                }
+                })
+                .inner
             })
-            .inner
-        });
+        };
         if dialog.inner.0 {
             return Some(intent(view, self.form_command(form)));
         }
