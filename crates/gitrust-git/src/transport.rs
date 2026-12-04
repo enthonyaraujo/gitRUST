@@ -155,6 +155,9 @@ pub(crate) struct Network {
     pub(crate) protocol: &'static str,
     pub(crate) env: Vec<(&'static str, OsString)>,
     pub(crate) options: Vec<OsString>,
+    pub(crate) http_auth: Option<zeroize::Zeroizing<String>>,
+    #[cfg(unix)]
+    ssh_launcher: Option<tempfile::TempDir>,
 }
 
 impl Network {
@@ -169,6 +172,9 @@ impl Network {
             protocol,
             env: Vec::new(),
             options: Vec::new(),
+            http_auth: None,
+            #[cfg(unix)]
+            ssh_launcher: None,
         };
         network.option(format!("protocol.{protocol}.allow=always"));
         for setting in [
@@ -236,19 +242,24 @@ impl Network {
                 }
                 match method {
                     gitrust_core::github::AuthMethod::Device => {
-                        self.basic_auth("x-access-token", secret)?;
+                        self.basic_auth(endpoint, "x-access-token", secret)?;
                     }
                     gitrust_core::github::AuthMethod::Browser => {
-                        self.basic_auth(secret, "x-oauth-basic")?;
+                        self.basic_auth(endpoint, secret, "x-oauth-basic")?;
                     }
                 }
             }
-            Credential::Password { user, secret } => self.basic_auth(user, secret)?,
+            Credential::Password { user, secret } => self.basic_auth(endpoint, user, secret)?,
         }
         Ok(())
     }
 
-    fn basic_auth(&mut self, user: &str, secret: &str) -> Result<(), GitError> {
+    fn basic_auth(
+        &mut self,
+        endpoint: &RemoteEndpoint,
+        user: &str,
+        secret: &str,
+    ) -> Result<(), GitError> {
         if user.is_empty()
             || user.contains(':')
             || secret.is_empty()
@@ -258,11 +269,18 @@ impl Network {
             return Err(GitError::InvalidArgument("HTTPS credentials"));
         }
         // Git receives only the variable name in argv. Redirects remain disabled.
-        let value = format!("{user}:{secret}");
-        let header = format!("Authorization: Basic {}", base64(value.as_bytes()));
-        self.env.push(("GITRUST_HTTP_AUTH", header.into()));
+        let value = zeroize::Zeroizing::new(format!("{user}:{secret}"));
+        let encoded = zeroize::Zeroizing::new(base64(value.as_bytes()));
+        self.http_auth = Some(zeroize::Zeroizing::new(format!(
+            "Authorization: Basic {}",
+            encoded.as_str()
+        )));
+        let origin = Url::parse(endpoint.as_str())
+            .map_err(|_| GitError::InvalidArgument("remote endpoint"))?
+            .origin()
+            .ascii_serialization();
         self.options
-            .push("--config-env=http.extraHeader=GITRUST_HTTP_AUTH".into());
+            .push(format!("--config-env=http.{origin}/.extraHeader=GITRUST_HTTP_AUTH").into());
         Ok(())
     }
 
@@ -285,8 +303,9 @@ impl Network {
                 "OpenSSH unavailable",
             ));
         }
+        let launcher = self.ssh_launcher(&bridge)?;
         self.env.extend([
-            ("GIT_SSH", bridge.into_os_string()),
+            ("GIT_SSH", launcher.into_os_string()),
             ("GIT_SSH_VARIANT", "ssh".into()),
             ("GITRUST_SSH_ENDPOINT", endpoint.as_str().into()),
         ]);
@@ -302,6 +321,27 @@ impl Network {
             self.env.push(("SSH_AUTH_SOCK", socket));
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn ssh_launcher(&mut self, bridge: &Path) -> Result<PathBuf, GitError> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::Builder::new()
+            .prefix("gitrust-ssh-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .map_err(GitError::io)?;
+        let launcher = directory.path().join(SSH_LAUNCHER);
+        std::os::unix::fs::symlink(bridge, &launcher).map_err(GitError::io)?;
+        self.ssh_launcher = Some(directory);
+        Ok(launcher)
+    }
+
+    #[cfg(not(unix))]
+    fn ssh_launcher(&mut self, _bridge: &Path) -> Result<PathBuf, GitError> {
+        Err(GitError::UnsupportedRepositoryFeature(
+            "native SSH launcher unavailable",
+        ))
     }
 }
 
@@ -359,26 +399,54 @@ fn regular(path: &Path) -> Result<PathBuf, GitError> {
 /// Returns None when the regular application should start.
 #[must_use]
 pub fn ssh_bridge() -> Option<ExitCode> {
-    let endpoint = std::env::var_os("GITRUST_SSH_ENDPOINT")?;
-    let result = endpoint
-        .to_str()
+    let mut args = std::env::args_os();
+    let program = args.next()?;
+    #[cfg(unix)]
+    if Path::new(&program).file_name() == Some(OsStr::new(SSH_LAUNCHER)) {
+        use std::os::unix::process::CommandExt as _;
+        if let Ok(executable) = std::env::current_exe() {
+            // GIT_SSH accepts only a program path. Re-execute this native
+            // launcher with the internal flag without involving a shell.
+            let _ = Command::new(executable)
+                .arg(SSH_BRIDGE_FLAG)
+                .args(args)
+                .exec();
+        }
+        return Some(ExitCode::FAILURE);
+    }
+    #[cfg(not(unix))]
+    let _ = program;
+    if args.next().as_deref() != Some(OsStr::new(SSH_BRIDGE_FLAG)) {
+        return None;
+    }
+    let result = std::env::var("GITRUST_SSH_ENDPOINT")
+        .ok()
+        .as_deref()
         .and_then(|endpoint| RemoteEndpoint::new(endpoint).ok())
         .and_then(|endpoint| endpoint.ssh)
-        .and_then(|target| execute_ssh(&target));
+        .and_then(|target| execute_ssh(&target, args.last().as_deref()));
     Some(result.unwrap_or(ExitCode::FAILURE))
 }
 
-fn execute_ssh(target: &SshTarget) -> Option<ExitCode> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+const SSH_BRIDGE_FLAG: &str = "--internal-ssh-bridge";
+#[cfg(unix)]
+const SSH_LAUNCHER: &str = "gitrust-ssh-launcher";
+
+fn execute_ssh(target: &SshTarget, command: Option<&OsStr>) -> Option<ExitCode> {
     let service = ["git-upload-pack", "git-receive-pack"]
         .into_iter()
-        .find(|service| {
-            args.last() == Some(&OsString::from(format!("{service} '{}'", target.path)))
-        })?;
+        .find(|service| command == Some(OsStr::new(&format!("{service} '{}'", target.path))))?;
     if !system_executable(Path::new("/usr/bin/ssh")) {
         return None;
     }
     let mut command = Command::new("/usr/bin/ssh");
+    command.env_clear().env("LC_ALL", "C");
+    if let Some(socket) = agent_socket() {
+        command.env("SSH_AUTH_SOCK", socket);
+    }
+    if std::env::var_os("GIT_PROTOCOL").as_deref() == Some(OsStr::new("version=2")) {
+        command.env("GIT_PROTOCOL", "version=2");
+    }
     command.args([
         "-F",
         "/dev/null",
@@ -402,11 +470,17 @@ fn execute_ssh(target: &SshTarget) -> Option<ExitCode> {
     }
     if let Some(path) = std::env::var_os("GITRUST_SSH_KNOWN_HOSTS") {
         let path = regular(Path::new(&path)).ok()?;
-        let path = path.to_str()?;
-        if path.bytes().any(|b| b <= b' ' || b"%$~\\\"".contains(&b)) {
+        if path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(|&byte| byte <= b' ' || b"%$~\\\"".contains(&byte))
+        {
             return None;
         }
-        command.arg("-o").arg(format!("UserKnownHostsFile={path}"));
+        let mut setting = OsString::from("UserKnownHostsFile=");
+        setting.push(path.as_os_str());
+        command.arg("-o").arg(setting);
     }
     if let Some(path) = std::env::var_os("GITRUST_SSH_IDENTITY") {
         command.arg("-i").arg(regular(Path::new(&path)).ok()?);
@@ -516,11 +590,9 @@ mod scoped_token_tests {
             "Authorization: Basic {}",
             base64(b"fixture-oauth-token:x-oauth-basic")
         );
-        assert!(
-            prepared
-                .env
-                .iter()
-                .any(|(key, value)| *key == "GITRUST_HTTP_AUTH" && value == header.as_str())
+        assert_eq!(
+            prepared.http_auth.as_ref().map(|value| value.as_str()),
+            Some(header.as_str())
         );
         assert!(!format!("{auth:?}").contains("fixture-oauth-token"));
         assert!(
@@ -554,10 +626,8 @@ mod scoped_token_tests {
         };
         let prepared = Network::prepare(&endpoint, &auth, None).expect("approved endpoint");
         assert!(
-            prepared
-                .options
-                .iter()
-                .any(|value| value == "--config-env=http.extraHeader=GITRUST_HTTP_AUTH")
+            prepared.options.iter().any(|value| value
+                == "--config-env=http.https://github.com/.extraHeader=GITRUST_HTTP_AUTH")
         );
         assert!(
             prepared

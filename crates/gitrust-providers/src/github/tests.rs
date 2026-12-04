@@ -1,4 +1,13 @@
 use super::*;
+
+#[test]
+fn an_empty_native_trust_store_blocks_https_before_connecting() {
+    let client = Client::with_roots(true, PUBLIC_API, PUBLIC_DEVICE, Vec::new());
+    assert!(matches!(
+        client.profile("fixture", &Cancellation::default()),
+        Err(Notice::TlsUnavailable)
+    ));
+}
 use std::{
     io::{BufRead as _, BufReader, Read as _, Write as _},
     net::TcpListener,

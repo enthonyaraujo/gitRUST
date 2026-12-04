@@ -9,6 +9,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use gitrust_core::github::Notice;
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
+use zeroize::Zeroizing;
 
 use super::ClientId;
 
@@ -17,10 +18,10 @@ pub const MAX_CALLBACK_BYTES: usize = 4096;
 const GITHUB_OAUTH_ISSUER: &str = "https://github.com/login/oauth";
 const REQUIRED_SCOPES: [&str; 2] = ["repo", "read:user"];
 
-fn random_value() -> Result<String, Notice> {
-    let mut bytes = [0; 32];
-    getrandom::fill(&mut bytes).map_err(|_| Notice::Unavailable)?;
-    Ok(URL_SAFE_NO_PAD.encode(bytes))
+fn random_value() -> Result<Zeroizing<String>, Notice> {
+    let mut bytes = Zeroizing::new([0; 32]);
+    getrandom::fill(bytes.as_mut_slice()).map_err(|_| Notice::Unavailable)?;
+    Ok(Zeroizing::new(URL_SAFE_NO_PAD.encode(bytes.as_slice())))
 }
 
 fn challenge(verifier: &str) -> String {
@@ -28,8 +29,8 @@ fn challenge(verifier: &str) -> String {
 }
 
 pub struct BrowserAttempt {
-    state: String,
-    verifier: String,
+    state: Zeroizing<String>,
+    verifier: Zeroizing<String>,
     deadline: Instant,
 }
 
@@ -78,7 +79,10 @@ impl BrowserAttempt {
             .into()
     }
 
-    pub(super) fn exchange_parts(self, callback: Callback) -> Result<(String, String), Notice> {
+    pub(super) fn exchange_parts(
+        self,
+        callback: Callback,
+    ) -> Result<(Zeroizing<String>, Zeroizing<String>), Notice> {
         if Instant::now() >= self.deadline {
             return Err(Notice::Expired);
         }
@@ -90,8 +94,8 @@ impl BrowserAttempt {
 }
 
 pub struct Callback {
-    state: String,
-    code: Option<String>,
+    state: Zeroizing<String>,
+    code: Option<Zeroizing<String>>,
 }
 
 impl fmt::Debug for Callback {
@@ -154,7 +158,10 @@ impl Callback {
             (None, Some(error), _, _) if error == "access_denied" => None,
             _ => return Err(Notice::InvalidInput),
         };
-        Ok(Self { state, code })
+        Ok(Self {
+            state: Zeroizing::new(state),
+            code: code.map(Zeroizing::new),
+        })
     }
 }
 
@@ -170,14 +177,14 @@ mod tests {
         );
         let attempt = BrowserAttempt::new().expect("random candidate");
         let other = BrowserAttempt::new().expect("second candidate");
-        assert_ne!(attempt.state, other.state);
-        assert_ne!(attempt.verifier, other.verifier);
+        assert_ne!(attempt.state.as_str(), other.state.as_str());
+        assert_ne!(attempt.verifier.as_str(), other.verifier.as_str());
         let url = attempt.authorize_url(&ClientId::new("testClientId").expect("test client"));
         assert!(url.starts_with("https://github.com/login/oauth/authorize?"));
         assert!(url.contains("redirect_uri=gitrust%3A%2F%2Foauth%2Fcallback"));
         assert!(url.contains("code_challenge_method=S256"));
-        assert!(!url.contains(&attempt.verifier));
-        assert!(!format!("{attempt:?}").contains(&attempt.state));
+        assert!(!url.contains(attempt.verifier.as_str()));
+        assert!(!format!("{attempt:?}").contains(attempt.state.as_str()));
     }
 
     #[test]
@@ -185,14 +192,14 @@ mod tests {
         let attempt = BrowserAttempt::new().expect("random candidate");
         let uri = format!(
             "{REDIRECT_URI}?code=fixture-value&state={}&iss=https%3A%2F%2Fgithub.com%2Flogin%2Foauth",
-            attempt.state
+            attempt.state.as_str()
         );
         let callback = Callback::parse(&uri).expect("GitHub's issuer parameter");
         assert!(attempt.matches(&callback));
 
         let denial = format!(
             "{REDIRECT_URI}?error=access_denied&state={}&iss={GITHUB_OAUTH_ISSUER}",
-            attempt.state
+            attempt.state.as_str()
         );
         let callback = Callback::parse(&denial).expect("GitHub's issuer on denial");
         assert_eq!(attempt.exchange_parts(callback), Err(Notice::Denied));
@@ -201,7 +208,10 @@ mod tests {
     #[test]
     fn callback_checks_origin_parameters_state_and_deadline() {
         let mut attempt = BrowserAttempt::new().expect("random candidate");
-        let uri = format!("{REDIRECT_URI}?code=fixture-value&state={}", attempt.state);
+        let uri = format!(
+            "{REDIRECT_URI}?code=fixture-value&state={}",
+            attempt.state.as_str()
+        );
         for invalid in [
             uri.replace("gitrust:", "https:"),
             uri.replace("//oauth/", "//oauth@untrusted.invalid/"),

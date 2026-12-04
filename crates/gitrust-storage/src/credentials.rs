@@ -1,6 +1,11 @@
 //! Native secret storage. The only persistent implementation is Secret Service.
 #![allow(missing_docs)]
 
+use gitrust_core::secrets::SecretString;
+use zeroize::Zeroizing;
+
+type VaultRecords = Vec<(u64, Zeroizing<Vec<u8>>)>;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CredentialError {
     Unavailable,
@@ -12,7 +17,7 @@ pub struct CredentialVault;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{CredentialError as Error, CredentialVault};
+    use super::{CredentialError as Error, CredentialVault, SecretString, VaultRecords, Zeroizing};
     use gitrust_core::github::AuthMethod;
     use secret_service::{EncryptionType, blocking::SecretService};
     use std::collections::HashMap;
@@ -40,7 +45,7 @@ mod linux {
         ///
         /// # Errors
         /// Returns an error if the entry is inaccessible, ambiguous or malformed.
-        pub fn oauth_client_secret(self, client: &str) -> Result<String, Error> {
+        pub fn oauth_client_secret(self, client: &str) -> Result<SecretString, Error> {
             let service = connect()?;
             let items = service
                 .search_items(HashMap::from([
@@ -57,8 +62,8 @@ mod linux {
             if !items.locked.is_empty() {
                 item.unlock().map_err(|_| Error::Unavailable)?;
             }
-            let data = item.get_secret().map_err(|_| Error::Unavailable)?;
-            let secret = String::from_utf8(data).map_err(|_| Error::Invalid)?;
+            let data = Zeroizing::new(item.get_secret().map_err(|_| Error::Unavailable)?);
+            let secret = std::str::from_utf8(&data).map_err(|_| Error::Invalid)?;
             if !(16..=1024).contains(&secret.len())
                 || !secret
                     .bytes()
@@ -66,14 +71,14 @@ mod linux {
             {
                 return Err(Error::Invalid);
             }
-            Ok(secret)
+            Ok(secret.into())
         }
 
         /// Read unlocked sessions. Locked items remain in the OS vault.
         ///
         /// # Errors
         /// Returns `Unavailable` if the native service cannot be reached.
-        pub fn load(self, client: &str, method: AuthMethod) -> Result<Vec<(u64, Vec<u8>)>, Error> {
+        pub fn load(self, client: &str, method: AuthMethod) -> Result<VaultRecords, Error> {
             let service = connect()?;
             let items = service
                 .search_items(attributes(client, method))
@@ -89,7 +94,7 @@ mod linux {
                 let Some(id) = attrs.get("account").and_then(|id| id.parse().ok()) else {
                     continue;
                 };
-                let data = item.get_secret().map_err(|_| Error::Unavailable)?;
+                let data = Zeroizing::new(item.get_secret().map_err(|_| Error::Unavailable)?);
                 if data.len() <= 32 * 1024 {
                     output.push((id, data));
                 }
@@ -160,7 +165,7 @@ mod linux {
 
 #[cfg(not(target_os = "linux"))]
 impl CredentialVault {
-    pub fn oauth_client_secret(self, _client: &str) -> Result<String, CredentialError> {
+    pub fn oauth_client_secret(self, _client: &str) -> Result<SecretString, CredentialError> {
         Err(CredentialError::Unavailable)
     }
 
@@ -168,7 +173,7 @@ impl CredentialVault {
         self,
         _client: &str,
         _method: gitrust_core::github::AuthMethod,
-    ) -> Result<Vec<(u64, Vec<u8>)>, CredentialError> {
+    ) -> Result<VaultRecords, CredentialError> {
         Err(CredentialError::Unavailable)
     }
 
@@ -205,6 +210,12 @@ mod tests {
             Ok("1")
         );
         let vault = CredentialVault;
+        let unpack = |records: VaultRecords| {
+            records
+                .iter()
+                .map(|(id, value)| (*id, value.to_vec()))
+                .collect::<Vec<_>>()
+        };
         let client = "stage07VaultFixture";
         let other = "otherAppVaultFixture";
         vault
@@ -220,10 +231,10 @@ mod tests {
             .store(client, Browser, 100, b"browser-session")
             .expect("different kind");
         assert_eq!(
-            vault.load(client, Browser).expect("browser records"),
+            unpack(vault.load(client, Browser).expect("browser records")),
             [(100, b"browser-session".to_vec())]
         );
-        let found = vault.load(client, Device).expect("read accounts");
+        let found = unpack(vault.load(client, Device).expect("read accounts"));
         assert!(found.contains(&(100, b"fixture-one".to_vec())));
         assert!(found.contains(&(200, b"fixture-two".to_vec())));
         assert_eq!(found.len(), 2);
@@ -243,11 +254,11 @@ mod tests {
             .remove(client, Device, 100)
             .expect("remove first account");
         assert_eq!(
-            vault.load(client, Device).expect("remaining account"),
+            unpack(vault.load(client, Device).expect("remaining account")),
             [(200, b"fixture-two".to_vec())]
         );
         assert_eq!(
-            vault.load(other, Device).expect("other app"),
+            unpack(vault.load(other, Device).expect("other app")),
             [(100, b"other-fixture".to_vec())]
         );
         vault

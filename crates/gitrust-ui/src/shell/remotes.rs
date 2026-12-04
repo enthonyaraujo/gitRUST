@@ -29,7 +29,7 @@ enum CredentialChoice {
 pub(super) struct AuthFields {
     credential: CredentialChoice,
     user: String,
-    password: String,
+    password: gitrust_core::secrets::SecretString,
     ca: String,
     known_hosts: String,
     identity: String,
@@ -104,6 +104,8 @@ impl AuthFields {
             if previous != self.credential {
                 ui.scroll_to_cursor(Some(egui::Align::Center));
             }
+        } else if previous == CredentialChoice::Account {
+            self.password = gitrust_core::secrets::SecretString::default();
         }
         ui.collapsing(l.local("TLS trust", "Confiança TLS"), |ui| {
             field(
@@ -121,7 +123,7 @@ impl AuthFields {
     pub(super) fn take(&mut self, ssh: bool) -> Auth {
         let path = |value: &str| (!value.is_empty()).then(|| PathBuf::from(value));
         if ssh {
-            self.password.clear();
+            self.password = gitrust_core::secrets::SecretString::default();
             return Auth {
                 known_hosts: path(&self.known_hosts),
                 identity: path(&self.identity),
@@ -583,6 +585,7 @@ impl RemoteUi {
     ) -> Option<RepositoryAction> {
         let (version, dialog) = self.dialog.take()?;
         if version != view.version {
+            self.auth = AuthFields::default();
             return None;
         }
         let label = dialog_title(&dialog, l);
@@ -1109,6 +1112,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stale_confirmation_clears_credentials() {
+        let ctx = egui::Context::default();
+        let mut remote = RemoteUi {
+            dialog: Some((1, Dialog::Abort)),
+            auth: AuthFields {
+                password: "fixture-secret".into(),
+                ..AuthFields::default()
+            },
+            ..RemoteUi::default()
+        };
+        let view = RemotesView {
+            version: 2,
+            ..RemotesView::default()
+        };
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let theme = Palette::for_theme(egui::Theme::Dark);
+            assert!(
+                remote
+                    .dialog(ui, &view, false, Language::English, theme)
+                    .is_none()
+            );
+        });
+        output.textures_delta.clear();
+        assert!(remote.dialog.is_none());
+        assert!(remote.auth.password.is_empty());
+    }
+
+    #[test]
     fn protected_credential_field_accepts_keyboard_input_and_keeps_it_out_of_debug() {
         let context = egui::Context::default();
         let mut form = AuthFields {
@@ -1128,10 +1159,10 @@ mod tests {
             field(ui, "Password or token", &mut form.password, true);
         });
         second.textures_delta.clear();
-        assert_eq!(form.password, "fixture-protected-input");
+        assert_eq!(form.password.as_str(), "fixture-protected-input");
         assert!(!format!("{form:?}").contains("fixture-protected-input"));
         let auth = form.take(false);
         assert!(matches!(auth.credential, Credential::Password { .. }));
-        assert_eq!(form.password, "");
+        assert!(form.password.is_empty());
     }
 }

@@ -84,5 +84,6 @@ Stage 06 adds no Cargo dependencies. HTTPS and smart Git are supplied by the ins
 - `ureq` and its `rustls` stack (with `ring` `0.17.14`, `Apache-2.0 AND ISC` — whose OpenSSL/BoringSSL/ISC redistribution notices must be bundled with binary releases in Stage 12 / Wave 7) supply native HTTPS transport with `rustls-native-certs` for system trust roots.
 - `serde` and `serde_json` decode wire and vault records; `base64`, `getrandom`, `sha2`, `subtle` (`BSD-3-Clause`), and `form_urlencoded` support OAuth/PKCE encoding and constant-time comparison.
 - `sha2` also fingerprints Git config and HEAD files for Linux read validation without retaining their raw contents in the cache.
+- `zeroize` (MIT OR Apache-2.0) clears credential buffers owned by gitRUST on drop. The package was already present in the lockfile through the TLS stack.
 - `secret-service` supplies encrypted Linux desktop vault I/O; `winit` (`Apache-2.0`, Linux `wayland-csd-adwaita`) supplies client-side Wayland decoration fallback; `image` supplies bounded PNG avatar decoding.
 - `trash` (`5.4.0`, `MIT`) and `urlencoding` (`2.1.3`, `MIT`) provide cross-platform OS Trash / Recycle Bin integration for safe untracked file discard (FreeDesktop.org Trash on Linux, Finder Trash on macOS, Recycle Bin on Windows).

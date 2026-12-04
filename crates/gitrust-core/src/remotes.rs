@@ -3,6 +3,8 @@
 
 use std::{fmt, path::PathBuf, sync::Arc};
 
+use crate::secrets::SecretString;
+
 #[derive(Clone, Default)]
 pub enum Credential {
     #[default]
@@ -13,11 +15,11 @@ pub enum Credential {
     ScopedToken {
         method: crate::github::AuthMethod,
         endpoint: String,
-        secret: String,
+        secret: SecretString,
     },
     Password {
         user: String,
-        secret: String,
+        secret: SecretString,
     },
 }
 

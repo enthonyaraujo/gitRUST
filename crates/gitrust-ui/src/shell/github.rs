@@ -1467,6 +1467,10 @@ fn notice(notice: Notice, l: Language) -> String {
             "GitHub connection failed.",
             "Falha na conexão com o GitHub.",
         ),
+        N::TlsUnavailable => l.local(
+            "GitHub requires a system trust store with TLS certificates.",
+            "O GitHub requer certificados TLS no repositório de confiança do sistema.",
+        ),
         N::Timeout => l.local(
             "GitHub request timed out.",
             "A consulta ao GitHub excedeu o tempo limite.",

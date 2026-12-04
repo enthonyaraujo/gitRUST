@@ -178,6 +178,7 @@ pub enum Notice {
     SsoRequired,
     InvalidInput,
     Offline,
+    TlsUnavailable,
     Timeout,
     Cancelled,
     Expired,

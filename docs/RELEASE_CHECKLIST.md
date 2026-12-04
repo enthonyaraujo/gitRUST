@@ -64,6 +64,7 @@
   - [ ] Concurrency & exclusive `common_dir` write locking (linked worktrees & multi-repo).
   - [ ] Symlink & hardlink rejection (`O_NOFOLLOW` across repo metadata, `.gitignore`, discard, and storage).
   - [x] Interrupted operations recovery (simulated restart & external CLI mid-merge/rebase/cherry-pick/revert). *(Wave 1: `0c24dc7`)*
+- T2.3 passed the Linux gate with stale-form, scoped HTTPS authentication, empty CA store, private profile, SSH entrypoint, scheduler poison, and PATH shim regression coverage. Both Linux display smoke tests passed.
 - [ ] Disposable GitHub account E2E verified (personal, private, and organization repositories; Device Flow + PAT; token refresh; expiration; local disconnect + remote revocation guidance).
 
 ---

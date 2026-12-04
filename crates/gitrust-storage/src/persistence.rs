@@ -477,15 +477,39 @@ fn take_u16(input: &mut &[u8]) -> Result<u16, StorageError> {
 }
 
 fn read(path: &Path) -> Result<Option<Vec<u8>>, StorageError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let file = {
+        use rustix::fs::{Mode, OFlags, openat};
+        let parent = path.parent().ok_or(StorageError::Invalid)?;
+        let name = path.file_name().ok_or(StorageError::Invalid)?;
+        let directory = match profile_directory(parent, false) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        match openat(&directory, name, flags, Mode::empty()) {
+            Ok(file) => File::from(file),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(rustix::io::Errno::LOOP) => return Err(StorageError::Invalid),
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
     };
-    if !metadata.file_type().is_file() {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let file = {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if !metadata.file_type().is_file() {
+            return Err(StorageError::Invalid);
+        }
+        File::open(path)?
+    };
+    if !file.metadata()?.is_file() {
         return Err(StorageError::Invalid);
     }
-    let file = File::open(path)?;
     let mut bytes = Vec::new();
     file.take(u64::try_from(MAX_BYTES + 1).map_err(|_| StorageError::Invalid)?)
         .read_to_end(&mut bytes)?;
@@ -506,14 +530,56 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
 
 fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     let parent = path.parent().ok_or(StorageError::Invalid)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let directory = profile_directory(parent, true)?;
+    #[cfg(target_os = "linux")]
+    let anchored_parent = {
+        use std::os::fd::AsRawFd as _;
+        PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+    };
+    #[cfg(target_os = "linux")]
+    let parent = anchored_parent.as_path();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fs::create_dir_all(parent)?;
+    let target = parent.join(path.file_name().ok_or(StorageError::Invalid)?);
+    match fs::symlink_metadata(&target) {
+        Ok(metadata) if !metadata.is_file() => return Err(StorageError::Invalid),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
-    file.persist(path).map_err(|e| e.error)?;
-    #[cfg(unix)]
+    file.persist(target).map_err(|e| e.error)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    directory.sync_all()?;
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn profile_directory(path: &Path, create: bool) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, fchmod, open};
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+
+    if create {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let directory = File::from(open(path, flags, Mode::empty())?);
+    let metadata = directory.metadata()?;
+    if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if create && metadata.mode() & 0o777 != 0o700 {
+        fchmod(&directory, Mode::RUSR | Mode::WUSR | Mode::XUSR)?;
+    }
+    Ok(directory)
 }
 
 #[cfg(unix)]
@@ -561,6 +627,45 @@ fn decode_path(bytes: &[u8]) -> Result<PathBuf, StorageError> {
 mod tests {
     #![allow(clippy::expect_used)]
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn profile_files_reject_symlinks_and_profile_directories_are_private() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let root = tempfile::tempdir().expect("fixture profile");
+        let profile = root.path().join("profile");
+        let store = Store::at(&profile, &profile);
+        store
+            .save_preferences(Preferences::default())
+            .expect("preferences");
+        assert_eq!(
+            fs::metadata(&profile)
+                .expect("profile mode")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let marker = root.path().join("marker");
+        fs::write(&marker, b"1").expect("marker");
+        symlink(&marker, profile.join("welcome-v1")).expect("file link");
+        assert!(matches!(
+            store.welcome_completed(),
+            Err(StorageError::Invalid)
+        ));
+        assert!(matches!(
+            store.complete_welcome(),
+            Err(StorageError::Invalid)
+        ));
+        let link = root.path().join("profile-link");
+        symlink(&profile, &link).expect("directory link");
+        assert!(Store::at(&link, &link).load_preferences().is_err());
+        assert!(
+            Store::at(&link, &link)
+                .save_preferences(Preferences::default())
+                .is_err()
+        );
+    }
 
     #[test]
     fn profile_round_trips_only_local_choices_and_keeps_mru_order() {

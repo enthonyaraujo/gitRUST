@@ -119,6 +119,9 @@ fn command(
         for (key, value) in &network.env {
             cmd.env(key, value);
         }
+        if let Some(header) = &network.http_auth {
+            cmd.env("GITRUST_HTTP_AUTH", header.as_str());
+        }
     }
     #[cfg(windows)]
     for key in ["SystemRoot", "WINDIR"] {

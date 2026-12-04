@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fmt,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -7,7 +8,7 @@ use std::{
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use gitrust_core::github::{BrowserState, DevicePrompt, Notice, Profile};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use zeroize::Zeroizing;
 
 use super::{BrowserAttempt, Callback, Client, REDIRECT_URI};
 
@@ -75,7 +76,7 @@ impl ClientId {
 
 #[derive(Deserialize)]
 struct DeviceReply {
-    device_code: String,
+    device_code: Zeroizing<String>,
     user_code: String,
     verification_uri: String,
     expires_in: u64,
@@ -89,8 +90,8 @@ const fn interval() -> u64 {
 
 #[derive(Deserialize)]
 struct TokenReply {
-    access_token: Option<String>,
-    refresh_token: Option<String>,
+    access_token: Option<Zeroizing<String>>,
+    refresh_token: Option<Zeroizing<String>>,
     expires_in: Option<u64>,
     refresh_token_expires_in: Option<u64>,
     error: Option<String>,
@@ -103,8 +104,8 @@ pub struct Session {
     account: u64,
     login: String,
     name: Option<String>,
-    access: String,
-    refresh: Option<String>,
+    access: Zeroizing<String>,
+    refresh: Option<Zeroizing<String>>,
     expires: Option<u64>,
     refresh_expires: Option<u64>,
     #[serde(default)]
@@ -201,8 +202,10 @@ impl Session {
     }
 
     /// Serialize for the OS credential vault only.
-    pub fn for_vault(&self) -> Result<Vec<u8>, Notice> {
-        serde_json::to_vec(self).map_err(|_| Notice::StorageUnavailable)
+    pub fn for_vault(&self) -> Result<Zeroizing<Vec<u8>>, Notice> {
+        serde_json::to_vec(self)
+            .map(Zeroizing::new)
+            .map_err(|_| Notice::StorageUnavailable)
     }
 }
 
@@ -246,6 +249,19 @@ fn oauth_error(error: Option<&str>) -> Notice {
 }
 
 impl Client {
+    fn oauth_request<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        fields: &[(&str, &str)],
+        stop: &Cancellation,
+    ) -> Result<super::Response<T>, Notice> {
+        let fields: BTreeMap<_, _> = fields.iter().copied().collect();
+        let bytes = serde_json::to_vec(&fields)
+            .map(Zeroizing::new)
+            .map_err(|_| Notice::InvalidInput)?;
+        self.send(self.oauth, path, Some(bytes), None, stop)
+    }
+
     pub fn login(
         &self,
         client_id: &ClientId,
@@ -253,11 +269,9 @@ impl Client {
         show: impl FnOnce(DevicePrompt),
     ) -> Result<Session, Notice> {
         let code = self
-            .request::<DeviceReply>(
-                self.oauth,
+            .oauth_request::<DeviceReply>(
                 "/login/device/code",
-                Some(json!({"client_id": client_id.as_str()})),
-                None,
+                &[("client_id", client_id.as_str())],
                 stop,
             )
             .map_err(|error| match error {
@@ -286,14 +300,13 @@ impl Client {
                 return Err(Notice::Expired);
             }
             let reply = self
-                .request::<TokenReply>(
-                    self.oauth,
+                .oauth_request::<TokenReply>(
                     "/login/oauth/access_token",
-                    Some(json!({
-                        "client_id": client_id.as_str(), "device_code": code.device_code,
-                        "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                    })),
-                    None,
+                    &[
+                        ("client_id", client_id.as_str()),
+                        ("device_code", code.device_code.as_str()),
+                        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                    ],
                     stop,
                 )?
                 .body;
@@ -332,18 +345,16 @@ impl Client {
         let (code, verifier) = attempt.exchange_parts(callback)?;
         progress(BrowserState::ExchangingCode);
         let reply = self
-            .request::<TokenReply>(
-                self.oauth,
+            .oauth_request::<TokenReply>(
                 "/login/oauth/access_token",
-                Some(json!({
-                    "client_id": client.as_str(),
-                    "client_secret": secret,
-                    "code": code,
-                    "code_verifier": verifier,
-                    "redirect_uri": REDIRECT_URI,
-                    "grant_type": "authorization_code",
-                })),
-                None,
+                &[
+                    ("client_id", client.as_str()),
+                    ("client_secret", secret),
+                    ("code", code.as_str()),
+                    ("code_verifier", verifier.as_str()),
+                    ("redirect_uri", REDIRECT_URI),
+                    ("grant_type", "authorization_code"),
+                ],
                 stop,
             )?
             .body;
@@ -409,22 +420,16 @@ impl Client {
         if current.refresh_expires.is_some_and(|at| at <= unix_time()) {
             return Err(Notice::Reconnect);
         }
-        let mut params = json!({
-            "client_id": client_id.as_str(),
-            "grant_type": "refresh_token",
-            "refresh_token": refresh,
-        });
+        let mut params = vec![
+            ("client_id", client_id.as_str()),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.as_str()),
+        ];
         if let Some(secret) = secret {
-            params["client_secret"] = json!(secret);
+            params.push(("client_secret", secret));
         }
         let reply = self
-            .request::<TokenReply>(
-                self.oauth,
-                "/login/oauth/access_token",
-                Some(params),
-                None,
-                stop,
-            )?
+            .oauth_request::<TokenReply>("/login/oauth/access_token", &params, stop)?
             .body;
         if let Some(error) = reply.error.as_deref() {
             return Err(oauth_error(Some(error)));

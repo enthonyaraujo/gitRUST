@@ -1387,6 +1387,9 @@ dependencies = [
 [[package]]
 name = "gitrust-core"
 version = "0.1.0-alpha.0"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "gitrust-git"
@@ -1400,6 +1403,7 @@ dependencies = [
  "tempfile",
  "trash",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -1417,6 +1421,7 @@ dependencies = [
  "sha2",
  "subtle",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]
@@ -1425,8 +1430,10 @@ version = "0.1.0-alpha.0"
 dependencies = [
  "directories",
  "gitrust-core",
+ "rustix 1.1.6",
  "secret-service",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]
@@ -5026,6 +5033,9 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "zerotrie"

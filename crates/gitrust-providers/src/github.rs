@@ -27,7 +27,7 @@ pub struct Page<T> {
 }
 
 pub struct Client {
-    agent: ureq::Agent,
+    agent: Option<ureq::Agent>,
     api: &'static str,
     oauth: &'static str,
 }
@@ -46,28 +46,40 @@ impl Default for Client {
 
 impl Client {
     fn new(https: bool, api: &'static str, oauth: &'static str) -> Self {
-        let certificates = rustls_native_certs::load_native_certs();
-        let roots = ureq::tls::RootCerts::from(
-            certificates
-                .certs
-                .iter()
-                .map(|cert| ureq::tls::Certificate::from_der(cert.as_ref()).to_owned()),
-        );
-        let tls = ureq::tls::TlsConfig::builder().root_certs(roots).build();
-        let config = ureq::Agent::config_builder()
-            .tls_config(tls)
-            .https_only(https)
-            .proxy(None)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(12)))
-            .timeout_connect(Some(Duration::from_secs(5)))
-            .build();
-        Self {
-            agent: config.into(),
+        let certificates = rustls_native_certs::load_native_certs().certs;
+        Self::with_roots(
+            https,
             api,
             oauth,
-        }
+            certificates
+                .iter()
+                .map(|cert| ureq::tls::Certificate::from_der(cert.as_ref()).to_owned())
+                .collect(),
+        )
+    }
+
+    fn with_roots(
+        https: bool,
+        api: &'static str,
+        oauth: &'static str,
+        roots: Vec<ureq::tls::Certificate<'static>>,
+    ) -> Self {
+        let agent = (!https || !roots.is_empty()).then(|| {
+            let tls = ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::from(roots))
+                .build();
+            ureq::Agent::config_builder()
+                .tls_config(tls)
+                .https_only(https)
+                .proxy(None)
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(12)))
+                .timeout_connect(Some(Duration::from_secs(5)))
+                .build()
+                .into()
+        });
+        Self { agent, api, oauth }
     }
 
     fn rest<T: DeserializeOwned>(
@@ -88,7 +100,23 @@ impl Client {
         token: Option<&str>,
         stop: &Cancellation,
     ) -> Result<Response<T>, Notice> {
+        let body = body
+            .map(|value| serde_json::to_vec(&value).map(zeroize::Zeroizing::new))
+            .transpose()
+            .map_err(|_| Notice::InvalidInput)?;
+        self.send(origin, path, body, token, stop)
+    }
+
+    fn send<T: DeserializeOwned>(
+        &self,
+        origin: &str,
+        path: &str,
+        body: Option<zeroize::Zeroizing<Vec<u8>>>,
+        token: Option<&str>,
+        stop: &Cancellation,
+    ) -> Result<Response<T>, Notice> {
         stop.check()?;
+        let agent = self.agent.as_ref().ok_or(Notice::TlsUnavailable)?;
         let url = format!("{origin}{path}");
         let mutation = body.is_some() && token.is_some();
         let configure = |headers: &mut ureq::http::HeaderMap| -> Result<(), Notice> {
@@ -109,20 +137,17 @@ impl Client {
                 );
             }
             if let Some(token) = token {
-                let mut header = HeaderValue::from_str(&format!("Bearer {token}"))
-                    .map_err(|_| Notice::Reconnect)?;
+                let value = zeroize::Zeroizing::new(format!("Bearer {token}"));
+                let mut header =
+                    HeaderValue::from_str(value.as_str()).map_err(|_| Notice::Reconnect)?;
                 header.set_sensitive(true);
                 headers.insert(ureq::http::header::AUTHORIZATION, header);
             }
             Ok(())
         };
         let mut response = if let Some(body) = body {
-            let mut request = self
-                .agent
-                .post(&url)
-                .header("Content-Type", "application/json");
+            let mut request = agent.post(&url).header("Content-Type", "application/json");
             configure(request.headers_mut().ok_or(Notice::InvalidInput)?)?;
-            let body = serde_json::to_vec(&body).map_err(|_| Notice::InvalidInput)?;
             request.send(body.as_slice()).map_err(|error| {
                 if mutation {
                     Notice::UnknownMutation
@@ -132,7 +157,7 @@ impl Client {
             })?
         } else {
             let request = || {
-                let mut request = self.agent.get(&url);
+                let mut request = agent.get(&url);
                 configure(request.headers_mut().ok_or(Notice::InvalidInput)?)?;
                 request.call().map_err(|error| network_error(&error))
             };
@@ -169,6 +194,7 @@ impl Client {
             .limit(4 * 1024 * 1024)
             .read_to_vec()
             .map_err(|_| Notice::InvalidResponse)?;
+        let bytes = zeroize::Zeroizing::new(bytes);
         let body = serde_json::from_slice(&bytes).map_err(|_| Notice::InvalidResponse)?;
         Ok(Response { body, more })
     }
@@ -178,6 +204,8 @@ impl Client {
         stop.check()?;
         let mut response = self
             .agent
+            .as_ref()
+            .ok_or(Notice::TlsUnavailable)?
             .get(format!(
                 "https://avatars.githubusercontent.com/u/{account}?s=64"
             ))

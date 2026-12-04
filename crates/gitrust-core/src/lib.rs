@@ -9,6 +9,7 @@ pub mod changes;
 pub mod github;
 pub mod navigation;
 pub mod remotes;
+pub mod secrets;
 pub mod workspaces;
 
 /// Official user-facing product name.

@@ -64,3 +64,18 @@ fn binary_reports_cargo_version_and_help_without_error() {
         assert!(stdout.contains("--smoke-test"));
     }
 }
+
+#[test]
+fn ssh_bridge_requires_an_explicit_flag_and_a_valid_endpoint() {
+    let bin = env!("CARGO_BIN_EXE_gitrust");
+    let normal = Command::new(bin)
+        .env("GITRUST_SSH_ENDPOINT", "fixture-invalid-endpoint")
+        .arg("--version")
+        .output();
+    assert!(normal.is_ok_and(|output| output.status.success()));
+    let rejected = Command::new(bin)
+        .env_remove("GITRUST_SSH_ENDPOINT")
+        .arg("--internal-ssh-bridge")
+        .output();
+    assert!(rejected.is_ok_and(|output| !output.status.success()));
+}
