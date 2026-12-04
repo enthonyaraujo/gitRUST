@@ -286,15 +286,16 @@ impl GitEngine {
         self.enqueue(request, None)
     }
 
-    /// Enqueue work and publish its ID after delivering the terminal report.
-    /// A dispatcher can wait on a shared notification channel and wake the UI.
+    /// Enqueue work and notify the dispatcher after delivering the terminal report.
+    /// If the notification channel is full, an existing wake covers the new
+    /// report. Dispatchers must check their pending tasks on every wake.
     ///
     /// # Errors
     /// Returns a queue-full or executor-closed error.
     pub fn submit_notifying(
         &self,
         request: Request,
-        completion: mpsc::Sender<GitTaskId>,
+        completion: crossbeam_channel::Sender<GitTaskId>,
     ) -> Result<GitTask, GitError> {
         self.enqueue(request, Some(completion))
     }
@@ -302,7 +303,7 @@ impl GitEngine {
     fn enqueue(
         &self,
         request: Request,
-        completion: Option<mpsc::Sender<GitTaskId>>,
+        completion: Option<crossbeam_channel::Sender<GitTaskId>>,
     ) -> Result<GitTask, GitError> {
         let mut queue = self.scheduler.lock();
         if self.scheduler.shutdown.load(Ordering::Acquire) {
@@ -389,7 +390,7 @@ struct Job {
     access: Access,
     signal: Arc<Signal>,
     sender: mpsc::Sender<TaskReport>,
-    completion: Option<mpsc::Sender<GitTaskId>>,
+    completion: Option<crossbeam_channel::Sender<GitTaskId>>,
     submitted: Instant,
 }
 
@@ -409,7 +410,7 @@ impl Job {
         // Publish the terminal state only after the report is in the channel.
         self.signal.state.store(state as u8, Ordering::Release);
         if let Some(completion) = self.completion {
-            let _ = completion.send(self.id);
+            let _ = completion.try_send(self.id);
         }
     }
 }

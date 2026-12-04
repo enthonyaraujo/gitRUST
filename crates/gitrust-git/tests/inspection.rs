@@ -873,7 +873,7 @@ fn notification_arrives_after_the_result_is_available() {
     let fixture = Fixture::new(&[]);
     let engine = engine(EngineOptions::default());
     let repo = trust(&engine, fixture.path());
-    let (completed, notifications) = std::sync::mpsc::channel();
+    let (completed, notifications) = crossbeam_channel::bounded(1);
     let task = engine
         .submit_notifying(Request::Inspect(repo, Inspection::Info), completed)
         .expect("notifyable request");
@@ -889,6 +889,30 @@ fn notification_arrives_after_the_result_is_available() {
         Ok(TaskValue::Info(_))
     ));
     assert!(task.try_take().is_none());
+}
+
+#[test]
+fn a_full_completion_channel_does_not_block_terminal_reports() {
+    let fixture = Fixture::new(&[]);
+    let engine = engine(EngineOptions {
+        workers: 1,
+        ..EngineOptions::default()
+    });
+    let repo = trust(&engine, fixture.path());
+    let (completed, notifications) = crossbeam_channel::bounded(1);
+    let first = engine
+        .submit_notifying(
+            Request::Inspect(repo.clone(), Inspection::Info),
+            completed.clone(),
+        )
+        .expect("first task");
+    let first_id = first.id();
+    let second = engine
+        .submit_notifying(Request::Inspect(repo, Inspection::Info), completed)
+        .expect("second task");
+    assert!(first.wait().expect("first report").result.is_ok());
+    assert!(second.wait().expect("second report").result.is_ok());
+    assert_eq!(notifications.try_recv().expect("existing wake"), first_id);
 }
 
 #[cfg(unix)]

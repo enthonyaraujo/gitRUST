@@ -10,14 +10,15 @@ mod github;
 pub(crate) use github::launch_browser;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, VecDeque},
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Receiver, Sender, after, bounded, never, select, unbounded};
+use crossbeam_channel::{Receiver, Sender, TrySendError, after, bounded, never, select};
 use gitrust_core::workspaces::{
     Activity, ChangeCounts, Checkout, DesktopTool, Preferences, ProvisionKind, RepositoryAction,
     RepositoryView, TransferProgress, Workspace, WorkspaceIssue,
@@ -112,8 +113,9 @@ pub(crate) enum WorkerEvent {
     GithubCode(gitrust_core::github::DevicePrompt),
     GithubBrowser(gitrust_core::github::BrowserState, Option<String>),
     Github(Box<crate::github_actor::Message>),
-    Complete(GitTaskId),
-    Folder(Option<PathBuf>, bool),
+    GithubDisconnected,
+    Folder(std::io::Result<Option<PathBuf>>, bool),
+    Reveal(std::io::Result<()>),
     Progress(u64, TransferProgress),
 }
 
@@ -134,6 +136,92 @@ enum Operation {
 struct Pending {
     task: GitTask,
     operation: Operation,
+}
+
+struct RevealWorker {
+    sender: Sender<PathBuf>,
+    cancel: Sender<()>,
+    worker: JoinHandle<()>,
+}
+
+impl RevealWorker {
+    fn start(
+        events: Sender<WorkerEvent>,
+        open: impl Fn(&Path, &Receiver<()>) -> std::io::Result<()> + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (sender, incoming) = bounded::<PathBuf>(4);
+        let (cancel, cancelled) = bounded(0);
+        let worker = thread::Builder::new()
+            .name("gitrust-reveal".into())
+            .spawn(move || {
+                while let Ok(path) = incoming.recv() {
+                    if events
+                        .send(WorkerEvent::Reveal(open(&path, &cancelled)))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            sender,
+            cancel,
+            worker,
+        })
+    }
+
+    fn shutdown(self) {
+        drop(self.cancel);
+        drop(self.sender);
+        let _ = self.worker.join();
+    }
+}
+
+#[derive(Default)]
+struct TrackedView {
+    state: RepositoryView,
+    dirty: bool,
+}
+
+impl Deref for TrackedView {
+    type Target = RepositoryView;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl DerefMut for TrackedView {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.dirty = true;
+        &mut self.state
+    }
+}
+
+#[derive(Default)]
+struct TrustedRepositories(VecDeque<(PathBuf, TrustedRepository)>);
+
+impl TrustedRepositories {
+    const CAPACITY: usize = 64;
+
+    fn get(&mut self, path: &Path) -> Option<&TrustedRepository> {
+        let index = self.0.iter().position(|(stored, _)| stored == path)?;
+        let entry = self.0.remove(index)?;
+        self.0.push_back(entry);
+        self.0.back().map(|(_, repository)| repository)
+    }
+
+    fn insert(&mut self, path: PathBuf, repository: TrustedRepository) {
+        self.remove(&path);
+        if self.0.len() == Self::CAPACITY {
+            self.0.pop_front();
+        }
+        self.0.push_back((path, repository));
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.0.retain(|(stored, _)| stored != path);
+    }
 }
 
 #[derive(Default)]
@@ -158,59 +246,48 @@ impl Debounce {
 struct Coordinator {
     engine: Option<GitEngine>,
     store: Option<Store>,
-    view: RepositoryView,
+    view: TrackedView,
     candidate: Option<RepositoryCandidate>,
     changes: changes::ChangesState,
     navigation: navigation::State,
     remotes: remotes::State,
     github: github::State,
     approvals: BTreeMap<PathBuf, Vec<u8>>,
-    trusted: HashMap<PathBuf, TrustedRepository>,
+    trusted: TrustedRepositories,
     pending: Option<Pending>,
     events: Sender<WorkerEvent>,
-    complete: mpsc::Sender<GitTaskId>,
+    complete: Sender<GitTaskId>,
     watched: Option<RecommendedWatcher>,
     watch_epoch: u64,
     watch_events: Sender<(u64, bool)>,
     debounce: Debounce,
     operation_epoch: u64,
-    dialog_open: bool,
+    dialog: Option<(Sender<()>, JoinHandle<()>)>,
+    reveal_worker: Option<RevealWorker>,
     mailbox: Arc<Mutex<ViewUpdate>>,
     wake: egui::Context,
 }
 
 impl Coordinator {
-    fn run(
-        commands: &Receiver<RepositoryAction>,
+    fn new(
         store: Option<Store>,
         mailbox: Arc<Mutex<ViewUpdate>>,
         wake: egui::Context,
-        oauth: Option<crate::browser_oauth::Inbox>,
-    ) {
-        let (events, replies) = unbounded();
-        let (watch_events, changes) = bounded(64);
-        let (complete, completions) = mpsc::channel();
-        let bridge = events.clone();
-        let _ = thread::Builder::new()
-            .name("gitrust-completions".into())
-            .spawn(move || {
-                while let Ok(id) = completions.recv() {
-                    if bridge.send(WorkerEvent::Complete(id)).is_err() {
-                        break;
-                    }
-                }
-            });
-        let mut service = Self {
+        events: Sender<WorkerEvent>,
+        watch_events: Sender<(u64, bool)>,
+        complete: Sender<GitTaskId>,
+    ) -> Self {
+        Self {
             engine: None,
             store,
-            view: RepositoryView::default(),
+            view: TrackedView::default(),
             candidate: None,
             changes: changes::ChangesState::default(),
             navigation: navigation::State::default(),
             remotes: remotes::State::default(),
             github: github::State::default(),
             approvals: BTreeMap::new(),
-            trusted: HashMap::new(),
+            trusted: TrustedRepositories::default(),
             pending: None,
             events,
             complete,
@@ -219,10 +296,24 @@ impl Coordinator {
             watch_events,
             debounce: Debounce::default(),
             operation_epoch: 0,
-            dialog_open: false,
+            dialog: None,
+            reveal_worker: None,
             mailbox,
             wake,
-        };
+        }
+    }
+
+    fn run(
+        commands: &Receiver<RepositoryAction>,
+        store: Option<Store>,
+        mailbox: Arc<Mutex<ViewUpdate>>,
+        wake: egui::Context,
+        oauth: Option<crate::browser_oauth::Inbox>,
+    ) {
+        let (events, replies) = bounded(32);
+        let (watch_events, changes) = bounded(64);
+        let (complete, completions) = bounded(1);
+        let mut service = Self::new(store, mailbox, wake, events, watch_events, complete);
         let preferences = service.load_profile();
         service.discover_git();
         service.initialize_github(oauth);
@@ -237,7 +328,6 @@ impl Coordinator {
         loop {
             let ready = service.pending.is_none() && service.candidate.is_none();
             let timer = service.debounce.timer(ready);
-            let previous = service.view.clone();
             let directory = select! {
                 recv(commands) -> action => {
                     let Ok(action) = action else { break; };
@@ -245,14 +335,20 @@ impl Coordinator {
                     None
                 }
                 recv(replies) -> event => event.ok().and_then(|event| service.on_reply(event)),
+                recv(completions) -> _ => { service.complete(); None }
                 recv(changes) -> event => { if let Ok(event) = event { service.on_watch(event); } None }
                 recv(timer) -> _ => { service.debounce.0 = None; service.refresh(); None }
             };
-            if previous != service.view || directory.is_some() {
+            if service.view.dirty || directory.is_some() {
                 service.publish(None, directory);
             }
         }
+        drop(replies);
         service.shutdown_github();
+        if let Some(worker) = service.reveal_worker.take() {
+            worker.shutdown();
+        }
+        service.join_dialog();
         service.watched.take();
         service.invalidate();
         if let Some(engine) = service.engine.take() {
@@ -260,9 +356,10 @@ impl Coordinator {
         }
     }
 
-    fn publish(&self, preferences: Option<Preferences>, directory: Option<PathBuf>) {
+    fn publish(&mut self, preferences: Option<Preferences>, directory: Option<PathBuf>) {
         if let Ok(mut update) = self.mailbox.lock() {
-            update.view = Some(self.view.clone());
+            update.view = Some(self.view.state.clone());
+            self.view.dirty = false;
             if preferences.is_some() {
                 update.preferences = preferences;
             }
@@ -385,9 +482,9 @@ impl Coordinator {
             return;
         }
         if let Some(active) = &self.view.active
-            && let Some(trust) = self.trusted.get(&active.path)
+            && let Some(trust) = self.trusted.get(&active.path).cloned()
         {
-            self.inspect(trust.clone(), true);
+            self.inspect(trust, true);
         }
     }
 
@@ -483,10 +580,7 @@ impl Coordinator {
     fn desktop_action(&mut self, action: RepositoryAction) {
         match action {
             RepositoryAction::Reveal(path) => {
-                if reveal(&path).is_err() {
-                    self.view.issue = Some(WorkspaceIssue::FolderActionFailed);
-                    self.view.issue_detail = None;
-                }
+                self.queue_reveal(path);
             }
             RepositoryAction::OpenDesktopTool { tool, path } => {
                 if self
@@ -502,13 +596,17 @@ impl Coordinator {
                 }
             }
             RepositoryAction::ShowRuntimeLog(log) => {
-                self.view.issue = self
+                if let Some(path) = self
                     .store
                     .as_ref()
                     .and_then(|store| store.save_runtime_log(&log).ok())
-                    .is_none_or(|path| reveal(&path).is_err())
-                    .then_some(WorkspaceIssue::FolderActionFailed);
-                self.view.issue_detail = None;
+                {
+                    self.view.issue = None;
+                    self.view.issue_detail = None;
+                    self.queue_reveal(path);
+                } else {
+                    self.folder_action_failed();
+                }
             }
             _ => {}
         }
@@ -532,22 +630,56 @@ impl Coordinator {
     }
 
     fn folder_dialog(&mut self, for_destination: bool) {
-        if self.dialog_open {
+        if self.dialog.is_some() {
             return;
         }
         let events = self.events.clone();
-        if thread::Builder::new()
+        let (cancel, cancelled) = bounded(0);
+        match thread::Builder::new()
             .name("gitrust-folder-dialog".into())
             .spawn(move || {
-                let folder = rfd::FileDialog::new().pick_folder();
+                let folder = std::panic::catch_unwind(|| {
+                    crate::desktop_processes::select_folder(&cancelled)
+                })
+                .unwrap_or_else(|_| Err(std::io::Error::other("folder dialog worker unavailable")));
                 let _ = events.send(WorkerEvent::Folder(folder, for_destination));
-            })
-            .is_ok()
-        {
-            self.dialog_open = true;
-        } else {
-            self.view.issue = Some(WorkspaceIssue::FolderActionFailed);
-            self.view.issue_detail = None;
+            }) {
+            Ok(dialog) => self.dialog = Some((cancel, dialog)),
+            Err(_) => self.folder_action_failed(),
+        }
+    }
+
+    fn join_dialog(&mut self) {
+        if let Some((cancel, dialog)) = self.dialog.take() {
+            drop(cancel);
+            let _ = dialog.join();
+        }
+    }
+
+    fn folder_action_failed(&mut self) {
+        self.view.issue = Some(WorkspaceIssue::FolderActionFailed);
+        self.view.issue_detail = None;
+    }
+
+    fn queue_reveal(&mut self, path: PathBuf) {
+        if self.reveal_worker.is_none() {
+            let Ok(worker) = RevealWorker::start(self.events.clone(), reveal) else {
+                self.folder_action_failed();
+                return;
+            };
+            self.reveal_worker = Some(worker);
+        }
+        if let Some(worker) = &self.reveal_worker {
+            match worker.sender.try_send(path) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => self.folder_action_failed(),
+                Err(TrySendError::Disconnected(_)) => {
+                    if let Some(worker) = self.reveal_worker.take() {
+                        worker.shutdown();
+                    }
+                    self.folder_action_failed();
+                }
+            }
         }
     }
 
@@ -580,7 +712,10 @@ impl Coordinator {
             .name("gitrust-transfer-progress".into())
             .spawn(move || {
                 while let Ok(progress) = rx.recv() {
-                    if events.send(WorkerEvent::Progress(epoch, progress)).is_err() {
+                    if matches!(
+                        events.try_send(WorkerEvent::Progress(epoch, progress)),
+                        Err(TrySendError::Disconnected(_))
+                    ) {
                         break;
                     }
                     thread::sleep(Duration::from_millis(80));
@@ -593,20 +728,23 @@ impl Coordinator {
             WorkerEvent::GithubCode(code) => self.github_code(code),
             WorkerEvent::GithubBrowser(state, url) => self.github_browser(state, url),
             WorkerEvent::Github(result) => self.complete_github(*result),
-            WorkerEvent::Complete(id) => self.complete(id),
+            WorkerEvent::GithubDisconnected => self.github_disconnected(),
             WorkerEvent::Folder(path, for_destination) => {
-                self.dialog_open = false;
-                if for_destination {
-                    return path;
-                }
-                if let Some(path) = path {
-                    self.open(path);
+                self.join_dialog();
+                match path {
+                    Err(_) => self.folder_action_failed(),
+                    Ok(path) if for_destination => return path,
+                    Ok(Some(path)) => self.open(path),
+                    Ok(None) => {}
                 }
             }
+            WorkerEvent::Reveal(Err(_)) => self.folder_action_failed(),
+            WorkerEvent::Reveal(Ok(())) => {}
             WorkerEvent::Progress(epoch, progress) => {
                 if epoch == self.operation_epoch
                     && (self.view.activity == Activity::Cloning
                         || self.view.remotes.as_ref().is_some_and(|view| view.busy))
+                    && self.view.progress != Some(progress)
                 {
                     self.view.progress = Some(progress);
                 }
@@ -615,19 +753,15 @@ impl Coordinator {
         None
     }
 
-    fn complete(&mut self, id: GitTaskId) {
-        if !self
+    fn complete(&mut self) {
+        let Some(report) = self
             .pending
             .as_ref()
-            .is_some_and(|pending| pending.task.id() == id)
-        {
-            return;
-        }
-        let Some(pending) = self.pending.take() else {
+            .and_then(|pending| pending.task.try_take())
+        else {
             return;
         };
-        let Some(report) = pending.task.try_take() else {
-            self.issue(WorkspaceIssue::OperationFailed);
+        let Some(pending) = self.pending.take() else {
             return;
         };
         self.view.progress = None;
@@ -679,10 +813,10 @@ impl Coordinator {
     fn offer(&mut self, candidate: RepositoryCandidate, new: bool) {
         let path = repo_path(&candidate);
         if !new
-            && let Some(trust) = self.trusted.get(path)
+            && let Some(trust) = self.trusted.get(path).cloned()
             && trust.repository() == &candidate
         {
-            self.inspect(trust.clone(), false);
+            self.inspect(trust, false);
             return;
         }
         if !new
@@ -968,7 +1102,7 @@ fn counts(status: &RepositoryStatus) -> ChangeCounts {
 
 #[cfg(target_os = "linux")]
 fn launch_desktop_tool(tool: DesktopTool, path: &Path) -> std::io::Result<()> {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     let path = path.canonicalize()?;
     if !(path.is_dir() || (tool == DesktopTool::Editor && path.is_file())) {
@@ -1006,15 +1140,7 @@ fn launch_desktop_tool(tool: DesktopTool, path: &Path) -> std::io::Result<()> {
                 .arg(&path);
         }
     }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    thread::Builder::new()
-        .name("gitrust-desktop-tool".into())
-        .spawn(move || child.wait())?;
-    Ok(())
+    crate::desktop_processes::launch(&mut command)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1022,7 +1148,7 @@ fn launch_desktop_tool(_tool: DesktopTool, _path: &Path) -> std::io::Result<()> 
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-fn reveal(path: &Path) -> std::io::Result<()> {
+fn reveal(path: &Path, cancel: &Receiver<()>) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     let path = std::fs::canonicalize(path)?;
     if !path.is_dir() {
@@ -1048,13 +1174,13 @@ fn reveal(path: &Path) -> std::io::Result<()> {
             .ok_or(std::io::ErrorKind::NotFound)?
             .join("explorer.exe"),
     );
-    let status = command
+    let child = command
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()?;
-    if status.success() {
+        .spawn()?;
+    if crate::desktop_processes::wait_child(child, cancel)?.is_none_or(|status| status.success()) {
         Ok(())
     } else {
         Err(std::io::Error::other("native folder opener failed"))
@@ -1062,8 +1188,114 @@ fn reveal(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coordinator_publishes_worker_failures_and_keeps_no_ops_silent() {
+        let (events, _) = bounded(1);
+        let (watch, _) = bounded(1);
+        let (complete, _) = bounded(1);
+        let mailbox = Arc::new(Mutex::new(ViewUpdate::default()));
+        let mut service = Coordinator::new(
+            None,
+            mailbox.clone(),
+            egui::Context::default(),
+            events,
+            watch,
+            complete,
+        );
+        service.view.github.busy = true;
+        service.publish(None, None);
+        mailbox.lock().expect("mailbox").view.take();
+        assert!(!service.view.dirty);
+
+        service.on_reply(WorkerEvent::Reveal(Ok(())));
+        service.complete();
+        assert!(!service.view.dirty);
+        assert!(mailbox.lock().expect("mailbox").view.is_none());
+
+        service.on_reply(WorkerEvent::GithubDisconnected);
+        assert!(service.view.dirty);
+        assert!(!service.view.github.busy);
+        assert_eq!(
+            service.view.github.notice,
+            Some(gitrust_core::github::Notice::Unavailable)
+        );
+
+        let (cancel, _) = bounded(0);
+        service.dialog = Some((cancel, thread::spawn(|| {})));
+        service.on_reply(WorkerEvent::Folder(
+            Err(std::io::Error::other("fixture")),
+            true,
+        ));
+        assert!(service.dialog.is_none());
+        assert_eq!(service.view.issue, Some(WorkspaceIssue::FolderActionFailed));
+        service.publish(None, None);
+        assert!(!service.view.dirty);
+        assert!(mailbox.lock().expect("mailbox").view.is_some());
+    }
+
+    #[test]
+    fn reveal_queue_remains_bounded_while_a_launcher_is_busy() {
+        let (events, replies) = bounded(1);
+        let (started, ready) = bounded(1);
+        let worker = RevealWorker::start(events, move |_, cancel| {
+            let _ = started.try_send(());
+            let _ = cancel.recv_timeout(Duration::from_secs(3));
+            Ok(())
+        })
+        .expect("reveal worker");
+        worker
+            .sender
+            .try_send("first".into())
+            .expect("first reveal");
+        ready
+            .recv_timeout(Duration::from_secs(3))
+            .expect("launcher entered");
+        for number in 0..4 {
+            worker
+                .sender
+                .try_send(format!("queued-{number}").into())
+                .expect("queue capacity");
+        }
+        assert!(matches!(
+            worker.sender.try_send("overflow".into()),
+            Err(TrySendError::Full(_))
+        ));
+        assert!(replies.try_recv().is_err());
+        drop(replies);
+        worker.shutdown();
+    }
+
+    #[test]
+    fn trusted_repository_cache_evicts_the_least_recent_entry() {
+        let fixture = tempfile::tempdir().expect("repository fixture");
+        let git = GitExecutable::discover().expect("native Git");
+        let engine = GitEngine::new(git, EngineOptions::default()).expect("Git engine");
+        let root = fixture.path().join("repo");
+        let request = CreateRepository::new(root, "main".into()).expect("create request");
+        let result = engine
+            .submit(Request::Create(request))
+            .expect("submit")
+            .wait()
+            .expect("report")
+            .result;
+        let Ok(TaskValue::Provisioned(candidate)) = result else {
+            panic!("expected repository");
+        };
+        let trust = candidate.authorize_local_metadata();
+        let mut cache = TrustedRepositories::default();
+        for number in 0..TrustedRepositories::CAPACITY {
+            cache.insert(format!("repo-{number}").into(), trust.clone());
+        }
+        assert!(cache.get(Path::new("repo-0")).is_some());
+        cache.insert("new".into(), trust);
+        assert_eq!(cache.0.len(), TrustedRepositories::CAPACITY);
+        assert!(cache.get(Path::new("repo-1")).is_none());
+        assert!(cache.get(Path::new("repo-0")).is_some());
+    }
 
     #[test]
     fn debounce_coalesces_and_has_a_maximum_delay() {

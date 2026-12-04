@@ -71,6 +71,7 @@
 ## 4. Performance & Real Graphical Session Gates (Stage D)
 
 - T2.1 passed the full Linux Cargo gate, `cargo-deny`, and Wayland and XWayland smoke tests. Same-host `engine_status_100000` p50 improved from 67.910 ms to 62.850 ms. The historical comparison and final release profile measurement remain scheduled for T2.5.
+- T2.2 passed the full Linux Cargo gate, `cargo-deny`, and Wayland and XWayland smoke tests. Coordinator regression tests cover completion channel backpressure, the 64-entry trust cache, non-blocking folder reveal, and GitHub and folder worker failure recovery.
 
 - [ ] **Tier A (Headless):** `cargo bench --locked -p gitrust-git --bench engine` (`engine_status_100000 <= 100 ms` p50, measurable improvement over `2026-12-02` baseline) and `profile_virtualized_views` (`<= 1.0 ms` p95 at 100k lines with syntax highlighting enabled).
 - [ ] **Tier B (Isolated Virtual Monitor, Wayland & XWayland):**

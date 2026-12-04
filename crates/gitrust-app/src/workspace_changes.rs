@@ -111,16 +111,16 @@ impl Coordinator {
     }
 
     pub(super) fn sync_last_commit(&mut self) {
-        let Some(view) = &mut self.view.changes else {
+        let Some(view) = &mut self.view.state.changes else {
             return;
         };
         let Some(head) = &self.changes.head_commit else {
-            view.last_commit = None;
+            self.view.dirty |= view.last_commit.take().is_some();
             return;
         };
-        let active = self.view.active.as_ref();
-        let nav = self.view.navigation.as_ref();
-        let remotes = self.view.remotes.as_ref();
+        let active = self.view.state.active.as_ref();
+        let nav = self.view.state.navigation.as_ref();
+        let remotes = self.view.state.remotes.as_ref();
         let has_lfs = active.is_some_and(|w| w.safety.has_lfs);
         let has_conflicts = view
             .rows
@@ -131,12 +131,16 @@ impl Coordinator {
         let pushed = remotes.is_some_and(|r| {
             r.upstream.is_some() && r.ahead_behind.is_some_and(|(ahead, _)| ahead == 0)
         });
-        view.last_commit = Some(LastCommitSummary {
+        let summary = Some(LastCommitSummary {
             id: head.id.as_str().to_owned(),
             subject: head.subject.clone(),
             can_undo: head.parents <= 1 && merge_idle && rebase_idle && !has_conflicts && !has_lfs,
             pushed,
         });
+        if view.last_commit != summary {
+            view.last_commit = summary;
+            self.view.dirty = true;
+        }
     }
 
     pub(super) fn on_changes(&mut self, intent: ChangesIntent) {
@@ -145,6 +149,7 @@ impl Coordinator {
         }
         let Some(view) = self
             .view
+            .state
             .changes
             .as_mut()
             .filter(|view| view.version == intent.version)
@@ -156,6 +161,7 @@ impl Coordinator {
         };
         let Some(trust) = self
             .view
+            .state
             .active
             .as_ref()
             .and_then(|active| self.trusted.get(&active.path))
@@ -163,6 +169,7 @@ impl Coordinator {
         else {
             return;
         };
+        self.view.dirty = true;
         if !matches!(intent.command, ChangesCommand::Preview(_)) {
             view.notice = None;
         }

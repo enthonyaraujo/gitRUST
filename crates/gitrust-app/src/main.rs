@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod browser_oauth;
+mod desktop_processes;
 mod github_actor;
 mod ime;
 mod workspaces;
@@ -542,10 +543,15 @@ fn build_native_options(initial_size_override: Option<[f32; 2]>) -> eframe::Nati
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args_os().skip(1);
-    if arguments
-        .next()
-        .is_some_and(|flag| flag == "--oauth-callback")
-    {
+    let first = arguments.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--internal-folder-dialog")) {
+        return if arguments.next().is_none() && desktop_processes::write_selected_folder().is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--oauth-callback")) {
         if arguments
             .next()
             .and_then(|url| url.into_string().ok())

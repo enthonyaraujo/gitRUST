@@ -71,6 +71,7 @@ This document links **every P0 item (`P0-01`..`P0-20`)**, **every P1 item (`P1-0
 - **T2.1 / `PERF-04`** stages and commits from split indexes and stages through a fixture larger than 64 MiB. Git expands split indexes in the private copy before modification. The writer streams one copy and publishes it through `index.lock` without a second full copy. The index size bound is 1 GiB. (`6bd3c82`)
 - **T2.1 / `PERF-08`** releases stdout buffers after parsing and computes side-by-side rows on first use. Tests check zero retained stdout capacity and the alignment of missing-newline markers. (`fbe11d5`, `7c9588b`)
 - **T2.1 / `PERF-09`** uses one porcelain status for discard review and takes the previous path for commit patches from the selected comparison. Tests cover multi-file discard and commit renames. Linux `execve` tracing confirmed one discard status call and no `--name-status` call for the commit rename. (`fbe11d5`, `7c9588b`)
+- **T2.2 / `PERF-03`, `PERF-06`, `PERF-10`, `SEC-09`** tracks mutations instead of comparing full views after every event. Folder reveal runs on a bounded worker, editor and browser launches share one child reaper, Git completions coalesce in a bounded channel, and the trusted repository LRU holds 64 entries. GitHub worker disconnects clear busy state, and folder dialog errors reset the picker state. The coordinator closes its channels, cancels outstanding folder helpers, and joins its workers during shutdown. Tests cover no-op events, bounded queues, LRU eviction, and worker error recovery.
 
 ---
 

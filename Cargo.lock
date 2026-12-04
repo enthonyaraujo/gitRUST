@@ -1392,6 +1392,7 @@ version = "0.1.0-alpha.0"
 name = "gitrust-git"
 version = "0.1.0-alpha.0"
 dependencies = [
+ "crossbeam-channel",
  "gitrust-core",
  "process-wrap",
  "rustix 1.1.6",

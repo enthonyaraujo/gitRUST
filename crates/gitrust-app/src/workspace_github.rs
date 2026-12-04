@@ -1,4 +1,5 @@
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     thread,
 };
@@ -12,7 +13,7 @@ use gitrust_core::{
 use gitrust_providers::github::{Cancellation, DEVICE_URL};
 use gitrust_storage::{GithubBindings, Store};
 
-use super::Coordinator;
+use super::{Coordinator, WorkerEvent};
 use crate::github_actor::{self, Effect, Job, Message};
 
 struct CloneResult {
@@ -24,6 +25,7 @@ struct CloneResult {
 #[derive(Default)]
 pub(super) struct State {
     worker: Option<Sender<(Job, Cancellation)>>,
+    thread: Option<thread::JoinHandle<()>>,
     cancellation: Option<Cancellation>,
     bindings: GithubBindings,
     before: Option<(PathBuf, u64)>,
@@ -109,6 +111,22 @@ impl Coordinator {
             cancel.cancel();
         }
         self.github.worker.take();
+        if let Some(thread) = self.github.thread.take() {
+            let _ = thread.join();
+        }
+    }
+
+    pub(super) fn github_disconnected(&mut self) {
+        self.shutdown_github();
+        self.github.cancellation = None;
+        self.github.browser_url = None;
+        self.view.github.busy = false;
+        self.view.github.prompt = None;
+        self.view.github.browser_state = BrowserState::Failed;
+        self.view.github.notice = Some(Notice::Unavailable);
+        let authorize = std::mem::take(&mut self.github.authorizing_remote);
+        let before = self.github.before.take();
+        self.report_remote_authorization(authorize.then_some(before).flatten());
     }
 
     pub(super) fn github_code(&mut self, code: DevicePrompt) {
@@ -323,15 +341,20 @@ impl Coordinator {
             let (sender, incoming) = crossbeam_channel::bounded(1);
             let events = self.events.clone();
             let inbox = self.github.inbox.clone();
-            if thread::Builder::new()
+            let worker = thread::Builder::new()
                 .name("gitrust-github".into())
-                .spawn(move || github_actor::run(&incoming, &events, inbox.as_ref()))
-                .is_err()
-            {
+                .spawn(move || {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        github_actor::run(&incoming, &events, inbox.as_ref());
+                    }));
+                    let _ = events.send(WorkerEvent::GithubDisconnected);
+                });
+            let Ok(worker) = worker else {
                 self.view.github.notice = Some(Notice::Unavailable);
                 return;
-            }
+            };
             self.github.worker = Some(sender);
+            self.github.thread = Some(worker);
         }
         let cancel = Cancellation::default();
         let authorizing_remote = matches!(&job, Job::Authorize { .. });
@@ -543,7 +566,7 @@ fn open_browser(url: &str) {
 // The only query-bearing URL is generated from the private in-flight OAuth attempt.
 pub(crate) fn launch_browser(url: &str) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     #[cfg(target_os = "linux")]
     let mut command = {
@@ -568,16 +591,10 @@ pub(crate) fn launch_browser(url: &str) -> bool {
         Command::new(root.join("explorer.exe"))
     };
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    if let Ok(mut child) = command
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
     {
-        let _ = thread::Builder::new().spawn(move || child.wait());
-        return true;
+        crate::desktop_processes::launch(command.arg(url)).is_ok()
     }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     false
 }
 

@@ -74,6 +74,7 @@ impl Coordinator {
         }
         let Some(view) = self
             .view
+            .state
             .navigation
             .as_mut()
             .filter(|view| view.version == intent.version)
@@ -82,6 +83,7 @@ impl Coordinator {
         };
         let Some(trust) = self
             .view
+            .state
             .active
             .as_ref()
             .and_then(|active| self.trusted.get(&active.path))
@@ -90,12 +92,14 @@ impl Coordinator {
             return;
         };
         let command = match intent.command {
-            NavigationCommand::UseAllRefs(all) => {
+            NavigationCommand::UseAllRefs(all) if view.all_refs != all => {
                 view.all_refs = all;
                 view.root = anchor(view.head.clone(), &self.navigation.tips, all);
                 reset_history(view, &mut self.navigation);
+                self.view.dirty = true;
                 return;
             }
+            NavigationCommand::UseAllRefs(_) => return,
             NavigationCommand::More => {
                 let (Some(root), Some(offset)) = (&view.root, self.navigation.offset) else {
                     return;
@@ -128,6 +132,7 @@ impl Coordinator {
             NavigationCommand::Compare(branch) => {
                 view.comparison = None;
                 view.notice = None;
+                self.view.dirty = true;
                 let Some(head) = view.head.clone() else {
                     return;
                 };
@@ -157,7 +162,10 @@ impl Coordinator {
         };
         match command {
             Ok((inspection, read)) => self.read_navigation(trust, inspection, read),
-            Err(error) => view.notice = Some(failure(&error)),
+            Err(error) => {
+                view.notice = Some(failure(&error));
+                self.view.dirty = true;
+            }
         }
     }
 
