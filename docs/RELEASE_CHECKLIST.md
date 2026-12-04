@@ -22,7 +22,7 @@
   - [ ] `P0-10`: Persistent Git author identity (`user.name`/`user.email` global/local) and `init.defaultBranch` via safe non-executing config reader/writer.
   - [ ] `P0-11`: Multi-tab Settings + cross-platform configurable external Editors & Terminals (including `ptyxis`, `alacritty`, `kitty`, `ghostty`, VS Code, Codium, Zed, JetBrains, Flatpak, custom path/args) and accurate Clean Workspace landing.
   - [ ] `P0-12`: Native context menus (Changes, History, Diff, Repos) and `Up`/`Down`/`Home`/`End`/`Space` keyboard navigation on real lists.
-  - [ ] `P0-13`: Standardized destructive modals (Cancel focused, `danger` confirm style) + all Wave 2 security fixes (`SEC-04`, `SEC-06`, `SEC-07`, `SEC-09`, `SEC-10`, `SEC-11`, `SEC-13`, `SEC-14`, `SEC-16`).
+  - [x] `P0-13`: Standardized destructive modals (Cancel focused, `danger` confirm style) + all Wave 2 security fixes (`SEC-04`, `SEC-06`, `SEC-07`, `SEC-09`, `SEC-10`, `SEC-11`, `SEC-13`, `SEC-14`, `SEC-16`). *(T2.2–T2.4 Linux gates)*
   - [ ] `P0-14`: Secretless **GitHub App Device Flow** (primary) + **PAT** (advanced), native OS vaults (Linux/Windows/macOS), clear local-disconnect vs. expiration vs. guided remote revocation (`SEC-05`), and real disposable-account E2E verification.
   - [ ] `P0-15`: Cross-platform HTTPS credential helper & OpenSSH discovery, interactive SSH TOFU host-key confirmation (`known_hosts`), controlled passphrase handling.
   - [ ] `P0-16`: Cross-platform portability fixes (`NUL`, portable `core.editor`, cross-OS remote/rebase tests) and automatic 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) green.
@@ -65,6 +65,7 @@
   - [ ] Symlink & hardlink rejection (`O_NOFOLLOW` across repo metadata, `.gitignore`, discard, and storage).
   - [x] Interrupted operations recovery (simulated restart & external CLI mid-merge/rebase/cherry-pick/revert). *(Wave 1: `0c24dc7`)*
 - T2.3 passed the Linux gate with stale-form, scoped HTTPS authentication, empty CA store, private profile, SSH entrypoint, scheduler poison, and PATH shim regression coverage. Both Linux display smoke tests passed.
+- [x] `P1-19` and `SEC-15` covered by a child-process panic fixture and the 2 MiB log rotation test (T2.4).
 - [ ] Disposable GitHub account E2E verified (personal, private, and organization repositories; Device Flow + PAT; token refresh; expiration; local disconnect + remote revocation guidance).
 
 ---
@@ -73,6 +74,7 @@
 
 - T2.1 passed the full Linux Cargo gate, `cargo-deny`, and Wayland and XWayland smoke tests. Same-host `engine_status_100000` p50 improved from 67.910 ms to 62.850 ms. The historical comparison and final release profile measurement remain scheduled for T2.5.
 - T2.2 passed the full Linux Cargo gate, `cargo-deny`, and Wayland and XWayland smoke tests. Coordinator regression tests cover completion channel backpressure, the 64-entry trust cache, non-blocking folder reveal, and GitHub and folder worker failure recovery.
+- T2.4 passed the Linux gate and both display smoke tests. Headless tests confirmed the 24-hour fetch repaint cutoff and reduced motion. The empty workspace used zero CPU ticks in one settled 10-second Wayland sample.
 
 - [ ] **Tier A (Headless):** `cargo bench --locked -p gitrust-git --bench engine` (`engine_status_100000 <= 100 ms` p50, measurable improvement over `2026-12-02` baseline) and `profile_virtualized_views` (`<= 1.0 ms` p95 at 100k lines with syntax highlighting enabled).
 - [ ] **Tier B (Isolated Virtual Monitor, Wayland & XWayland):**

@@ -15,6 +15,7 @@ use gitrust_core::{
 const MAGIC: &[u8; 4] = b"GTRS";
 const VERSION: u8 = 1;
 const MAX_BYTES: usize = 1024 * 1024;
+const MAX_RUNTIME_LOG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 16 * 1024;
 const PLATFORM: u8 = if cfg!(windows) { 2 } else { 1 };
 
@@ -145,8 +146,23 @@ impl Store {
     /// # Errors
     /// Returns a storage error if the log cannot be saved.
     pub fn save_runtime_log(&self, log: &str) -> Result<PathBuf, StorageError> {
+        static RUNTIME_LOG_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = RUNTIME_LOG_WRITE
+            .try_lock()
+            .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        profile_directory(self.recent.parent().ok_or(StorageError::Invalid)?, true)?;
         let folder = self.recent.with_file_name("logs");
-        replace_file(&folder.join("runtime.log"), log.as_bytes())?;
+        let current = folder.join("runtime.log");
+        let mut previous = read_prefix(&current, MAX_RUNTIME_LOG_BYTES + 1)?.unwrap_or_default();
+        let entry = &log.as_bytes()[..log.floor_char_boundary(MAX_RUNTIME_LOG_BYTES)];
+        if previous.len() + entry.len() > MAX_RUNTIME_LOG_BYTES {
+            previous.truncate(MAX_RUNTIME_LOG_BYTES);
+            replace_file(&folder.join("runtime.log.1"), &previous)?;
+            previous.clear();
+        }
+        previous.extend_from_slice(entry);
+        replace_file(&current, &previous)?;
         Ok(folder)
     }
 
@@ -477,6 +493,17 @@ fn take_u16(input: &mut &[u8]) -> Result<u16, StorageError> {
 }
 
 fn read(path: &Path) -> Result<Option<Vec<u8>>, StorageError> {
+    let content = read_prefix(path, MAX_BYTES + 1)?;
+    if content
+        .as_ref()
+        .is_some_and(|bytes| bytes.len() > MAX_BYTES)
+    {
+        return Err(StorageError::Invalid);
+    }
+    Ok(content)
+}
+
+fn read_prefix(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, StorageError> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let file = {
         use rustix::fs::{Mode, OFlags, openat};
@@ -511,11 +538,8 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, StorageError> {
         return Err(StorageError::Invalid);
     }
     let mut bytes = Vec::new();
-    file.take(u64::try_from(MAX_BYTES + 1).map_err(|_| StorageError::Invalid)?)
+    file.take(u64::try_from(limit).map_err(|_| StorageError::Invalid)?)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_BYTES {
-        return Err(StorageError::Invalid);
-    }
     Ok(Some(bytes))
 }
 
@@ -627,6 +651,27 @@ fn decode_path(bytes: &[u8]) -> Result<PathBuf, StorageError> {
 mod tests {
     #![allow(clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn runtime_log_rotates_at_two_mib_and_replaces_the_previous_archive() {
+        let root = tempfile::tempdir().expect("profile");
+        let store = Store::at(root.path(), root.path());
+        let first = "x".repeat(MAX_RUNTIME_LOG_BYTES);
+        let folder = store.save_runtime_log(&first).expect("first log");
+        let current = folder.join("runtime.log");
+        let archive = folder.join("runtime.log.1");
+        assert!(!archive.exists());
+        store.save_runtime_log("second\n").expect("rotate log");
+        assert_eq!(fs::read(&archive).expect("archive"), first.as_bytes());
+        assert_eq!(fs::read(&current).expect("current"), b"second\n");
+        let oversized = "✓".repeat(MAX_RUNTIME_LOG_BYTES);
+        store
+            .save_runtime_log(&oversized)
+            .expect("truncate oversized entry");
+        let latest = fs::read_to_string(&current).expect("valid UTF-8 log");
+        assert!(latest.len() <= MAX_RUNTIME_LOG_BYTES);
+        assert_eq!(fs::read(&archive).expect("new archive"), b"second\n");
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

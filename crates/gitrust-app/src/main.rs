@@ -99,6 +99,7 @@ where
             "--version" | "-V" => return Ok(LaunchMode::PrintVersion),
             "--help" | "-h" => return Ok(LaunchMode::PrintHelp),
             "--diagnostics" => ui_options.diagnostics = Some(DiagnosticView::Gallery),
+            "--reduce-motion" => ui_options.reduce_motion = true,
             "--diagnostic-view" => {
                 ui_options.diagnostics = Some(match option(&mut iter, flag)?.as_str() {
                     "gallery" => DiagnosticView::Gallery,
@@ -201,6 +202,7 @@ fn print_help(metadata: &AppMetadata) {
          --theme <system|light|dark> Set the initial theme\n\
          --language <en-US|pt-BR>    Set the initial interface language\n\
          --scale <100|125|150|200>   Set the initial interface scale\n\
+         --reduce-motion            Use a static fetch indicator\n\
          --diagnostics              Open the component gallery and enable the sample repository\n\
          --diagnostic-view <VIEW>   Open a sample view or stress case.\n\
                                      gallery, unified, split, history, settings, keyboard, compose,\n\
@@ -224,6 +226,19 @@ fn init_logging() {
         .with_target(false)
         .without_time()
         .try_init();
+}
+
+const PANIC_NOTICE: &str = "gitRUST encountered an internal error.\n";
+
+fn install_panic_hook(store: Option<gitrust_storage::Store>) {
+    std::panic::set_hook(Box::new(move |_| {
+        // Panic payloads, thread names, backtraces and source paths can hold
+        // private data. Report a fixed record through the local log instead.
+        let _ = std::io::stderr().lock().write_all(PANIC_NOTICE.as_bytes());
+        if let Some(store) = &store {
+            let _ = store.save_runtime_log(PANIC_NOTICE);
+        }
+    }));
 }
 
 /// Inspects the actual OS display handle opened by `winit`/`eframe` rather than
@@ -541,15 +556,17 @@ fn build_native_options(initial_size_override: Option<[f32; 2]>) -> eframe::Nati
     }
 }
 
-fn main() -> ExitCode {
+fn run_internal_helper() -> Option<ExitCode> {
     let mut arguments = std::env::args_os().skip(1);
     let first = arguments.next();
     if first.as_deref() == Some(std::ffi::OsStr::new("--internal-folder-dialog")) {
-        return if arguments.next().is_none() && desktop_processes::write_selected_folder().is_ok() {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
+        return Some(
+            if arguments.next().is_none() && desktop_processes::write_selected_folder().is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            },
+        );
     }
     if first.as_deref() == Some(std::ffi::OsStr::new("--oauth-callback")) {
         if arguments
@@ -558,12 +575,17 @@ fn main() -> ExitCode {
             .filter(|_| arguments.next().is_none())
             .is_some_and(|url| browser_oauth::forward(&url))
         {
-            return ExitCode::SUCCESS;
+            return Some(ExitCode::SUCCESS);
         }
         eprintln!("gitRUST did not accept the browser authorization callback.");
-        return ExitCode::FAILURE;
+        return Some(ExitCode::FAILURE);
     }
-    if let Some(code) = gitrust_git::ssh_bridge() {
+    gitrust_git::ssh_bridge()
+}
+
+fn main() -> ExitCode {
+    install_panic_hook(gitrust_storage::Store::discover().ok());
+    if let Some(code) = run_internal_helper() {
         return code;
     }
     let metadata = AppMetadata::new(CARGO_VERSION);
@@ -650,6 +672,45 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "invoked in an isolated child with a disposable log folder"]
+    #[allow(clippy::expect_used)]
+    fn fixture_sanitized_panic_child() {
+        let root =
+            PathBuf::from(std::env::var_os("GITRUST_PANIC_TEST_ROOT").expect("fixture folder"));
+        install_panic_hook(Some(gitrust_storage::Store::at(&root, &root)));
+        panic!(
+            "fixture-panic-secret {}",
+            std::env::var("GITRUST_PANIC_TEST_SECRET").unwrap_or_default()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn panic_hook_writes_only_a_fixed_local_record() {
+        let root = tempfile::tempdir().expect("fixture folder");
+        let child = std::process::Command::new(std::env::current_exe().expect("test runner"))
+            .args([
+                "--ignored",
+                "--exact",
+                "tests::fixture_sanitized_panic_child",
+                "--nocapture",
+            ])
+            .env("GITRUST_PANIC_TEST_ROOT", root.path())
+            .env("GITRUST_PANIC_TEST_SECRET", "fixture-env-secret")
+            .env("RUST_BACKTRACE", "1")
+            .output()
+            .expect("panic fixture");
+        assert!(!child.status.success());
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(stderr.contains(PANIC_NOTICE));
+        assert!(!stderr.contains("fixture-panic-secret") && !stderr.contains("fixture-env-secret"));
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("logs/runtime.log")).expect("log"),
+            PANIC_NOTICE
+        );
+    }
 
     #[test]
     fn parses_supported_cli_flags_and_rejects_invalid_combinations() {
