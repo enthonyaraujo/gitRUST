@@ -88,12 +88,38 @@ pub enum RefMutation {
     Abort(Arc<AbortProof>),
     /// Explicitly confirmed abort of an on-disk or edited merge (`git merge --abort`).
     AbortConfirmed,
+    /// Apply the selected commit to HEAD using its first parent for a merge.
+    CherryPick(ObjectId),
+    /// Reverse the selected commit on HEAD using its first parent for a merge.
+    Revert(ObjectId),
     /// Continue an interrupted cherry-pick or revert after resolving conflicts.
     ContinueSequencer(SequencerKind),
     /// Skip the current commit in an interrupted cherry-pick or revert.
     SkipSequencer(SequencerKind),
     /// Explicitly confirmed abort of an interrupted cherry-pick or revert.
     AbortSequencer(SequencerKind),
+}
+
+impl RefMutation {
+    fn changes_worktree(&self) -> bool {
+        matches!(
+            self,
+            RefMutation::Switch(_)
+                | RefMutation::Merge(..)
+                | RefMutation::Squash(..)
+                | RefMutation::Finish(..)
+                | RefMutation::Abort(_)
+                | RefMutation::AbortConfirmed
+                | RefMutation::CherryPick(_)
+                | RefMutation::Revert(_)
+                | RefMutation::ContinueSequencer(_)
+                | RefMutation::SkipSequencer(_)
+                | RefMutation::AbortSequencer(_)
+                | RefMutation::Stash(_)
+                | RefMutation::StashApply { .. }
+                | RefMutation::StashPop { .. }
+        )
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -169,7 +195,9 @@ pub enum NavigationOutcome {
     MergeCommitted,
     /// Merge aborted.
     MergeAborted,
-    /// Multi-commit cherry-pick or revert stopped on another conflict.
+    /// Cherry-pick or revert created a commit.
+    SequencerCompleted(SequencerKind),
+    /// Cherry-pick or revert stopped for user input.
     SequencerPending,
     /// Cherry-pick or revert continued cleanly.
     SequencerContinued,
@@ -361,23 +389,7 @@ impl Runner<'_> {
     ) -> Result<TaskValue, GitError> {
         let prepared = self.prepare(repo)?;
         let width = prepared.width;
-        if prepared.safety.has_lfs
-            && matches!(
-                operation,
-                RefMutation::Switch(_)
-                    | RefMutation::Merge(..)
-                    | RefMutation::Squash(..)
-                    | RefMutation::Finish(..)
-                    | RefMutation::Abort(_)
-                    | RefMutation::AbortConfirmed
-                    | RefMutation::ContinueSequencer(_)
-                    | RefMutation::SkipSequencer(_)
-                    | RefMutation::AbortSequencer(_)
-                    | RefMutation::Stash(_)
-                    | RefMutation::StashApply { .. }
-                    | RefMutation::StashPop { .. }
-            )
-        {
+        if prepared.safety.has_lfs && operation.changes_worktree() {
             return Err(GitError::UnsupportedRepositoryFeature(
                 "Git LFS worktree mutations are disabled to prevent pointer corruption",
             ));
@@ -441,6 +453,24 @@ impl Runner<'_> {
                 validate_merge_files(repo)?;
                 self.checked_local(cwd, GitCommandSpec::new(Builtin::Merge).arg("--abort"))?;
                 result(NavigationOutcome::MergeAborted)
+            }
+            RefMutation::CherryPick(id) | RefMutation::Revert(id) => {
+                let kind = if matches!(operation, RefMutation::CherryPick(_)) {
+                    SequencerKind::CherryPick
+                } else {
+                    SequencerKind::Revert
+                };
+                if !status.entries.is_empty() {
+                    return Err(GitError::MergeDirty);
+                }
+                self.start_sequencer(
+                    repo,
+                    width,
+                    head_id(&snapshot.refs.head)?,
+                    kind,
+                    id,
+                    &snapshot.author,
+                )?
             }
             RefMutation::ContinueSequencer(kind) => {
                 self.recover_sequencer(repo, width, *kind, "--continue", &snapshot.author, &status)?
@@ -834,6 +864,41 @@ impl Runner<'_> {
         Ok(result(NavigationOutcome::MergeCommitted))
     }
 
+    fn start_sequencer(
+        &self,
+        repo: &TrustedRepository,
+        width: usize,
+        head: &ObjectId,
+        kind: SequencerKind,
+        id: &ObjectId,
+        author: &CommitAuthor,
+    ) -> Result<NavigationResult, GitError> {
+        let location = repo.repository().location();
+        self.require_commit(location, id, width)?;
+        let (commit, _) = self.read_commit(location, id.clone())?;
+        let incoming = match kind {
+            SequencerKind::CherryPick => Some(id),
+            SequencerKind::Revert => commit.parents.first(),
+        };
+        if let Some(incoming) = incoming
+            && self.tree_additions_collide_with_worktree(repo, head, incoming)?
+        {
+            return Err(GitError::MergeDirty);
+        }
+        let mut command = GitCommandSpec::new(sequencer_builtin(kind)).arg("--no-edit");
+        if commit.parents.len() > 1 {
+            command = command.args(["--mainline", "1"]);
+        }
+        self.run_sequencer(
+            repo,
+            width,
+            kind,
+            command.args(["--", id.as_str()]),
+            author,
+            NavigationOutcome::SequencerCompleted(kind),
+        )
+    }
+
     fn recover_sequencer(
         &self,
         repo: &TrustedRepository,
@@ -853,37 +918,57 @@ impl Runner<'_> {
         {
             return Err(GitError::MergeDirty);
         }
-        let builtin = match kind {
-            SequencerKind::CherryPick => Builtin::CherryPick,
-            SequencerKind::Revert => Builtin::Revert,
-        };
+        self.run_sequencer(
+            repo,
+            width,
+            kind,
+            GitCommandSpec::new(sequencer_builtin(kind)).arg(flag),
+            author,
+            match flag {
+                "--continue" => NavigationOutcome::SequencerContinued,
+                "--skip" => NavigationOutcome::SequencerSkipped,
+                _ => NavigationOutcome::SequencerAborted,
+            },
+        )
+    }
+
+    fn run_sequencer(
+        &self,
+        repo: &TrustedRepository,
+        width: usize,
+        kind: SequencerKind,
+        command: GitCommandSpec,
+        author: &CommitAuthor,
+        success: NavigationOutcome,
+    ) -> Result<NavigationResult, GitError> {
         let identity = write::identity(author, None)?;
+        let mut options = vec![
+            "-c".into(),
+            "core.editor=true".into(),
+            "-c".into(),
+            "maintenance.auto=false".into(),
+            "-c".into(),
+            "rerere.enabled=false".into(),
+            "-c".into(),
+            "commit.gpgSign=false".into(),
+        ];
+        if matches!(success, NavigationOutcome::SequencerCompleted(_)) {
+            // Prevent implicit moves of paths beyond the incoming tree checked at start.
+            options.extend(["-c".into(), "merge.directoryRenames=false".into()]);
+        }
         let output = self.run_policy(
             Some(repo.repository().location()),
-            GitCommandSpec::new(builtin).arg(flag),
+            command,
             &[],
             self.limits,
             process::Policy::Author(&identity, process::SigningEnv::None),
-            &[
-                "-c".into(),
-                "core.editor=true".into(),
-                "-c".into(),
-                "maintenance.auto=false".into(),
-                "-c".into(),
-                "rerere.enabled=false".into(),
-                "-c".into(),
-                "commit.gpgSign=false".into(),
-            ],
+            &options,
         )?;
         if !output.status.success() && sequencer_kind(repo, width)? == Some(kind) {
             return Ok(result(NavigationOutcome::SequencerPending));
         }
         checked(output, false)?;
-        Ok(result(match flag {
-            "--continue" => NavigationOutcome::SequencerContinued,
-            "--skip" => NavigationOutcome::SequencerSkipped,
-            _ => NavigationOutcome::SequencerAborted,
-        }))
+        Ok(result(success))
     }
 
     fn abort_proof(
@@ -986,6 +1071,8 @@ fn navigation_operation_allowed(merge: &MergeState, operation: &RefMutation) -> 
             | RefMutation::Delete(_)
             | RefMutation::Merge(..)
             | RefMutation::Squash(..)
+            | RefMutation::CherryPick(_)
+            | RefMutation::Revert(_)
             | RefMutation::Stash(_)
             | RefMutation::StashApply { .. }
             | RefMutation::StashPop { .. }
@@ -1002,6 +1089,13 @@ fn navigation_operation_allowed(merge: &MergeState, operation: &RefMutation) -> 
             | RefMutation::AbortSequencer(target),
         ) => active == target,
         _ => false,
+    }
+}
+
+fn sequencer_builtin(kind: SequencerKind) -> Builtin {
+    match kind {
+        SequencerKind::CherryPick => Builtin::CherryPick,
+        SequencerKind::Revert => Builtin::Revert,
     }
 }
 

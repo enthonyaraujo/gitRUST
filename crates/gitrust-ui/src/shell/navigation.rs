@@ -1030,9 +1030,15 @@ fn notice_text(notice: NavigationNotice, l: Language) -> &'static str {
         ),
         N::MergeCommitted => l.local("Merge commit created.", "Commit de merge criado."),
         N::MergeAborted => l.local("Merge aborted.", "Merge abortado."),
+        N::SequencerCompleted(SequencerKind::CherryPick) => {
+            l.local("Commit cherry-picked.", "Commit aplicado via cherry-pick.")
+        }
+        N::SequencerCompleted(SequencerKind::Revert) => {
+            l.local("Revert commit created.", "Commit de reversão criado.")
+        }
         N::SequencerPending => l.local(
-            "Operation paused on another conflict. Resolve conflicts in Changes and continue.",
-            "Operação pausada em outro conflito. Resolva os conflitos em Alterações e continue.",
+            "Operation paused. Resolve conflicts in Changes or skip the commit.",
+            "Operação pausada. Resolva os conflitos em Alterações ou pule o commit.",
         ),
         N::SequencerContinued => l.local("Operation continued.", "Operação continuada."),
         N::SequencerSkipped => l.local("Commit skipped.", "Commit pulado."),
@@ -1055,8 +1061,8 @@ fn notice_text(notice: NavigationNotice, l: Language) -> &'static str {
             "O Git recusou a troca de branch para proteger dados locais.",
         ),
         N::Dirty => l.local(
-            "Merge requires a clean index and worktree.",
-            "O merge exige o index e a árvore de trabalho limpos.",
+            "Git could not proceed without disturbing local files.",
+            "O Git não pôde continuar sem interferir nos arquivos locais.",
         ),
         N::AuthorRequired => l.local(
             "Enter a valid author name and email.",
@@ -1106,6 +1112,7 @@ fn actionable_notice(notice: NavigationNotice) -> bool {
             | NavigationNotice::StashDropped
             | NavigationNotice::MergeCommitted
             | NavigationNotice::MergeAborted
+            | NavigationNotice::SequencerCompleted(_)
             | NavigationNotice::SequencerContinued
             | NavigationNotice::SequencerSkipped
             | NavigationNotice::SequencerAborted

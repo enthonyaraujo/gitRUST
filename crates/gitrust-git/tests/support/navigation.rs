@@ -1,5 +1,6 @@
 use super::*;
 use gitrust_core::changes::{ChangeKey, ChangeSide, CommitAuthor, CommitDraft};
+use gitrust_core::navigation::SequencerKind;
 use gitrust_git::{
     AbortProof, BranchList, BranchSource, MergeState, Mutation, MutationAction, NavigationOutcome,
     RefMutation, RefTip,
@@ -831,10 +832,148 @@ fn stash_pop_conflict_preserves_stash_entry_and_reports_conflicts() {
 }
 
 #[test]
+fn applies_and_reverts_history_commits_including_the_first_parent_of_a_merge() {
+    let fixture = Fixture::new(&[]);
+    fixture.write("base", "original\n");
+    fixture.commit("base");
+    fixture.git(["config", "--local", "user.name", "Fixture"]);
+    fixture.git(["config", "--local", "user.email", "fixture@example.invalid"]);
+    fixture.git(["branch", "destination"]);
+    fixture.git(["switch", "-c", "topic"]);
+    fixture.write("topic", "topic change\n");
+    let topic = fixture.commit("topic change");
+    fixture.git(["switch", "main"]);
+    fixture.write("main", "main change\n");
+    fixture.commit("main change");
+    fixture.git(["merge", "--no-ff", "--no-edit", "--", "topic"]);
+    let merge = fixture.oid("HEAD");
+    fixture.git(["switch", "destination"]);
+
+    let service = engine(EngineOptions::default());
+    let repo = trust(&service, fixture.path());
+    for revision in [topic, merge] {
+        outcome(
+            run(&service, &repo, RefMutation::CherryPick(revision.clone())),
+            NavigationOutcome::SequencerCompleted(SequencerKind::CherryPick),
+        );
+        assert_eq!(
+            fs::read(fixture.path().join("topic")).expect("read cherry-picked file"),
+            b"topic change\n"
+        );
+        assert!(!fixture.path().join("main").exists());
+        outcome(
+            run(&service, &repo, RefMutation::Revert(revision)),
+            NavigationOutcome::SequencerCompleted(SequencerKind::Revert),
+        );
+        assert!(!fixture.path().join("topic").exists());
+    }
+}
+
+#[test]
+fn cherry_pick_and_revert_protect_dirty_worktrees_and_ignored_files() {
+    let fixture = Fixture::new(&[]);
+    fixture.write(".gitignore", "*.tmp\n");
+    let base = fixture.commit("ignore local files");
+    fixture.git(["config", "--local", "user.name", "Fixture"]);
+    fixture.git(["config", "--local", "user.email", "fixture@example.invalid"]);
+    fixture.git(["switch", "-c", "topic"]);
+    fixture.write("data.tmp", "tracked\n");
+    fixture.git(["add", "--force", "--", "data.tmp"]);
+    let addition = fixture.commit("add tracked data");
+    fs::remove_file(fixture.path().join("data.tmp")).expect("remove tracked fixture");
+    let removal = fixture.commit("remove tracked data");
+    fixture.git(["switch", "main"]);
+    let service = engine(EngineOptions::default());
+    let repo = trust(&service, fixture.path());
+
+    fixture.write(".gitignore", "*.tmp\n# local change\n");
+    assert!(matches!(
+        run(&service, &repo, RefMutation::CherryPick(addition.clone())),
+        Err(GitError::MergeDirty)
+    ));
+    assert_eq!(fixture.oid("HEAD"), base);
+    fixture.write(".gitignore", "*.tmp\n");
+    fixture.write("data.tmp", "local ignored data\n");
+    for command in [
+        RefMutation::CherryPick(addition),
+        RefMutation::Revert(removal),
+    ] {
+        assert!(matches!(
+            run(&service, &repo, command),
+            Err(GitError::MergeDirty)
+        ));
+        assert_eq!(fixture.oid("HEAD"), base);
+        assert_eq!(
+            fs::read(fixture.path().join("data.tmp")).expect("read protected ignored file"),
+            b"local ignored data\n"
+        );
+    }
+}
+
+#[test]
+fn history_started_conflicts_allow_continue_skip_and_abort() {
+    let fixture = Fixture::new(&[]);
+    fixture.write("file.txt", "base\n");
+    fixture.commit("base");
+    fixture.git(["config", "--local", "user.name", "Fixture"]);
+    fixture.git(["config", "--local", "user.email", "fixture@example.invalid"]);
+    fixture.git(["switch", "-c", "topic"]);
+    fixture.write("file.txt", "topic\n");
+    let topic = fixture.commit("topic");
+    fixture.git(["switch", "main"]);
+    fixture.write("file.txt", "main\n");
+    let main = fixture.commit("main");
+    let service = engine(EngineOptions::default());
+    let repo = trust(&service, fixture.path());
+
+    for (start, kind) in [
+        (RefMutation::CherryPick(topic), SequencerKind::CherryPick),
+        (RefMutation::Revert(main.clone()), SequencerKind::Revert),
+    ] {
+        outcome(
+            run(&service, &repo, start),
+            NavigationOutcome::SequencerPending,
+        );
+        let TaskValue::Navigation(nav) = inspect(&service, &repo, Inspection::Navigation) else {
+            panic!("expected navigation");
+        };
+        assert_eq!(nav.merge, MergeState::Sequencer(kind, 1));
+        if kind == SequencerKind::CherryPick {
+            outcome(
+                run(&service, &repo, RefMutation::SkipSequencer(kind)),
+                NavigationOutcome::SequencerSkipped,
+            );
+            assert_eq!(fixture.oid("HEAD"), main);
+            fixture.write("file.txt", "follow-up\n");
+            fixture.commit("change main again");
+        } else {
+            let head = fixture.oid("HEAD");
+            outcome(
+                run(&service, &repo, RefMutation::AbortSequencer(kind)),
+                NavigationOutcome::SequencerAborted,
+            );
+            assert_eq!(fixture.oid("HEAD"), head);
+            outcome(
+                run(&service, &repo, RefMutation::Revert(main.clone())),
+                NavigationOutcome::SequencerPending,
+            );
+            fixture.write("file.txt", "resolution\n");
+            fixture.git(["add", "--", "file.txt"]);
+            outcome(
+                run(&service, &repo, RefMutation::ContinueSequencer(kind)),
+                NavigationOutcome::SequencerContinued,
+            );
+            assert_eq!(
+                fs::read(fixture.path().join("file.txt")).expect("read resolved revert"),
+                b"resolution\n"
+            );
+        }
+    }
+}
+
+#[test]
 #[allow(clippy::too_many_lines)] // Exercise on-disk merge, cherry-pick, revert recovery, and symlink guard.
 fn on_disk_recovery_handles_external_merge_cherry_pick_revert_and_rejects_symlinks() {
-    use gitrust_core::navigation::SequencerKind;
-
     // 1. External CLI merge aborted cleanly across restart with AbortConfirmed.
     let fixture = Fixture::new(&[]);
     fixture.write("file.txt", "base\n");

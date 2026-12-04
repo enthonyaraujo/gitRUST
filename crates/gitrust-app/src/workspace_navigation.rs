@@ -205,6 +205,8 @@ impl Coordinator {
                 .map(RefMutation::Abort)
                 .ok_or(GitError::StaleSnapshot),
             NavigationCommand::AbortConfirmed => Ok(RefMutation::AbortConfirmed),
+            NavigationCommand::CherryPick(id) => ObjectId::new(&id).map(RefMutation::CherryPick),
+            NavigationCommand::Revert(id) => ObjectId::new(&id).map(RefMutation::Revert),
             NavigationCommand::ContinueSequencer(kind) => Ok(RefMutation::ContinueSequencer(kind)),
             NavigationCommand::SkipSequencer(kind) => Ok(RefMutation::SkipSequencer(kind)),
             NavigationCommand::AbortSequencer(kind) => Ok(RefMutation::AbortSequencer(kind)),
@@ -613,6 +615,7 @@ fn notice(outcome: NavigationOutcome) -> NavigationNotice {
         NavigationOutcome::StashConflicts => NavigationNotice::StashConflicts,
         NavigationOutcome::MergeCommitted => NavigationNotice::MergeCommitted,
         NavigationOutcome::MergeAborted => NavigationNotice::MergeAborted,
+        NavigationOutcome::SequencerCompleted(kind) => NavigationNotice::SequencerCompleted(kind),
         NavigationOutcome::SequencerPending => NavigationNotice::SequencerPending,
         NavigationOutcome::SequencerContinued => NavigationNotice::SequencerContinued,
         NavigationOutcome::SequencerSkipped => NavigationNotice::SequencerSkipped,

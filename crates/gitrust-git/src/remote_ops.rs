@@ -1057,7 +1057,7 @@ impl Runner<'_> {
             ));
         }
         if !self.fresh_status(repo, width, false)?.entries.is_empty()
-            || self.rebase_collides_with_untracked(repo, head, tip)?
+            || self.tree_additions_collide_with_worktree(repo, head, tip)?
         {
             return Err(GitError::MergeDirty);
         }
@@ -1101,7 +1101,7 @@ impl Runner<'_> {
         self.rebase_command(repo, width, command, author, None)
     }
 
-    fn rebase_collides_with_untracked(
+    pub(super) fn tree_additions_collide_with_worktree(
         &self,
         repo: &TrustedRepository,
         head: &ObjectId,

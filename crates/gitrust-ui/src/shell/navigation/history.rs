@@ -69,7 +69,7 @@ impl NavigationUi {
                 p,
             );
             let chosen = match self.pane {
-                Pane::Revisions => self.revisions(ui, view, l, p),
+                Pane::Revisions => self.revisions(ui, view, writable && layout.readable, l, p),
                 Pane::Details => self.details(ui, view, writable, l),
                 Pane::Diff => {
                     self.patch(ui, view, l, p);
@@ -80,7 +80,7 @@ impl NavigationUi {
         } else {
             layout.sidebar_width = Some(c::repository_sidebar(ui, p, layout.delta, |ui| {
                 layout.tabs(ui, l, p);
-                command = self.revisions(ui, view, l, p);
+                command = self.revisions(ui, view, writable && layout.readable, l, p);
             }));
             let inspector = if ui.available_width() >= 590.0 && ui.available_height() >= 245.0 {
                 c::panel(p.background, 0)
@@ -139,6 +139,7 @@ impl NavigationUi {
         &mut self,
         ui: &mut Ui,
         view: &NavigationView,
+        writable: bool,
         l: Language,
         p: Palette,
     ) -> Option<Command> {
@@ -220,12 +221,18 @@ impl NavigationUi {
                     for index in range {
                         let entry = &view.history[self.visible[index]];
                         ui.push_id(&entry.revision.id, |ui| {
-                            if self.revision_row(ui, view, entry, self.visible[index], l, p)
-                                && !view.busy
-                            {
+                            let row = self.revision_row(ui, view, entry, self.visible[index], l, p);
+                            if row.clicked() && !view.busy {
                                 action = Some(Command::Details(entry.revision.id.clone(), None));
                                 self.pane = Pane::Details;
                             }
+                            row.context_menu(|ui| {
+                                if let Some(selected) =
+                                    revision_actions(ui, view, entry, writable, l)
+                                {
+                                    action = Some(selected);
+                                }
+                            });
                         });
                     }
                 });
@@ -329,7 +336,7 @@ impl NavigationUi {
         index: usize,
         l: Language,
         p: Palette,
-    ) -> bool {
+    ) -> egui::Response {
         let (rect, response) = ui.allocate_exact_size(
             vec2(ui.available_width(), HISTORY_ROW_HEIGHT),
             egui::Sense::click(),
@@ -406,20 +413,18 @@ impl NavigationUi {
         response.widget_info(|| {
             egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &summary)
         });
-        response
-            .on_hover_ui(|ui| {
-                ui.strong(&commit.subject);
-                ui.label(format!("{} · {}", commit.author.name, commit.author.time));
-                ui.monospace(&commit.id);
-                for reference in view
-                    .refs
-                    .iter()
-                    .filter(|reference| reference.commit == commit.id)
-                {
-                    ui.colored_label(p.accent, &reference.label);
-                }
-            })
-            .clicked()
+        response.on_hover_ui(|ui| {
+            ui.strong(&commit.subject);
+            ui.label(format!("{} · {}", commit.author.name, commit.author.time));
+            ui.monospace(&commit.id);
+            for reference in view
+                .refs
+                .iter()
+                .filter(|reference| reference.commit == commit.id)
+            {
+                ui.colored_label(p.accent, &reference.label);
+            }
+        })
     }
 
     fn details(
@@ -624,6 +629,40 @@ impl NavigationUi {
             p,
         );
     }
+}
+
+fn revision_actions(
+    ui: &mut Ui,
+    view: &NavigationView,
+    entry: &HistoryRow,
+    writable: bool,
+    l: Language,
+) -> Option<Command> {
+    let (pick, revert) = if entry.revision.parents.len() > 1 {
+        (
+            l.local(
+                "Cherry-pick using first parent",
+                "Aplicar cherry-pick pelo primeiro pai",
+            ),
+            l.local("Revert using first parent", "Reverter pelo primeiro pai"),
+        )
+    } else {
+        (
+            l.local("Cherry-pick commit", "Aplicar cherry-pick"),
+            l.local("Revert commit", "Reverter commit"),
+        )
+    };
+    let enabled = writable && !view.busy && view.merge == Merge::None && view.head.is_some();
+    if ui.add_enabled(enabled, Button::new(pick)).clicked() {
+        ui.close();
+        return Some(Command::CherryPick(entry.revision.id.clone()));
+    }
+    ui.add_enabled(enabled, Button::new(revert))
+        .clicked()
+        .then(|| {
+            ui.close();
+            Command::Revert(entry.revision.id.clone())
+        })
 }
 
 fn commit_files(

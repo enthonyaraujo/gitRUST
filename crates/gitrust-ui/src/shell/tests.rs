@@ -1053,6 +1053,153 @@ fn right_click_on_branch_opens_actions_without_switching() {
     assert!(shell.take_repository_action().is_none());
 }
 
+fn setup_history_menu_fixture(ctx: &Context, selected: &str) -> Desktop {
+    use gitrust_core::{
+        changes::ChangesView,
+        navigation::{HistoryRow, NavigationView, Person, Revision},
+        workspaces::{
+            Activity, ChangeCounts, Checkout, RepositorySafety, RepositoryView, Workspace,
+        },
+    };
+
+    let mut shell = Desktop::new(ctx, UiOptions::default());
+    shell.enable_repository_management();
+    let head = "1".repeat(40);
+    shell.set_repository_view(RepositoryView {
+        git_available: true,
+        activity: Activity::Idle,
+        active: Some(Workspace {
+            path: "/fixture".into(),
+            checkout: Checkout::Branch("main".into()),
+            has_remote: false,
+            changes: Some(ChangeCounts::default()),
+            safety: RepositorySafety::default(),
+        }),
+        changes: Some(ChangesView::default()),
+        navigation: Some(NavigationView {
+            version: 17,
+            head: Some(head.clone()),
+            root: Some(head),
+            history: vec![HistoryRow {
+                node: 0,
+                edges: Vec::new(),
+                revision: Revision {
+                    id: selected.into(),
+                    subject: "Join topic".into(),
+                    author: Person {
+                        name: "Fixture".into(),
+                        email: "fixture@example.invalid".into(),
+                        time: String::new(),
+                    },
+                    parents: vec!["3".repeat(40), "4".repeat(40)],
+                },
+            }]
+            .into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let _ = render(ctx, &mut shell, input(0.0));
+    shell
+        .managed
+        .as_mut()
+        .expect("managed workspace")
+        .navigation
+        .tab = navigation::Tab::History;
+    shell
+}
+
+#[test]
+fn history_context_menu_dispatches_cherry_pick_and_revert_for_the_selected_commit() {
+    use gitrust_core::navigation::NavigationCommand;
+
+    let ctx = Context::default();
+    let selected = "2".repeat(40);
+    let mut shell = setup_history_menu_fixture(&ctx, &selected);
+    let target = |shell: &mut Desktop, time, label| {
+        ctx.disable_accesskit();
+        ctx.enable_accesskit();
+        let tree = render(&ctx, shell, input(time))
+            .platform_output
+            .accesskit_update
+            .expect("accessibility tree");
+        let bounds = tree
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some(label))
+                    .then(|| node.bounds())
+                    .flatten()
+            })
+            .unwrap_or_else(|| {
+                let labels = tree
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, node)| node.label())
+                    .collect::<Vec<_>>();
+                panic!("Missing {label} in {labels:?}");
+            });
+        #[allow(clippy::cast_possible_truncation)]
+        Pos2::new(
+            f64::midpoint(bounds.x0, bounds.x1) as f32,
+            f64::midpoint(bounds.y0, bounds.y1) as f32,
+        )
+    };
+    let click = |shell: &mut Desktop, pos, button, time| {
+        let _ = render(
+            &ctx,
+            shell,
+            RawInput {
+                events: vec![Event::PointerMoved(pos)],
+                ..input(time)
+            },
+        );
+        for (pressed, dt) in [(true, 0.01), (false, 0.02)] {
+            let _ = render(
+                &ctx,
+                shell,
+                RawInput {
+                    events: vec![Event::PointerButton {
+                        pos,
+                        pressed,
+                        button,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..input(time + dt)
+                },
+            );
+        }
+    };
+
+    for (time, label) in [
+        (0.1, "Cherry-pick using first parent"),
+        (0.7, "Revert using first parent"),
+    ] {
+        let row = target(&mut shell, time, "Merge · Join topic");
+        let _ = shell.take_repository_action();
+        click(&mut shell, row, egui::PointerButton::Secondary, time + 0.1);
+        let background = shell.take_repository_action();
+        assert!(
+            !matches!(background, Some(RepositoryAction::Navigate(ref intent))
+                if matches!(intent.command, NavigationCommand::CherryPick(_) | NavigationCommand::Revert(_))),
+            "context-menu opening ran a mutation: {background:?}"
+        );
+        let action = target(&mut shell, time + 0.3, label);
+        click(&mut shell, action, egui::PointerButton::Primary, time + 0.4);
+        let Some(RepositoryAction::Navigate(intent)) = shell.take_repository_action() else {
+            panic!("expected a navigation intent");
+        };
+        assert_eq!(intent.version, 17);
+        match (label, intent.command) {
+            ("Cherry-pick using first parent", NavigationCommand::CherryPick(id))
+            | ("Revert using first parent", NavigationCommand::Revert(id)) => {
+                assert_eq!(id, selected);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn workspace_hides_success_notices_and_keeps_failures_below_tabs() {
     use gitrust_core::{
