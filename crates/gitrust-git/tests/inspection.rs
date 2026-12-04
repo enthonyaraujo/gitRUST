@@ -159,15 +159,15 @@ fn diff(
     let TaskValue::Diff(value) = report.result.expect("diff succeeds") else {
         panic!("expected diff");
     };
+    let process = report
+        .processes
+        .first()
+        .expect("diff diagnostics available");
     assert_eq!(
-        report
-            .processes
-            .first()
-            .expect("raw diff available")
-            .status
-            .code(),
+        process.status.code(),
         Some(i32::from(!value.files.is_empty()))
     );
+    assert_eq!(process.stdout.capacity(), 0, "raw diff buffer retained");
     value
 }
 
@@ -1573,6 +1573,39 @@ mod writes {
                     .any(|line| line == raw.as_os_str().as_bytes())
             );
         }
+    }
+
+    #[test]
+    fn discard_review_reuses_status_for_multiple_staged_paths() {
+        let fixture = Fixture::new(&[]);
+        let engine = engine(EngineOptions::default());
+        fixture.write("old", b"rename content\n");
+        fixture.write("tracked", b"original\n");
+        fixture.commit("baseline");
+        let repo = trust(&engine, fixture.path());
+        fixture.git(["mv", "old", "renamed file"]);
+        fixture.write("tracked", b"replacement\n");
+        fixture.git(["add", "--", "tracked"]);
+        let renamed = key(ChangeSide::Staged, "renamed file");
+        let modified = key(ChangeSide::Staged, "tracked");
+        let report = submit(
+            &engine,
+            Request::Inspect(
+                repo,
+                Inspection::DiscardReview(vec![renamed.clone(), modified.clone()]),
+            ),
+        );
+        assert_eq!(report.processes.len(), 1, "one status diagnostic");
+        assert_eq!(report.processes[0].status.code(), Some(0));
+        assert_eq!(report.processes[0].stdout.capacity(), 0);
+        let TaskValue::DiscardReview(patches) = report.result.expect("review succeeds") else {
+            panic!("expected review");
+        };
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches[0].key(), &renamed);
+        assert!(patches[0].display().text.contains("rename from old"));
+        assert_eq!(patches[1].key(), &modified);
+        assert!(patches[1].display().text.contains("+replacement"));
     }
 
     #[test]

@@ -32,6 +32,16 @@ impl Runner<'_> {
         key: &ChangeKey,
         width: usize,
     ) -> Result<ChangePatch, GitError> {
+        self.preview_with_status(repo, key, width, None)
+    }
+
+    fn preview_with_status(
+        &self,
+        repo: &TrustedRepository,
+        key: &ChangeKey,
+        width: usize,
+        status: Option<&crate::RepositoryStatus>,
+    ) -> Result<ChangePatch, GitError> {
         let cwd = repo
             .repository()
             .worktree()
@@ -64,7 +74,13 @@ impl Runner<'_> {
             key.side == ChangeSide::Untracked,
         )?;
         let spec = if key.side == ChangeSide::Staged {
-            let status = self.status_for_preview(repo, width)?;
+            let fresh_status;
+            let status = if let Some(status) = status {
+                status
+            } else {
+                fresh_status = self.status_for_preview(repo, width)?;
+                &fresh_status
+            };
             let from = status.entries.iter().find_map(|entry| match &entry.kind {
                 crate::EntryKind::RenamedOrCopied { from, .. }
                     if entry.path.to_path_buf().is_ok_and(|path| path == key.path) =>
@@ -120,19 +136,19 @@ impl Runner<'_> {
     }
 
     pub(super) fn review_discard(
-        &self,
+        &mut self,
         repo: &TrustedRepository,
         keys: &[ChangeKey],
         width: usize,
     ) -> Result<Vec<ChangePatch>, GitError> {
         check_batch(keys.len())?;
-        let status = self.status_for_preview(repo, width)?;
+        let status = self.worktree_status(repo, width, false)?;
         let rows = change_rows(&status)?;
         check_discard_keys(&rows, keys.iter())?;
         let mut total = 0;
         let mut patches = Vec::new();
         for key in keys {
-            let patch = self.preview(repo, key, width)?;
+            let patch = self.preview_with_status(repo, key, width, Some(&status))?;
             total += patch.raw.len();
             if total > MAX_REVIEW_BYTES {
                 return Err(GitError::ParsedLimitExceeded("discard review bytes"));

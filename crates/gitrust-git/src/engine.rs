@@ -149,8 +149,9 @@ pub struct TaskReport {
     pub elapsed: Duration,
     /// Typed value or failure.
     pub result: Result<TaskValue, GitError>,
-    /// Git output for dispatched inspection commands. Private policy preflight
-    /// and internal object-validation commands are omitted.
+    /// Exit status, timing and stderr for recorded inspection commands. Stdout
+    /// is consumed by the parser. Private policy preflight and internal
+    /// object-validation commands are omitted.
     pub processes: Vec<ProcessOutput>,
 }
 
@@ -668,7 +669,7 @@ impl Runner<'_> {
         let spec = status_spec(include_ignored);
         let symbolic = trusted.head_reference()?;
         let data = self.record(trusted.repository().location(), spec, &[], false)?;
-        RepositoryStatus::parse_with_head(data, symbolic.as_ref(), Some(width))
+        RepositoryStatus::parse_with_head(&data, symbolic.as_ref(), Some(width))
     }
 
     fn prepare(&self, trusted: &TrustedRepository) -> Result<PreparedRepository, GitError> {
@@ -734,7 +735,7 @@ impl Runner<'_> {
     ) -> Result<RepositoryDiff, GitError> {
         let spec = self.diff_spec(location, target, path, width, false)?;
         let data = self.record(location, spec, &[], true)?;
-        RepositoryDiff::parse(data)
+        RepositoryDiff::parse(&data)
     }
 
     fn diff_spec(
@@ -888,12 +889,14 @@ impl Runner<'_> {
             input.extend(tip.as_str().as_bytes());
             input.push(b'\n');
         }
-        let data = self.record(cwd, spec, &input, false)?;
         let limit = usize::from(page.limit);
-        let mut ids = terminated_lines(data)?
-            .take(limit + 2)
-            .map(|line| object(line, width))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut ids = {
+            let data = self.record(cwd, spec, &input, false)?;
+            terminated_lines(&data)?
+                .take(limit + 2)
+                .map(|line| object(line, width))
+                .collect::<Result<Vec<_>, _>>()?
+        };
         if ids.len() > limit + 1 {
             return Err(GitError::MalformedOutput("unbounded history page"));
         }
@@ -913,7 +916,7 @@ impl Runner<'_> {
                 &input,
                 false,
             )?;
-            commits(data, ids)?
+            commits(&data, ids)?
         };
         Ok(History {
             root: Some(root),
@@ -928,13 +931,11 @@ impl Runner<'_> {
         spec: GitCommandSpec,
         input: &[u8],
         diff: bool,
-    ) -> Result<&[u8], GitError> {
-        let output = checked(self.run(Some(cwd), spec, input, self.limits)?, diff)?;
+    ) -> Result<Vec<u8>, GitError> {
+        let mut output = checked(self.run(Some(cwd), spec, input, self.limits)?, diff)?;
+        let stdout = std::mem::take(&mut output.stdout);
         self.outputs.push(output);
-        self.outputs
-            .last()
-            .map(|output| output.stdout.as_slice())
-            .ok_or(GitError::MalformedOutput("missing process result"))
+        Ok(stdout)
     }
 
     fn run(

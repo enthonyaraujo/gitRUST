@@ -239,7 +239,7 @@ impl Runner<'_> {
             "--", "refs/heads/", "refs/remotes/",
         ]);
         let output = self.record(repo.repository().location(), command, &[], false)?;
-        BranchList::parse(head, output, width)
+        BranchList::parse(head, &output, width)
     }
 
     pub(super) fn stashes(
@@ -288,7 +288,7 @@ impl Runner<'_> {
             &[],
             false,
         )?;
-        let mut counts = strip_line_end(output)?.split(|byte| *byte == b'\t');
+        let mut counts = strip_line_end(&output)?.split(|byte| *byte == b'\t');
         let (Some(ahead), Some(behind), None) = (counts.next(), counts.next(), counts.next())
         else {
             return Err(GitError::MalformedOutput("branch comparison"));
