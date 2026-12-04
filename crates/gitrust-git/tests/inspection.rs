@@ -1609,6 +1609,74 @@ mod writes {
     }
 
     #[test]
+    fn stages_and_commits_with_a_split_index() {
+        let fixture = Fixture::new(&[]);
+        fixture.write("tracked", b"base\n");
+        fixture.commit("base");
+        fixture.git(["config", "core.splitIndex", "true"]);
+        fixture.git(["update-index", "--split-index"]);
+        assert_ne!(fixture.git(["rev-parse", "--shared-index-path"]).stdout, []);
+        let engine = engine(EngineOptions::default());
+        let repo = trust(&engine, fixture.path());
+        fixture.write("tracked", b"updated\n");
+        write(
+            &engine,
+            &repo,
+            MutationAction::Stage(vec![key(ChangeSide::Unstaged, "tracked")]),
+        )
+        .expect("stage from split index");
+        fixture.git(["update-index", "--split-index"]);
+        write(
+            &engine,
+            &repo,
+            MutationAction::Commit(CommitDraft {
+                title: "Update split index fixture".into(),
+                author: author(),
+                ..CommitDraft::default()
+            }),
+        )
+        .expect("commit from split index");
+        assert_eq!(fixture.git(["show", "HEAD:tracked"]).stdout, b"updated\n");
+        assert_eq!(fixture.git(["config", "core.splitIndex"]).stdout, b"true\n");
+    }
+
+    #[test]
+    fn stages_with_an_index_larger_than_sixty_four_mib() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let fixture = Fixture::new(&[]);
+        fixture.write("tracked", b"base\n");
+        fixture.commit("base");
+        let index_path = fixture.path().join(".git/index");
+        let mut index = fs::OpenOptions::new()
+            .write(true)
+            .open(index_path)
+            .expect("index");
+        // Append an optional extension to a valid SHA-1 index using Git's zero checksum form.
+        let bytes = 64_u32 * 1024 * 1024;
+        index.seek(SeekFrom::End(-20)).expect("checksum offset");
+        index.write_all(b"TEST").expect("extension signature");
+        index
+            .write_all(&bytes.to_be_bytes())
+            .expect("extension size");
+        index
+            .seek(SeekFrom::Current(i64::from(bytes)))
+            .expect("extension content");
+        index.write_all(&[0; 20]).expect("skip checksum marker");
+        assert!(index.metadata().expect("index size").len() > u64::from(bytes));
+        drop(index);
+        let engine = engine(EngineOptions::default());
+        let repo = trust(&engine, fixture.path());
+        fixture.write("tracked", b"updated\n");
+        write(
+            &engine,
+            &repo,
+            MutationAction::Stage(vec![key(ChangeSide::Unstaged, "tracked")]),
+        )
+        .expect("stage with large index");
+        assert_eq!(fixture.git(["show", ":tracked"]).stdout, b"updated\n");
+    }
+
+    #[test]
     fn projects_split_rows_only_when_requested() {
         use gitrust_core::changes::PatchRow;
         let fixture = Fixture::new(&[]);

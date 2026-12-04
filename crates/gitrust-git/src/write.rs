@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -21,7 +21,7 @@ use super::{
     strip_line_end,
 };
 
-const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_INDEX_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_KEYS: usize = 4096;
 const MAX_REVIEW_BYTES: usize = 16 * 1024 * 1024;
 
@@ -186,17 +186,23 @@ impl Runner<'_> {
             &[],
             self.limits,
         )?;
-        if !checked(shared, false)?.stdout.is_empty() {
-            return Err(GitError::UnsupportedRepositoryFeature(
-                "split index mutations",
-            ));
-        }
+        let split_index = !checked(shared, false)?.stdout.is_empty();
         let actual = self.worktree_status(repo, width, false)?;
         if actual != *mutation.expected {
             return Err(GitError::StaleSnapshot);
         }
         let rows = change_rows(&actual)?;
         let head = self.head(repo, width)?;
+        if split_index {
+            // Expand the private copy before writing. Git can keep using its configured
+            // split-index policy when external clients next update the published index.
+            self.run_index(
+                cwd,
+                &edit,
+                GitCommandSpec::new(Builtin::UpdateIndex).arg("--no-split-index"),
+                &[],
+            )?;
+        }
         match &mutation.action {
             MutationAction::Navigate(_) => {
                 return Err(GitError::InvalidArgument("mutation dispatch"));
@@ -301,7 +307,7 @@ impl Runner<'_> {
                 input,
                 self.limits,
                 process::Policy::Index(&edit.scratch, &[], process::SigningEnv::None),
-                &[],
+                &["-c".into(), "core.splitIndex=false".into()],
             )?,
             false,
         )
@@ -1102,7 +1108,7 @@ struct IndexEdit {
     index: PathBuf,
     lock: PathBuf,
     own: Option<File>,
-    published: bool,
+    locked: bool,
 }
 
 impl IndexEdit {
@@ -1135,22 +1141,18 @@ impl IndexEdit {
             index,
             lock,
             own: Some(file),
-            published: false,
+            locked: true,
         };
         match fs::symlink_metadata(&edit.index) {
-            Ok(meta) if meta.is_file() && meta.len() <= MAX_INDEX_BYTES => {
-                let mut input = File::open(&edit.index)
-                    .map_err(GitError::io)?
-                    .take(MAX_INDEX_BYTES + 1);
+            Ok(meta) if meta.is_file() && !crate::repository::is_link(&meta) => {
+                let mut input = open_index(&edit.index, false)?.take(MAX_INDEX_BYTES + 1);
                 let mut output = File::create_new(&edit.scratch).map_err(GitError::io)?;
                 if io::copy(&mut input, &mut output).map_err(GitError::io)? > MAX_INDEX_BYTES {
                     return Err(GitError::ParsedLimitExceeded("index bytes"));
                 }
             }
             Ok(_) => {
-                return Err(GitError::UnsupportedRepositoryFeature(
-                    "oversized or redirected index",
-                ));
+                return Err(GitError::UnsupportedRepositoryFeature("redirected index"));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(GitError::io(error)),
@@ -1159,18 +1161,15 @@ impl IndexEdit {
     }
 
     fn publish(&mut self) -> Result<(), GitError> {
-        let mut own = self.own.take().ok_or(GitError::RepositoryLocked)?;
-        let mut input = File::open(&self.scratch)
-            .map_err(GitError::io)?
-            .take(MAX_INDEX_BYTES + 1);
-        if io::copy(&mut input, &mut own).map_err(GitError::io)? > MAX_INDEX_BYTES {
-            return Err(GitError::ParsedLimitExceeded("index bytes"));
-        }
-        own.flush().map_err(GitError::io)?;
-        own.sync_all().map_err(GitError::io)?;
-        drop(own);
+        let scratch = open_index(&self.scratch, true)?;
+        scratch.sync_all().map_err(GitError::io)?;
+        drop(scratch);
+        // The scratch file is on the same filesystem. Replace the lock's
+        // contents by rename, then publish and release the lock atomically.
+        drop(self.own.take());
+        fs::rename(&self.scratch, &self.lock).map_err(GitError::io)?;
         fs::rename(&self.lock, &self.index).map_err(GitError::io)?;
-        self.published = true;
+        self.locked = false;
         Ok(())
     }
 }
@@ -1178,10 +1177,43 @@ impl IndexEdit {
 impl Drop for IndexEdit {
     fn drop(&mut self) {
         drop(self.own.take());
-        if !self.published {
+        if self.locked {
             let _ = fs::remove_file(&self.lock);
         }
     }
+}
+
+fn open_index(path: &Path, writable: bool) -> Result<File, GitError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        let access = if writable {
+            OFlags::RDWR
+        } else {
+            OFlags::RDONLY
+        };
+        open(
+            path,
+            access | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|error| GitError::io(error.into()))?
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let file = OpenOptions::new()
+        .read(true)
+        .write(writable)
+        .open(path)
+        .map_err(GitError::io)?;
+    let meta = file.metadata().map_err(GitError::io)?;
+    if !meta.is_file() || crate::repository::is_link(&meta) {
+        return Err(GitError::security("redirected index"));
+    }
+    if meta.len() > MAX_INDEX_BYTES {
+        return Err(GitError::ParsedLimitExceeded("index bytes"));
+    }
+    Ok(file)
 }
 
 pub(super) fn commit_message(draft: &CommitDraft) -> Result<Vec<u8>, GitError> {
