@@ -284,7 +284,7 @@ impl Runner<'_> {
                 spec,
                 input,
                 self.limits,
-                process::Policy::Index(&edit.scratch, &[]),
+                process::Policy::Index(&edit.scratch, &[], process::SigningEnv::None),
                 &[],
             )?,
             false,
@@ -437,16 +437,26 @@ impl Runner<'_> {
             false,
         )?;
         let mut author = CommitAuthor::default();
+        let mut gpg_sign = false;
+        let mut gpg_format = None::<String>;
+        let mut signing_key = None::<String>;
         for record in records(&raw.stdout)? {
             if let Some(name) = record.strip_prefix(b"user.name\n") {
                 author.name = String::from_utf8_lossy(name).into_owned();
-            }
-            if let Some(email) = record.strip_prefix(b"user.email\n") {
+            } else if let Some(email) = record.strip_prefix(b"user.email\n") {
                 author.email = String::from_utf8_lossy(email).into_owned();
+            } else if let Some(value) = record.strip_prefix(b"commit.gpgsign\n") {
+                gpg_sign = value.eq_ignore_ascii_case(b"true");
+            } else if let Some(value) = record.strip_prefix(b"gpg.format\n") {
+                gpg_format = Some(String::from_utf8_lossy(value).trim().to_ascii_lowercase());
+            } else if let Some(value) = record.strip_prefix(b"user.signingkey\n") {
+                signing_key = Some(String::from_utf8_lossy(value).trim().to_owned());
             }
         }
+        let signing = default_signing(gpg_sign, gpg_format.as_deref(), signing_key.as_deref());
         let mut draft = CommitDraft {
             author,
+            signing,
             amend,
             ..CommitDraft::default()
         };
@@ -557,11 +567,8 @@ impl Runner<'_> {
         for parent in &parents {
             spec = spec.args(["-p", parent.as_str()]);
         }
-        let policy = if matches!(draft.signing, CommitSigning::OpenPgp(_)) {
-            process::Policy::OpenPgp(&edit.scratch, &identity)
-        } else {
-            process::Policy::Index(&edit.scratch, &identity)
-        };
+        let policy =
+            process::Policy::Index(&edit.scratch, &identity, signing_env_for(&draft.signing));
         let output = self.run_policy(Some(cwd), spec, &message, self.limits, policy, &options)?;
         if !output.status.success() && !matches!(draft.signing, CommitSigning::None) {
             return Err(GitError::SigningFailed);
@@ -586,7 +593,7 @@ impl Runner<'_> {
                 spec,
                 &[],
                 self.limits,
-                process::Policy::Index(&edit.scratch, &identity),
+                process::Policy::Index(&edit.scratch, &identity, process::SigningEnv::None),
                 &[],
             )?,
             false,
@@ -1222,19 +1229,66 @@ pub(super) fn identity(
     Ok(env)
 }
 
+pub(super) const fn signing_env_for(signing: &CommitSigning) -> process::SigningEnv {
+    match signing {
+        CommitSigning::None => process::SigningEnv::None,
+        CommitSigning::OpenPgp(_) => process::SigningEnv::OpenPgp,
+        CommitSigning::Ssh(_) => process::SigningEnv::Ssh,
+    }
+}
+
+fn default_signing(enabled: bool, format: Option<&str>, key: Option<&str>) -> CommitSigning {
+    if !enabled {
+        return CommitSigning::None;
+    }
+    let Some(key) = key.filter(|value| !value.is_empty() && !value.as_bytes().contains(&0)) else {
+        return CommitSigning::None;
+    };
+    match format {
+        Some("ssh") => {
+            let resolved = resolve_home_path(key);
+            if resolved.is_absolute() {
+                CommitSigning::Ssh(resolved)
+            } else {
+                CommitSigning::None
+            }
+        }
+        None | Some("openpgp")
+            if matches!(key.len(), 16 | 40 | 64)
+                && key.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            CommitSigning::OpenPgp(key.to_owned())
+        }
+        _ => CommitSigning::None,
+    }
+}
+
+fn resolve_home_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").filter(|dir| Path::new(dir).is_absolute())
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
+
 pub(super) fn signing_options(
     signing: &CommitSigning,
 ) -> Result<(OsString, Vec<OsString>), GitError> {
-    let (format, program_key, program, key) = match signing {
+    let (format, program_key, names, key): (&str, &str, &[&str], OsString) = match signing {
         CommitSigning::None => return Ok(("--no-gpg-sign".into(), Vec::new())),
         CommitSigning::OpenPgp(fingerprint)
-            if matches!(fingerprint.len(), 40 | 64)
+            if matches!(fingerprint.len(), 16 | 40 | 64)
                 && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) =>
         {
             (
                 "openpgp",
                 "gpg.openpgp.program",
-                "/usr/bin/gpg",
+                if cfg!(windows) {
+                    &["gpg.exe"]
+                } else {
+                    &["gpg", "gpg2"]
+                },
                 OsString::from(fingerprint),
             )
         }
@@ -1244,43 +1298,239 @@ pub(super) fn signing_options(
             (
                 "ssh",
                 "gpg.ssh.program",
-                "/usr/bin/ssh-keygen",
+                if cfg!(windows) {
+                    &["ssh-keygen.exe"]
+                } else {
+                    &["ssh-keygen"]
+                },
                 path.as_os_str().to_owned(),
             )
         }
         _ => return Err(GitError::SigningFailed),
     };
-    if !trusted_signer(Path::new(program)) {
-        return Err(GitError::SigningFailed);
-    }
+    let program = discover_trusted_signer(names).ok_or(GitError::SigningFailed)?;
     let mut flag = OsString::from("--gpg-sign=");
     flag.push(key);
+    let mut program_cfg = OsString::from(format!("{program_key}="));
+    program_cfg.push(program.as_os_str());
     Ok((
         flag,
         vec![
             "-c".into(),
             format!("gpg.format={format}").into(),
             "-c".into(),
-            format!("{program_key}={program}").into(),
+            program_cfg,
         ],
     ))
 }
 
-fn trusted_signer(path: &Path) -> bool {
+fn discover_trusted_signer(names: &[&str]) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH");
+    discover_trusted_signer_in(names, path_env.as_deref(), platform_signer_fallbacks())
+}
+
+fn discover_trusted_signer_in(
+    names: &[&str],
+    path_env: Option<&std::ffi::OsStr>,
+    fallbacks: Vec<PathBuf>,
+) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(raw) = path_env {
+        for dir in std::env::split_paths(raw) {
+            if dir.is_absolute() && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    for dir in fallbacks {
+        if dir.is_absolute() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    for dir in dirs {
+        if !trusted_signer_dir(&dir) {
+            continue;
+        }
+        for name in names {
+            let candidate = dir.join(name);
+            if let Some(resolved) = trusted_signer(&candidate) {
+                return Some(resolved);
+            }
+        }
+    }
+    None
+}
+
+fn platform_signer_fallbacks() -> Vec<PathBuf> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        let Ok(resolved) = fs::canonicalize(path) else {
+        vec![
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+        ]
+    }
+    #[cfg(windows)]
+    {
+        let mut dirs = Vec::new();
+        if let Some(root) = std::env::var_os("SystemRoot").filter(|v| Path::new(v).is_absolute()) {
+            dirs.push(PathBuf::from(root).join("System32").join("OpenSSH"));
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles").filter(|v| Path::new(v).is_absolute()) {
+            dirs.push(PathBuf::from(pf).join("GnuPG").join("bin"));
+            dirs.push(PathBuf::from(pf).join("Git").join("usr").join("bin"));
+        }
+        dirs
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Vec::new()
+    }
+}
+
+fn trusted_signer_dir(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if !dir.is_absolute() {
+            return false;
+        }
+        let Ok(resolved) = fs::canonicalize(dir) else {
             return false;
         };
-        resolved.is_file()
-            && resolved.ancestors().all(|entry| {
-                fs::metadata(entry).is_ok_and(|meta| meta.uid() == 0 && meta.mode() & 0o022 == 0)
-            })
+        resolved.is_dir()
+            && resolved
+                .ancestors()
+                .all(|entry| fs::metadata(entry).is_ok_and(|meta| meta.mode() & 0o002 == 0))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        dir.is_absolute() && fs::metadata(dir).is_ok_and(|meta| meta.is_dir())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+fn trusted_signer(path: &Path) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let resolved = fs::canonicalize(path).ok()?;
+        let meta = fs::metadata(&resolved).ok()?;
+        if !meta.is_file() || meta.mode() & 0o111 == 0 || meta.mode() & 0o002 != 0 {
+            return None;
+        }
+        if !resolved
+            .ancestors()
+            .all(|entry| fs::metadata(entry).is_ok_and(|m| m.mode() & 0o002 == 0))
+        {
+            return None;
+        }
+        Some(resolved)
+    }
+    #[cfg(windows)]
+    {
+        let resolved = fs::canonicalize(path).ok()?;
+        (resolved.is_absolute() && resolved.is_file()).then_some(resolved)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
-        false
+        None
+    }
+}
+
+#[cfg(test)]
+mod signer_tests {
+    #![allow(clippy::expect_used)]
+
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn signer_discovery_accepts_non_root_safe_dir_and_rejects_world_writable_or_relative() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Create a non-root user-owned safe directory (0o700) inside a safe parent.
+        let safe_root = tempfile::Builder::new()
+            .prefix("gitrust-signer-safe-")
+            .tempdir_in(std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into()))
+            .expect("safe root");
+        // Verify if safe_root itself has a world-writable ancestor (like /tmp); if HOME is usable it won't.
+        let safe_dir = safe_root.path().join("bin");
+        fs::create_dir(&safe_dir).expect("safe bin");
+        fs::set_permissions(&safe_dir, fs::Permissions::from_mode(0o755)).expect("chmod bin");
+        let bin = safe_dir.join("fake-signer");
+        fs::write(&bin, b"#!/bin/sh\n").expect("write fake signer");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod fake signer");
+
+        if trusted_signer_dir(&safe_dir) {
+            let found = discover_trusted_signer_in(
+                &["fake-signer"],
+                Some(safe_dir.as_os_str()),
+                Vec::new(),
+            );
+            assert_eq!(found, Some(fs::canonicalize(&bin).expect("canonical")));
+        }
+
+        // World-writable directory (0o777) MUST be rejected.
+        let writable_dir = safe_root.path().join("world-writable");
+        fs::create_dir(&writable_dir).expect("writable dir");
+        fs::set_permissions(&writable_dir, fs::Permissions::from_mode(0o777)).expect("chmod 0777");
+        let bad_bin = writable_dir.join("fake-signer");
+        fs::write(&bad_bin, b"#!/bin/sh\n").expect("write bad signer");
+        fs::set_permissions(&bad_bin, fs::Permissions::from_mode(0o755)).expect("chmod bad");
+        assert!(
+            discover_trusted_signer_in(
+                &["fake-signer"],
+                Some(writable_dir.as_os_str()),
+                Vec::new(),
+            )
+            .is_none(),
+            "world-writable directory must be rejected"
+        );
+
+        // Relative PATH entry MUST be rejected.
+        assert!(
+            discover_trusted_signer_in(
+                &["fake-signer"],
+                Some(std::ffi::OsStr::new(".")),
+                Vec::new()
+            )
+            .is_none(),
+            "relative PATH entry must be rejected"
+        );
+    }
+
+    #[test]
+    fn default_signing_reads_only_valid_local_gpg_and_ssh_defaults() {
+        assert_eq!(
+            default_signing(false, Some("ssh"), Some("/key")),
+            CommitSigning::None
+        );
+        assert_eq!(
+            default_signing(true, Some("ssh"), Some("/home/user/.ssh/id_ed25519.pub")),
+            CommitSigning::Ssh(PathBuf::from("/home/user/.ssh/id_ed25519.pub"))
+        );
+        assert_eq!(
+            default_signing(true, Some("ssh"), Some("relative/key")),
+            CommitSigning::None
+        );
+        let fp = "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678";
+        assert_eq!(
+            default_signing(true, Some("openpgp"), Some(fp)),
+            CommitSigning::OpenPgp(fp.to_owned())
+        );
+        assert_eq!(
+            default_signing(true, None, Some("0123456789ABCDEF")),
+            CommitSigning::OpenPgp("0123456789ABCDEF".to_owned())
+        );
+        assert_eq!(
+            default_signing(true, Some("openpgp"), Some("not-hex!")),
+            CommitSigning::None
+        );
     }
 }

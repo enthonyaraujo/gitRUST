@@ -1241,7 +1241,7 @@ impl Runner<'_> {
             command,
             &[],
             self.limits,
-            process::Policy::Author(&identity, false),
+            process::Policy::Author(&identity, process::SigningEnv::None),
             &[
                 "-c".into(),
                 "core.editor=true".into(),

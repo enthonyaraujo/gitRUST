@@ -588,7 +588,7 @@ impl Runner<'_> {
             command,
             &[],
             self.limits,
-            process::Policy::Author(&identity, false),
+            process::Policy::Author(&identity, process::SigningEnv::None),
             &[
                 // No caller pathspecs are accepted here. Git's stash cleanup builds
                 // its own literal pathspecs for the untracked files it archived.
@@ -766,7 +766,7 @@ impl Runner<'_> {
             spec,
             &[],
             self.limits,
-            process::Policy::Author(&identity, false),
+            process::Policy::Author(&identity, process::SigningEnv::None),
             &[
                 "-c".into(),
                 "rerere.enabled=false".into(),
@@ -824,10 +824,7 @@ impl Runner<'_> {
             command,
             &write::commit_message(draft)?,
             self.limits,
-            process::Policy::Author(
-                &identity,
-                matches!(draft.signing, CommitSigning::OpenPgp(_)),
-            ),
+            process::Policy::Author(&identity, write::signing_env_for(&draft.signing)),
             &options,
         )?;
         if !output.status.success() && !matches!(draft.signing, CommitSigning::None) {
@@ -866,7 +863,7 @@ impl Runner<'_> {
             GitCommandSpec::new(builtin).arg(flag),
             &[],
             self.limits,
-            process::Policy::Author(&identity, false),
+            process::Policy::Author(&identity, process::SigningEnv::None),
             &[
                 "-c".into(),
                 "core.editor=true".into(),

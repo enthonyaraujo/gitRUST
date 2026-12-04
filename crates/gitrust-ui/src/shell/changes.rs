@@ -284,6 +284,19 @@ impl ChangesUi {
             if self.draft.author.email.is_empty() {
                 self.draft.author.email.clone_from(&draft.author.email);
             }
+            if self.signed == Signing::None {
+                match &draft.signing {
+                    CommitSigning::None => {}
+                    CommitSigning::OpenPgp(fingerprint) => {
+                        self.signed = Signing::OpenPgp;
+                        self.key.clone_from(fingerprint);
+                    }
+                    CommitSigning::Ssh(path) => {
+                        self.signed = Signing::Ssh;
+                        self.key = path.to_string_lossy().into_owned();
+                    }
+                }
+            }
         }
         if let Some(restored) = &view.restored_message
             && self

@@ -2455,6 +2455,63 @@ mod writes {
             after.entries
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_ssh_signing_config_prefills_commit_draft_and_signs_cleanly() {
+        let Some(signer) = ["/usr/bin/ssh-keygen", "/usr/local/bin/ssh-keygen"]
+            .into_iter()
+            .map(Path::new)
+            .find(|path| path.is_file())
+        else {
+            return;
+        };
+        let f = Fixture::new(&[]);
+        let keys = tempfile::tempdir().expect("test keys");
+        let key_path = keys.path().join("auto_signing_key");
+        assert!(
+            Command::new(signer)
+                .env_clear()
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(&key_path)
+                .status()
+                .expect("generate disposable ssh key")
+                .success()
+        );
+        f.git(["config", "--local", "commit.gpgsign", "true"]);
+        f.git(["config", "--local", "gpg.format", "ssh"]);
+        let key_str = key_path.to_str().expect("utf8 tempdir path");
+        f.git(["config", "--local", "user.signingkey", key_str]);
+
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+        let TaskValue::CommitDraft(mut draft, _) = submit(
+            &e,
+            Request::Inspect(r.clone(), Inspection::CommitDraft { amend: false }),
+        )
+        .result
+        .expect("inspect commit draft with local ssh signing") else {
+            panic!("expected commit draft");
+        };
+        assert_eq!(draft.signing, CommitSigning::Ssh(key_path));
+
+        f.write("signed.txt", b"signed via prefilled draft\n");
+        write(
+            &e,
+            &r,
+            MutationAction::Stage(vec![key(ChangeSide::Untracked, "signed.txt")]),
+        )
+        .expect("stage signed.txt");
+        draft.title = "Prefilled SSH signed commit".into();
+        draft.author = author();
+        write(&e, &r, MutationAction::Commit(draft)).expect("commit with prefilled ssh draft");
+        let raw_commit = f.git(["cat-file", "commit", "HEAD"]);
+        assert!(
+            String::from_utf8_lossy(&raw_commit.stdout)
+                .contains("gpgsig -----BEGIN SSH SIGNATURE-----"),
+            "commit should carry an SSH signature"
+        );
+    }
 }
 
 #[path = "support/navigation.rs"]
