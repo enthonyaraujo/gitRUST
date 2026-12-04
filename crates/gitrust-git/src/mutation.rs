@@ -89,9 +89,8 @@ impl ChangePatch {
             .max()
             .unwrap_or(0);
         let mut unified: Vec<_> = (0..metadata.len()).map(PatchRow::Metadata).collect();
-        let mut split = unified.clone();
         for (index, hunk) in hunks.iter().enumerate() {
-            project_hunk(index, &hunk.lines, &mut unified, &mut split);
+            project_hunk(index, &hunk.lines, &mut unified);
         }
         let metadata = metadata.into_iter().map(str::to_owned).collect();
         ChangePreview {
@@ -99,7 +98,7 @@ impl ChangePatch {
             text,
             metadata,
             unified,
-            split,
+            split: std::sync::OnceLock::new(),
             columns,
             binary: self.file.as_ref().is_some_and(|file| file.binary),
             partial: self.partial_file().is_some(),
@@ -264,25 +263,17 @@ fn columns(text: &str) -> usize {
     })
 }
 
-fn project_hunk(
-    index: usize,
-    lines: &[PatchLine],
-    unified: &mut Vec<PatchRow>,
-    split: &mut Vec<PatchRow>,
-) {
+fn project_hunk(index: usize, lines: &[PatchLine], unified: &mut Vec<PatchRow>) {
     unified.push(PatchRow::Hunk(index));
-    split.push(PatchRow::Hunk(index));
     let mut first = 0;
     while first < lines.len() {
         let line = &lines[first];
         if line.old.is_some() && line.new.is_some() {
             let row = PatchRow::Lines(index, [Some(first); 2]);
             unified.push(row);
-            split.push(row);
             if !line.newline {
                 let row = PatchRow::NoNewline([true, true]);
                 unified.push(row);
-                split.push(row);
             }
             first += 1;
             continue;
@@ -301,15 +292,6 @@ fn project_hunk(
                 old.push(position);
             } else {
                 new.push(position);
-            }
-        }
-        for offset in 0..old.len().max(new.len()) {
-            let pair = [old.get(offset).copied(), new.get(offset).copied()];
-            split.push(PatchRow::Lines(index, pair));
-            let marker =
-                pair.map(|position| position.is_some_and(|position| !lines[position].newline));
-            if marker.into_iter().any(|missing| missing) {
-                split.push(PatchRow::NoNewline(marker));
             }
         }
         // Preserve Git's order in unified mode and associate each line with

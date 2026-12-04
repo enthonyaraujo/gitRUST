@@ -120,7 +120,16 @@ pub enum Inspection {
     /// Commit metadata and changed files relative to a selected parent.
     CommitDetails(ObjectId, Option<ObjectId>),
     /// Textual patch for one listed file of a commit.
-    CommitPatch(ObjectId, Option<ObjectId>, RepoPath),
+    CommitPatch {
+        /// Commit to inspect.
+        id: ObjectId,
+        /// Selected parent, or the default comparison.
+        parent: Option<ObjectId>,
+        /// Path from the selected comparison's file list.
+        path: RepoPath,
+        /// Source path from the same comparison, for a rename or copy.
+        previous_path: Option<RepoPath>,
+    },
     /// Local reference and merge state.
     Navigation,
     /// Refresh navigation and remote state together.

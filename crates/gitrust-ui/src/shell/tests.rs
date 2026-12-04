@@ -1489,7 +1489,7 @@ fn discard_dialog_uses_trash_by_default_and_offers_permanent_fallback_only_after
         hunks: Vec::new(),
         metadata: Vec::new(),
         unified: Vec::new(),
-        split: Vec::new(),
+        split: std::sync::OnceLock::new(),
         columns: 10,
         partial: false,
     };
@@ -1807,7 +1807,7 @@ fn guided_conflict_bar_displays_marker_counts_and_dispatches_ours_theirs_and_edi
                 hunks: Vec::new(),
                 metadata: Vec::new(),
                 unified: Vec::new(),
-                split: Vec::new(),
+                split: std::sync::OnceLock::new(),
                 columns: 20,
                 partial: false,
             })),

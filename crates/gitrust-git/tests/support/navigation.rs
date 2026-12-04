@@ -277,11 +277,60 @@ fn root_comparison_and_unborn_history_are_supported() {
     let TaskValue::Change(patch) = inspect(
         &service,
         &repo,
-        Inspection::CommitPatch(root, None, RepoPath::new("example".into()).expect("path")),
+        Inspection::CommitPatch {
+            id: root,
+            parent: None,
+            path: RepoPath::new("example".into()).expect("path"),
+            previous_path: None,
+        },
     ) else {
         panic!("expected patch");
     };
     assert!(patch.display().text.contains("+two"));
+}
+
+#[test]
+fn commit_patch_reuses_the_selected_rename_source() {
+    let fixture = Fixture::new(&[]);
+    fixture.write("original.txt", "one\ntwo\n");
+    let parent = fixture.commit("base");
+    fixture.git(["mv", "original.txt", "renamed.txt"]);
+    let id = fixture.commit("rename");
+    let service = engine(EngineOptions::default());
+    let repo = trust(&service, fixture.path());
+    let TaskValue::CommitDetails(mut details) = inspect(
+        &service,
+        &repo,
+        Inspection::CommitDetails(id.clone(), Some(parent.clone())),
+    ) else {
+        panic!("expected details");
+    };
+    let file = details.files.pop().expect("file");
+    assert_eq!(file.previous.as_deref(), Some(Path::new("original.txt")));
+    let report = submit(
+        &service,
+        Request::Inspect(
+            repo,
+            Inspection::CommitPatch {
+                id,
+                parent: Some(parent),
+                path: RepoPath::new(file.path).expect("path"),
+                previous_path: file
+                    .previous
+                    .map(|path| RepoPath::new(path).expect("previous path")),
+            },
+        ),
+    );
+    assert_eq!(report.processes.len(), 1);
+    let TaskValue::Change(patch) = report.result.expect("rename patch") else {
+        panic!("expected patch");
+    };
+    assert!(
+        patch
+            .display()
+            .text
+            .contains("rename from original.txt\nrename to renamed.txt")
+    );
 }
 
 #[test]

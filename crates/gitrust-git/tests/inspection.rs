@@ -1609,6 +1609,32 @@ mod writes {
     }
 
     #[test]
+    fn projects_split_rows_only_when_requested() {
+        use gitrust_core::changes::PatchRow;
+        let fixture = Fixture::new(&[]);
+        fixture.write("tracked", b"original");
+        fixture.commit("base");
+        let engine = engine(EngineOptions::default());
+        let repo = trust(&engine, fixture.path());
+        fixture.write("tracked", b"replacement\nextra");
+        let display = preview(&engine, &repo, key(ChangeSide::Unstaged, "tracked")).display();
+        assert!(display.split.get().is_none());
+        let before = display.clone();
+        assert_eq!(
+            display.split_rows(),
+            &[
+                PatchRow::Hunk(0),
+                PatchRow::Lines(0, [Some(0), Some(1)]),
+                PatchRow::NoNewline([true, false]),
+                PatchRow::Lines(0, [None, Some(2)]),
+                PatchRow::NoNewline([false, true]),
+            ]
+        );
+        assert!(display.split.get().is_some());
+        assert_eq!(display, before);
+    }
+
+    #[test]
     fn rejects_concurrent_snapshots_and_configuration_changes() {
         let f = Fixture::new(&[]);
         let e = engine(EngineOptions::default());

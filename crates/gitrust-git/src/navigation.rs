@@ -1236,55 +1236,27 @@ impl Runner<'_> {
     }
 
     pub(super) fn commit_patch(
-        &self,
+        &mut self,
         cwd: &Path,
         id: &ObjectId,
         parent: Option<&ObjectId>,
         path: &RepoPath,
+        previous_path: Option<&RepoPath>,
         width: usize,
     ) -> Result<ChangePatch, GitError> {
         let (commit, _, base) = self.comparison(cwd, id, parent, width)?;
-        let mut previous = None;
-        let spec = GitCommandSpec::new(Builtin::Diff).args([
-            "--name-status",
-            "-z",
-            "--find-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--end-of-options",
-            base.as_str(),
-            id.as_str(),
-            "--",
-        ]);
-        let output = self.checked_local(cwd, spec)?;
-        let mut records = crate::model::records(&output.stdout)?;
-        while let Some(status) = records.next() {
-            let first = records
-                .next()
-                .ok_or(GitError::MalformedOutput("name-status"))?;
-            if matches!(status.first(), Some(b'R' | b'C')) {
-                let second = records
-                    .next()
-                    .ok_or(GitError::MalformedOutput("rename target"))?;
-                if path_from_bytes(second)? == path.as_path() {
-                    previous = Some(path_from_bytes(first)?);
-                    break;
-                }
-            }
-        }
         let mut spec = Self::patch_spec(width)
             .args(["--end-of-options", base.as_str(), commit.id.as_str(), "--"])
             .arg(git_path(path.as_path()));
-        if let Some(previous) = previous {
-            spec = spec.arg(git_path(&previous));
+        if let Some(previous) = previous_path {
+            spec = spec.arg(git_path(previous.as_path()));
         }
-        let output = checked(self.run(Some(cwd), spec, &[], self.limits)?, true)?;
-        let mut parsed = RepositoryDiff::parse(&output.stdout)?;
-        let raw = output
-            .stdout
+        let stdout = self.record(cwd, spec, &[], true)?;
+        let mut parsed = RepositoryDiff::parse(&stdout)?;
+        let raw = stdout
             .windows(2)
             .position(|window| window == [0, 0])
-            .map_or(&[][..], |boundary| &output.stdout[boundary + 2..]);
+            .map_or(&[][..], |boundary| &stdout[boundary + 2..]);
         if parsed.files.len() > 1 {
             return Err(GitError::MalformedOutput("ambiguous commit patch"));
         }

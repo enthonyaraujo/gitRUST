@@ -654,8 +654,20 @@ impl Runner<'_> {
             Inspection::CommitDetails(id, parent) => self
                 .details(location, id, parent.as_ref(), width)
                 .map(TaskValue::CommitDetails),
-            Inspection::CommitPatch(id, parent, path) => self
-                .commit_patch(location, id, parent.as_ref(), path, width)
+            Inspection::CommitPatch {
+                id,
+                parent,
+                path,
+                previous_path,
+            } => self
+                .commit_patch(
+                    location,
+                    id,
+                    parent.as_ref(),
+                    path,
+                    previous_path.as_ref(),
+                    width,
+                )
                 .map(TaskValue::Change),
         }
     }

@@ -222,7 +222,7 @@ impl<'a> Diff<'a> {
 fn patch_rows(preview: &ChangePreview, mode: DiffMode) -> &[PatchRow] {
     match mode {
         DiffMode::Unified => &preview.unified,
-        DiffMode::Split => &preview.split,
+        DiffMode::Split => preview.split_rows(),
     }
 }
 

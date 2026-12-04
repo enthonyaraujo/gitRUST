@@ -1,6 +1,9 @@
 //! UI-independent workspace intents and display data for changes and commits.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
 
 /// Which copy of a file is being inspected.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -116,7 +119,7 @@ pub enum PatchRow {
 }
 
 /// A worker-prepared preview for the selected change.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct ChangePreview {
     /// Selected file.
     pub key: ChangeKey,
@@ -130,12 +133,59 @@ pub struct ChangePreview {
     pub metadata: Vec<String>,
     /// The indexed unified projection.
     pub unified: Vec<PatchRow>,
-    /// The indexed side-by-side projection.
-    pub split: Vec<PatchRow>,
+    /// Cache populated on the first call to `split_rows`.
+    pub split: OnceLock<Vec<PatchRow>>,
     /// Maximum approximate monospaced width, in columns.
     pub columns: usize,
     /// The engine can safely apply selected hunks or lines.
     pub partial: bool,
+}
+
+impl PartialEq for ChangePreview {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.text == other.text
+            && self.binary == other.binary
+            && self.hunks == other.hunks
+            && self.metadata == other.metadata
+            && self.unified == other.unified
+            && self.columns == other.columns
+            && self.partial == other.partial
+    }
+}
+
+impl Eq for ChangePreview {}
+
+impl ChangePreview {
+    /// Build the side-by-side projection once, when the view needs it.
+    #[must_use]
+    pub fn split_rows(&self) -> &[PatchRow] {
+        self.split.get_or_init(|| {
+            let mut rows = Vec::new();
+            for &row in &self.unified {
+                match row {
+                    PatchRow::Metadata(_) | PatchRow::Hunk(_) => rows.push(row),
+                    PatchRow::Lines(hunk, [Some(primary), counterpart]) => {
+                        let lines = &self.hunks[hunk].lines;
+                        let pair = if lines[primary].old.is_some() {
+                            [Some(primary), counterpart]
+                        } else if counterpart.is_none() {
+                            [None, Some(primary)]
+                        } else {
+                            continue;
+                        };
+                        rows.push(PatchRow::Lines(hunk, pair));
+                        let marker = pair.map(|index| index.is_some_and(|i| !lines[i].newline));
+                        if marker.into_iter().any(|missing| missing) {
+                            rows.push(PatchRow::NoNewline(marker));
+                        }
+                    }
+                    PatchRow::Lines(_, [None, _]) | PatchRow::NoNewline(_) => {}
+                }
+            }
+            rows
+        })
+    }
 }
 
 /// Explicit author information. It is scoped to a commit request.

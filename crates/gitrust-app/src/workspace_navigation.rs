@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use gitrust_core::{
     navigation::{
@@ -147,10 +147,8 @@ impl Coordinator {
             }
             NavigationCommand::Patch(id, parent, path) => {
                 view.patch = None;
-                pair(&id, parent.as_deref()).and_then(|(id, parent)| {
-                    RepoPath::new(path)
-                        .map(|path| (Inspection::CommitPatch(id, parent, path), Read::Patch))
-                })
+                patch_inspection(view.details.as_deref(), &id, parent.as_deref(), path)
+                    .map(|inspection| (inspection, Read::Patch))
             }
             write => {
                 self.navigate_write(trust, write);
@@ -468,6 +466,25 @@ fn reset_history(view: &mut gitrust_core::navigation::NavigationView, state: &mu
     view.details = None;
     view.patch = None;
     state.lanes.clear();
+}
+
+fn patch_inspection(
+    details: Option<&Details>,
+    id: &str,
+    parent: Option<&str>,
+    path: PathBuf,
+) -> Result<Inspection, GitError> {
+    let file = details
+        .filter(|details| details.revision.id == id && details.parent.as_deref() == parent)
+        .and_then(|details| details.files.iter().find(|file| file.path == path))
+        .ok_or(GitError::StaleSnapshot)?;
+    let (id, parent) = pair(id, parent)?;
+    Ok(Inspection::CommitPatch {
+        id,
+        parent,
+        path: RepoPath::new(path)?,
+        previous_path: file.previous.clone().map(RepoPath::new).transpose()?,
+    })
 }
 
 fn pair(id: &str, parent: Option<&str>) -> Result<(ObjectId, Option<ObjectId>), GitError> {
