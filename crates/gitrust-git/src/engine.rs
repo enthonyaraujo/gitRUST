@@ -707,6 +707,22 @@ impl Runner<'_> {
 
     #[cfg(target_os = "linux")]
     fn prepare_read(&self, trusted: &TrustedRepository) -> Result<PreparedRepository, GitError> {
+        // Git maintenance may finish updating metadata just after a command
+        // exits. Retry validation from the start only on a transient snapshot.
+        for _ in 0..2 {
+            match self.prepare_read_once(trusted) {
+                Err(GitError::StaleSnapshot) => self.control.check()?,
+                result => return result,
+            }
+        }
+        self.prepare_read_once(trusted)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_read_once(
+        &self,
+        trusted: &TrustedRepository,
+    ) -> Result<PreparedRepository, GitError> {
         use crate::repository::cache::{CachedRead, ConfigStamp, MetadataWatch};
 
         let repo = trusted.repository();
