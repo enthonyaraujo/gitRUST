@@ -10,15 +10,15 @@
 ## 1. Functional Completeness (Zero Open P0 / P1 Items)
 
 - [ ] **All 20 P0 blockers closed (`P0-01`..`P0-20`):**
-  - [ ] `P0-01`: Rebase and `Pull(Rebase)` succeed in repositories containing ignored files (`target/`, `node_modules/`, etc.).
-  - [ ] `P0-02`: `.git/config` allowlist safely opens real-world repositories (benign keys allowed, arbitrary execution blocked with exact key diagnostic) and fails closed to prevent corruption on unsupported features.
-  - [ ] `P0-03`: Complete Stash lifecycle (`push` with custom message, `list`/diff, `apply`, `pop`, confirmed `drop`).
-  - [ ] `P0-04`: `Undo Last Commit` (`reset --soft HEAD~1`, root-commit safe, OID CAS, message restored).
-  - [ ] `P0-05`: Safe Discard to OS Trash (with explicit permanent fallback), Windows untracked discard, atomic worktree/index handling.
-  - [ ] `P0-06`: OID-pinned `Push --force-with-lease` + toolbar promotion for `Pull (↓ N)` and diverged states.
-  - [ ] `P0-07`: Guided conflict resolution (`Use Ours` / `Use Theirs` incl. modify/delete, marker counts, `Open in Editor`, progress).
-  - [ ] `P0-08`: On-disk recovery of interrupted `MERGE_HEAD`, `rebase-merge`, `CHERRY_PICK_HEAD`, `REVERT_HEAD` across restarts and external CLI runs.
-  - [ ] `P0-09`: GPG and SSH commit signing with portable binary discovery and scoped agent/pinentry environment forwarding.
+  - [x] `P0-01`: Rebase and `Pull(Rebase)` succeed in repositories containing ignored files (`target/`, `node_modules/`, etc.). *(Wave 1: `92f6862`)*
+  - [x] `P0-02`: `.git/config` allowlist safely opens real-world repositories (benign keys allowed, arbitrary execution blocked with exact key diagnostic) and fails closed to prevent corruption on unsupported features. *(Wave 1: `498f55a`)*
+  - [x] `P0-03`: Complete Stash lifecycle (`push` with custom message, `list`/diff, `apply`, `pop`, confirmed `drop`). *(Wave 1: `c92167d`)*
+  - [x] `P0-04`: `Undo Last Commit` (`reset --soft HEAD~1`, root-commit safe, OID CAS, message restored). *(Wave 1: `5ff9130`)*
+  - [x] `P0-05`: Safe Discard to OS Trash (with explicit permanent fallback), Windows untracked discard, atomic worktree/index handling. *(Wave 1: `22a8d98`)*
+  - [x] `P0-06`: OID-pinned `Push --force-with-lease` + toolbar promotion for `Pull (↓ N)` and diverged states. *(Wave 1: `955a67e`)*
+  - [x] `P0-07`: Guided conflict resolution (`Use Ours` / `Use Theirs` incl. modify/delete, marker counts, `Open in Editor`, progress). *(Wave 1: `1759fa9`)*
+  - [x] `P0-08`: On-disk recovery of interrupted `MERGE_HEAD`, `rebase-merge`, `CHERRY_PICK_HEAD`, `REVERT_HEAD` across restarts and external CLI runs. *(Wave 1: `0c24dc7`)*
+  - [x] `P0-09`: GPG and SSH commit signing with portable binary discovery and scoped agent/pinentry environment forwarding. *(Wave 1: `af99971`)*
   - [ ] `P0-10`: Persistent Git author identity (`user.name`/`user.email` global/local) and `init.defaultBranch` via safe non-executing config reader/writer.
   - [ ] `P0-11`: Multi-tab Settings + cross-platform configurable external Editors & Terminals (including `ptyxis`, `alacritty`, `kitty`, `ghostty`, VS Code, Codium, Zed, JetBrains, Flatpak, custom path/args) and accurate Clean Workspace landing.
   - [ ] `P0-12`: Native context menus (Changes, History, Diff, Repos) and `Up`/`Down`/`Home`/`End`/`Space` keyboard navigation on real lists.
@@ -29,14 +29,14 @@
   - [ ] `P0-17`: Critical performance fixes (`PERF-01`, `PERF-02`, `PERF-03`, `PERF-05`, `PERF-06`, `PERF-11`) preserving all security invariants and bringing distributed binary `<= 30 MB`.
   - [ ] `P0-18`: Linux Tier 1 branding, packaging (`.desktop`, AppStream, icons, `.deb`, `.rpm`, AppImage/Flatpak), `release.yml` (SHA-256 + SBOM + full license notices).
   - [ ] `P0-19`: All repository documentation synchronized with actual behavior and free of stale alpha/stage claims.
-  - [ ] `P0-20`: Yanked `sha2 v0.11.2` remediated (`SEC-17`) and `cargo deny --locked check` passing 4/4.
+  - [x] `P0-20`: Yanked `sha2 v0.11.2` remediated (`SEC-17`) and `cargo deny --locked check` passing 4/4. *(Wave 1: `90dd02e`)*
 - [ ] **All 24 P1 essentials closed (`P1-01`..`P1-24`):**
   - [ ] `P1-01`..`P1-12`: Cherry-pick, Revert, Tags, Force/Remote branch delete, Detached HEAD, `Stash & Switch`, Branch Compare commits/diff, `merge-tree` preview, `.gitignore` editor/menu, Create Repo templates, Diff `-w`/search/expand/Trojan Source/syntax highlight/Image Diff (2-up/Swipe/Onion/Diff), Partial discard, Commit ergonomics (50/72, History Amend, `--signoff`, `Push after commit`, `--allow-empty`), Full History search.
   - [ ] `P1-13`..`P1-20`: GitHub `/user/orgs`, Branch PR tab + CI badge, safe URLs, actionable remote error recovery + `safe.directory`, Toasts + single-instance Focus + per-file Reveal, Window/Sidebar/DiffMode persistence + repo grouping, Accessibility (`Reduce motion`, `Underline links`, `--diagnostics` gate, i18n parity), Remaining perf optimizations (`PERF-04`, `PERF-07`..`PERF-10`), Sanitized panic hook + rotating log (`<= 2 MiB`), Opt-in auto-fetch (default OFF).
   - [ ] `P1-21`: Automated test coverage gaps closed across all 6 crates.
-  - [ ] `P1-22`: Safe detection & read-only status reporting for **Git LFS** and **Submodules** (preventing corruption; full support scheduled for `v1.1`).
+  - [x] `P1-22`: Safe detection & read-only status reporting for **Git LFS** and **Submodules** (preventing corruption; full support scheduled for `v1.1`). *(Wave 1: `498f55a`)*
   - [ ] `P1-23`: Pre-commit and pre-push **oversized file warning (`>100 MiB`)**.
-  - [ ] `P1-24`: Explicit user notice when **existing local Git hooks** are skipped for security reasons.
+  - [x] `P1-24`: Explicit user notice when **existing local Git hooks** are skipped for security reasons. *(Wave 1: `498f55a`)*
 
 ---
 
@@ -63,7 +63,7 @@
   - [ ] External repository modifications (commits, checkouts, index edits, moves while app is open).
   - [ ] Concurrency & exclusive `common_dir` write locking (linked worktrees & multi-repo).
   - [ ] Symlink & hardlink rejection (`O_NOFOLLOW` across repo metadata, `.gitignore`, discard, and storage).
-  - [ ] Interrupted operations recovery (simulated restart & external CLI mid-merge/rebase/cherry-pick/revert).
+  - [x] Interrupted operations recovery (simulated restart & external CLI mid-merge/rebase/cherry-pick/revert). *(Wave 1: `0c24dc7`)*
 - [ ] Disposable GitHub account E2E verified (personal, private, and organization repositories; Device Flow + PAT; token refresh; expiration; local disconnect + remote revocation guidance).
 
 ---
