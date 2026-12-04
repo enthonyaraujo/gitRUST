@@ -107,6 +107,14 @@ cargo build --locked --workspace --release
 
 `cargo test --locked --workspace` runs real-Git integration tests in temporary repositories. Missing, invalid and older Git binaries fail the tests explicitly. The Linux MSRV job and the platform test jobs record `git --version` before running the suites. The currently published Linux, Windows and macOS images include versions above the floor. For a self-hosted runner, provision an updated native Git and prefer its installation directory in PATH before running the jobs. The test suite neither installs nor upgrades system Git. The Unix path fixture exercises tabs, newlines and literal pathspecs on Linux and macOS. Linux also exercises a non-UTF-8 filename on disk. The macOS fixture checks non-UTF-8 bytes at the parser boundary because the hosted filesystem rejects that filename. To verify the floor, prepend the absolute directory of a separately built Git 2.45.0 executable to the test process PATH and run `cargo test --locked -p gitrust-git --test inspection`. [Ubuntu runner](https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2604-Readme.md) · [Windows runner](https://github.com/actions/runner-images/blob/main/images/windows/Windows2025-VS2026-Readme.md) · [macOS runner](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md)
 
+### Local Trello access
+
+Run `python3 scripts/trello-gitrust.py` from the repository root to read the open cards in `Em andamento`, `A fazer`, and `Documentos Importantes` on the [gitRUST board](https://trello.com/b/xlfMvQY4/gitrust). The script returns the title, description, link, due date, and due date completion as JSON. Pass `--list 'A fazer'` to select one list, or repeat `--list` to select several. The script uses Python 3.10 or newer and its standard library.
+
+Use a [Trello API key and a token with the `read` scope](https://developer.atlassian.com/cloud/trello/guides/rest-api/authorization/) from an account with access to the board. Keep the JSON file outside the repository with permissions `600` on POSIX systems. It must contain `key` and `token` string fields. The script checks `$XDG_CONFIG_HOME/gitrust/trello.json` first and falls back to `$XDG_CONFIG_HOME/layout-studio/trello.json` when the first file is absent. The default configuration directory is `~/.config` when `XDG_CONFIG_HOME` is unset. Use `--config /absolute/path/to/trello.json` to select credentials explicitly.
+
+Local Codex chats running under the same OS account can reuse the file. Each teammate running the script under a different account or on another machine needs local credentials from a Trello account with access to the board. The script only sends GET requests.
+
 ## 4. Running the Desktop Application
 
 ```bash
