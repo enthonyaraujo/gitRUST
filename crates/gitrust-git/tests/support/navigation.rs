@@ -1096,3 +1096,105 @@ fn on_disk_recovery_handles_external_merge_cherry_pick_revert_and_rejects_symlin
         );
     }
 }
+
+#[test]
+fn tag_mutations_keep_byte_exact_names_and_require_the_reviewed_object() {
+    let fixture = Fixture::new(&[]);
+    fixture.write("tracked", "base");
+    let commit = fixture.commit("base");
+    let service = engine(EngineOptions::default());
+    let repo = trust(&service, fixture.path());
+
+    for (name, annotation) in [
+        ("preview", None),
+        ("release/v1", Some("Release notes\nSecond line\n".into())),
+    ] {
+        outcome(
+            run(
+                &service,
+                &repo,
+                RefMutation::CreateTag(name.into(), commit.clone(), annotation, author()),
+            ),
+            NavigationOutcome::TagsUpdated,
+        );
+    }
+    let TaskValue::Navigation(view) = inspect(&service, &repo, Inspection::Navigation) else {
+        panic!("expected navigation");
+    };
+    assert_eq!(view.tags.len(), 2);
+    assert!(
+        view.tags
+            .iter()
+            .all(|tag| tag.commit.as_ref() == Some(&commit))
+    );
+    assert_eq!(view.tags[0].name.as_bytes(), b"refs/tags/preview");
+    assert_eq!(view.tags[0].id, commit);
+    let annotated = &view.tags[1];
+    assert_eq!(annotated.name.as_bytes(), b"refs/tags/release/v1");
+    assert_ne!(annotated.id, commit);
+    let annotation = fixture
+        .git(["cat-file", "tag", annotated.id.as_str()])
+        .stdout;
+    assert!(annotation.ends_with(b"\n\nRelease notes\nSecond line\n"));
+    assert!(
+        run(
+            &service,
+            &repo,
+            RefMutation::CreateTag("preview".into(), commit.clone(), None, author())
+        )
+        .is_err()
+    );
+    assert!(matches!(
+        run(
+            &service,
+            &repo,
+            RefMutation::CreateTag("--force".into(), commit.clone(), None, author())
+        ),
+        Err(GitError::InvalidReference)
+    ));
+    let expected = RefTip {
+        name: annotated.name.clone(),
+        id: annotated.id.clone(),
+    };
+    fixture.git(["tag", "--force", "release/v1", commit.as_str()]);
+    assert!(matches!(
+        run(&service, &repo, RefMutation::DeleteTag(expected)),
+        Err(GitError::StaleSnapshot)
+    ));
+    let expected = RefTip {
+        name: annotated.name.clone(),
+        id: commit.clone(),
+    };
+    outcome(
+        run(&service, &repo, RefMutation::DeleteTag(expected)),
+        NavigationOutcome::TagsUpdated,
+    );
+    assert!(matches!(
+        inspect(&service, &repo, Inspection::Navigation),
+        TaskValue::Navigation(view) if view.tags.len() == 1 && view.tags[0].id == commit
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let name = std::ffi::OsStr::from_bytes(b"raw-\xfe");
+        fixture.git([std::ffi::OsStr::new("tag"), name]);
+        fixture.git(["pack-refs", "--all"]);
+        let full = ReferenceName::new(b"refs/tags/raw-\xfe").expect("raw name");
+        assert!(matches!(
+            inspect(&service, &repo, Inspection::Navigation),
+            TaskValue::Navigation(view) if view.tags.iter().any(|tag| tag.name == full)
+        ));
+        outcome(
+            run(
+                &service,
+                &repo,
+                RefMutation::DeleteTag(RefTip {
+                    name: full,
+                    id: commit,
+                }),
+            ),
+            NavigationOutcome::TagsUpdated,
+        );
+    }
+}

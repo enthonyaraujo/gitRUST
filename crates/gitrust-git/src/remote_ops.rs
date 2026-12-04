@@ -290,6 +290,7 @@ impl Runner<'_> {
                 request.action,
                 RemoteAction::Pull(..)
                     | RemoteAction::Push { .. }
+                    | RemoteAction::PushTags(..)
                     | RemoteAction::ForcePushWithLease { .. }
                     | RemoteAction::Publish { .. }
                     | RemoteAction::RebaseLocal(_)
@@ -317,6 +318,9 @@ impl Runner<'_> {
         let result = match &request.action {
             RemoteAction::Fetch(names, auth) => {
                 self.fetch_all(repo, request, &snapshot, names, auth)?
+            }
+            RemoteAction::FetchTags(name, auth) | RemoteAction::PushTags(name, auth) => {
+                self.transfer_tags(repo, request, selected(&snapshot, name)?, auth)?
             }
             RemoteAction::Pull(name, integration, auth) => {
                 self.pull(repo, width, request, name, *integration, auth)?
@@ -720,19 +724,73 @@ impl Runner<'_> {
         Ok(())
     }
 
+    fn transfer_tags(
+        &self,
+        repo: &TrustedRepository,
+        request: &RemoteRequest,
+        remote: &Remote,
+        auth: &Auth,
+    ) -> Result<RemoteResult, GitError> {
+        let push = matches!(request.action, RemoteAction::PushTags(..));
+        let endpoint = endpoint(if push {
+            remote.push.as_deref()
+        } else {
+            remote.fetch.as_deref()
+        })?;
+        self.validate_ref_namespace(repo, "refs/tags", None)?;
+        let command = if push {
+            GitCommandSpec::new(Builtin::Push).args([
+                "--atomic",
+                "--porcelain",
+                "--no-verify",
+                "--no-follow-tags",
+                "--recurse-submodules=no",
+                "--progress",
+            ])
+        } else {
+            GitCommandSpec::new(Builtin::Fetch).args([
+                "--atomic",
+                "--no-tags",
+                "--no-prune",
+                "--no-prune-tags",
+                "--no-write-fetch-head",
+                "--no-auto-maintenance",
+                "--no-recurse-submodules",
+                "--refmap=",
+                "--progress",
+            ])
+        };
+        self.transfer(
+            repo.repository().location(),
+            command.args(["--", endpoint.as_str(), "refs/tags/*:refs/tags/*"]),
+            &endpoint,
+            auth,
+            request,
+            push,
+        )?;
+        Ok(RemoteResult::new(if push {
+            RemoteNotice::Pushed
+        } else {
+            RemoteNotice::Fetched
+        }))
+    }
+
     fn validate_tracking_refs(
         &self,
         repo: &TrustedRepository,
         remote: &str,
     ) -> Result<(), GitError> {
-        let root = repo
-            .repository()
-            .identity()
-            .common_dir()
-            .join("refs/remotes")
-            .join(remote);
-        let prefix = format!("refs/remotes/{remote}/");
-        let mut pending = vec![root];
+        let namespace = format!("refs/remotes/{remote}");
+        self.validate_ref_namespace(repo, &namespace, Some(&format!("{namespace}/")))
+    }
+
+    pub(super) fn validate_ref_namespace(
+        &self,
+        repo: &TrustedRepository,
+        namespace: &str,
+        symbolic_prefix: Option<&str>,
+    ) -> Result<(), GitError> {
+        let mut pending = vec![repo.repository().identity().common_dir().join(namespace)];
         while let Some(path) = pending.pop() {
             self.control.check()?;
             let meta = match fs::symlink_metadata(&path) {
@@ -747,14 +805,12 @@ impl Runner<'_> {
                 }
             } else if meta.is_file() {
                 if let Some(target) = bounded(&path)?.strip_prefix(b"ref: ")
-                    && !target.starts_with(prefix.as_bytes())
+                    && symbolic_prefix.is_none_or(|prefix| !target.starts_with(prefix.as_bytes()))
                 {
-                    return Err(GitError::security(
-                        "tracking reference outside its namespace",
-                    ));
+                    return Err(GitError::security("unsafe symbolic reference"));
                 }
             } else {
-                return Err(GitError::security("unsafe tracking reference"));
+                return Err(GitError::security("unsafe reference file"));
             }
         }
         Ok(())

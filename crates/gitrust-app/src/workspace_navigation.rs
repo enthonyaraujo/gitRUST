@@ -182,6 +182,17 @@ impl Coordinator {
                 tip(&branch).map(|branch| RefMutation::Rename(branch, name))
             }
             NavigationCommand::Delete(branch) => tip(&branch).map(RefMutation::Delete),
+            NavigationCommand::CreateTag {
+                name,
+                commit,
+                annotation,
+                author,
+            } => ObjectId::new(&commit)
+                .map(|id| RefMutation::CreateTag(name, id, annotation, author)),
+            NavigationCommand::DeleteTag(tag) => ObjectId::new(&tag.object).and_then(|id| {
+                ReferenceName::new(&tag.name)
+                    .map(|name| RefMutation::DeleteTag(RefTip { name, id }))
+            }),
             NavigationCommand::Merge(branch, author) => {
                 tip(&branch).map(|branch| RefMutation::Merge(branch, author))
             }
@@ -394,6 +405,22 @@ impl Coordinator {
                 occupied: branch.occupied,
             })
             .collect();
+        let mut tags = std::collections::BTreeMap::<String, Vec<_>>::new();
+        for tag in summary.tags {
+            if let Some(commit) = tag.commit {
+                let name = tag.name.as_bytes();
+                let label =
+                    String::from_utf8_lossy(name.strip_prefix(b"refs/tags/").unwrap_or(name));
+                tags.entry(commit.as_str().to_owned()).or_default().push(
+                    gitrust_core::navigation::Tag {
+                        name: Arc::from(name),
+                        label: label.into_owned(),
+                        object: tag.id.as_str().to_owned(),
+                    },
+                );
+            }
+        }
+        view.tags = Arc::new(tags);
         view.comparison = None;
         view.author = summary.author;
         view.merge = match summary.merge {
@@ -603,6 +630,7 @@ fn empty_lane(lanes: &mut Vec<Option<String>>) -> usize {
 fn notice(outcome: NavigationOutcome) -> NavigationNotice {
     match outcome {
         NavigationOutcome::BranchUpdated => NavigationNotice::BranchUpdated,
+        NavigationOutcome::TagsUpdated => NavigationNotice::TagsUpdated,
         NavigationOutcome::Integrated => NavigationNotice::Integrated,
         NavigationOutcome::FastForward => NavigationNotice::FastForward,
         NavigationOutcome::MergePending => NavigationNotice::MergePending,

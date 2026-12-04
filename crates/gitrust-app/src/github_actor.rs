@@ -408,6 +408,8 @@ impl Worker {
                 let auth = scoped(endpoint, account.method, saved.session.access());
                 match &mut intent.action {
                     RemoteAction::Fetch(_, current)
+                    | RemoteAction::FetchTags(_, current)
+                    | RemoteAction::PushTags(_, current)
                     | RemoteAction::Pull(_, _, current)
                     | RemoteAction::Push { auth: current, .. } => *current = auth,
                     _ => return Err(Notice::InvalidInput),

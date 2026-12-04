@@ -177,6 +177,8 @@ pub(super) enum Dialog {
     Remove(Remote),
     Upstream(Remote),
     Fetch(Vec<Remote>),
+    FetchTags(Remote),
+    PushTags(Remote),
     Pull(Remote),
     Push(Remote),
     ForcePush {
@@ -347,6 +349,28 @@ impl RemoteUi {
         }
     }
 
+    fn tag_actions(&mut self, ui: &mut Ui, view: &RemotesView, remote: &Remote, l: Language) {
+        ui.horizontal_wrapped(|ui| {
+            for (enabled, label, dialog) in [
+                (
+                    remote.fetch.is_some(),
+                    l.local("Fetch tags…", "Buscar tags…"),
+                    Dialog::FetchTags(remote.clone()),
+                ),
+                (
+                    remote.push.is_some() && !view.rebase.in_progress(),
+                    l.local("Push tags…", "Enviar tags…"),
+                    Dialog::PushTags(remote.clone()),
+                ),
+            ] {
+                if ui.add_enabled(enabled, Button::new(label)).clicked() {
+                    self.open(view, dialog);
+                    ui.close();
+                }
+            }
+        });
+    }
+
     fn actions(
         &mut self,
         ui: &mut Ui,
@@ -407,6 +431,7 @@ impl RemoteUi {
                 ui.close();
             }
         });
+        self.tag_actions(ui, view, remote, l);
         ui.horizontal_wrapped(|ui| {
             for (label, mode) in [
                 (
@@ -634,6 +659,39 @@ impl RemoteUi {
         None
     }
 
+    fn tag_transfer_fields(
+        &mut self,
+        ui: &mut Ui,
+        remote: &Remote,
+        pushing: bool,
+        linked: bool,
+        l: Language,
+    ) {
+        let url = if pushing {
+            remote.push.as_deref()
+        } else {
+            remote.fetch.as_deref()
+        };
+        endpoint_line(ui, &remote.name, url, l);
+        ui.label(if pushing {
+            l.local(
+                "Push all local tags to this remote.",
+                "Enviar todas as tags locais para este remoto.",
+            )
+        } else {
+            l.local(
+                "Fetch tags from this remote into the local repository.",
+                "Buscar as tags deste remoto para o repositório local.",
+            )
+        });
+        self.auth.show(
+            ui,
+            url.is_some_and(ssh_url),
+            linked && url.is_some_and(github_https),
+            l,
+        );
+    }
+
     fn form(
         &mut self,
         ui: &mut Ui,
@@ -701,6 +759,8 @@ impl RemoteUi {
                     );
                 }
             }
+            Dialog::FetchTags(remote) => self.tag_transfer_fields(ui, remote, false, linked, l),
+            Dialog::PushTags(remote) => self.tag_transfer_fields(ui, remote, true, linked, l),
             Dialog::Pull(remote) => {
                 endpoint_line(ui, &remote.name, remote.fetch.as_deref(), l);
                 if let Some(current) = &view.current {
@@ -865,6 +925,14 @@ impl RemoteUi {
                     auth,
                 )
             }
+            Dialog::FetchTags(remote) => Action::FetchTags(
+                remote.name,
+                self.auth.take(remote.fetch.as_deref().is_some_and(ssh_url)),
+            ),
+            Dialog::PushTags(remote) => Action::PushTags(
+                remote.name,
+                self.auth.take(remote.push.as_deref().is_some_and(ssh_url)),
+            ),
             Dialog::Pull(remote) => Action::Pull(
                 remote.name,
                 self.strategy,
@@ -1010,6 +1078,8 @@ fn dialog_title(dialog: &Dialog, l: Language) -> &'static str {
         Dialog::Remove(_) => l.local("Confirm remote removal", "Confirmar remoção do remote"),
         Dialog::Upstream(_) => l.local("Set upstream", "Configurar upstream"),
         Dialog::Fetch(_) => l.local("Confirm fetch", "Confirmar fetch"),
+        Dialog::FetchTags(_) => l.local("Fetch tags", "Buscar tags"),
+        Dialog::PushTags(_) => l.local("Push tags", "Enviar tags"),
         Dialog::Pull(_) => l.local("Confirm pull", "Confirmar pull"),
         Dialog::Push(_) => l.local("Confirm push", "Confirmar push"),
         Dialog::ForcePush { .. } => l.local("Force push with lease", "Forçar envio com lease"),

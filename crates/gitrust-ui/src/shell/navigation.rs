@@ -7,7 +7,7 @@ use gitrust_core::{
     changes::{CommitAuthor, CommitDraft, CommitSigning},
     navigation::{
         BranchBase, Details, HistoryRow, Merge, NavigationCommand as Command, NavigationIntent,
-        NavigationNotice, NavigationView, Reference, SequencerKind,
+        NavigationNotice, NavigationView, Reference, SequencerKind, Tag,
     },
     workspaces::Checkout,
 };
@@ -42,6 +42,8 @@ enum Form {
     Create(BranchBase),
     Rename(Reference),
     Delete(Reference),
+    CreateTag(String),
+    DeleteTag(Tag),
     Merge(Reference),
     Squash(Reference),
     Rebase(Reference),
@@ -455,10 +457,15 @@ impl NavigationUi {
                 .show(ui, |ui| {
                     self.form_content(ui, &form, checkout, l, p);
                 });
+            !matches!(form, Form::CreateTag(_)) || !self.input.trim().is_empty()
         };
         let dialog = if matches!(
             form,
-            Form::DropStash { .. } | Form::Delete(_) | Form::Abort { .. } | Form::AbortSequencer(_)
+            Form::DropStash { .. }
+                | Form::Delete(_)
+                | Form::DeleteTag(_)
+                | Form::Abort { .. }
+                | Form::AbortSequencer(_)
         ) {
             c::destructive_dialog(
                 ui,
@@ -467,14 +474,16 @@ impl NavigationUi {
                 heading,
                 (l.text(Text::Cancel), heading),
                 !view.busy,
-                content,
+                |ui| {
+                    content(ui);
+                },
             )
         } else {
             c::modal(ui, "navigation-operation", p, heading, |ui| {
-                content(ui);
+                let ready = content(ui);
                 ui.horizontal_wrapped(|ui| {
                     let confirm = ui
-                        .add_enabled_ui(!view.busy, |ui| c::primary(ui, heading, p))
+                        .add_enabled_ui(!view.busy && ready, |ui| c::primary(ui, heading, p))
                         .inner
                         .clicked();
                     let cancel = ui.button(l.text(Text::Cancel)).clicked();
@@ -586,6 +595,13 @@ impl NavigationUi {
                     Command::Abort
                 }
             }
+            Form::CreateTag(commit) => Command::CreateTag {
+                name: self.input.trim().to_owned(),
+                commit,
+                annotation: (!self.body.trim().is_empty()).then(|| self.body.clone()),
+                author: self.author.clone(),
+            },
+            Form::DeleteTag(tag) => Command::DeleteTag(tag),
             Form::AbortSequencer(kind) => Command::AbortSequencer(kind),
             Form::Choose(_) => unreachable!(),
         }
@@ -750,6 +766,18 @@ impl NavigationUi {
         None
     }
 
+    fn tag_fields(&mut self, ui: &mut Ui, l: Language) {
+        let name = ui.label(l.local("Tag name", "Nome da tag"));
+        ui.text_edit_singleline(&mut self.input)
+            .labelled_by(name.id);
+        let annotation = ui.label(l.local("Annotation (optional)", "Anotação (opcional)"));
+        ui.text_edit_multiline(&mut self.body)
+            .labelled_by(annotation.id);
+        if !self.body.trim().is_empty() {
+            author(ui, &mut self.author, l);
+        }
+    }
+
     fn form_content(
         &mut self,
         ui: &mut Ui,
@@ -780,6 +808,14 @@ impl NavigationUi {
                 ui.label(format!("{} → {target}", branch.label));
                 ui.label(l.local("Git requires a clean index and worktree. A three-way merge pauses for a commit.", "O Git exige o index e a árvore de trabalho limpos. O merge de três vias pausa para o commit."));
                 author(ui, &mut self.author, l);
+            }
+            Form::CreateTag(_) => self.tag_fields(ui, l),
+            Form::DeleteTag(tag) => {
+                ui.strong(&tag.label);
+                ui.label(l.local(
+                    "Delete this tag from the local repository?",
+                    "Excluir esta tag do repositório local?",
+                ));
             }
             Form::Finish(_) => self.finish_merge_fields(ui, l, p),
             Form::Abort { confirmed_discard } => {
@@ -892,6 +928,8 @@ fn form_heading(form: &Form, l: Language) -> &'static str {
         }
         Form::Finish(_) => l.local("Create merge commit", "Criar commit de merge"),
         Form::Abort { .. } => l.local("Confirm merge abort", "Confirmar aborto do merge"),
+        Form::CreateTag(_) => l.local("Create tag", "Criar tag"),
+        Form::DeleteTag(_) => l.local("Delete local tag", "Excluir tag local"),
         Form::AbortSequencer(SequencerKind::CherryPick) => l.local(
             "Confirm cherry-pick abort",
             "Confirmar aborto do cherry-pick",
@@ -996,6 +1034,7 @@ fn author(ui: &mut Ui, value: &mut CommitAuthor, l: Language) {
 fn notice_text(notice: NavigationNotice, l: Language) -> &'static str {
     use NavigationNotice as N;
     match notice {
+        N::TagsUpdated => l.local("Local tags updated.", "Tags locais atualizadas."),
         N::BranchUpdated => l.local("Branch updated.", "Branch atualizada."),
         N::Integrated => l.local("Branch already integrated.", "Branch já integrada."),
         N::FastForward => l.local("Fast-forward completed.", "Fast-forward concluído."),
@@ -1103,6 +1142,7 @@ fn actionable_notice(notice: NavigationNotice) -> bool {
     !matches!(
         notice,
         NavigationNotice::BranchUpdated
+            | NavigationNotice::TagsUpdated
             | NavigationNotice::Integrated
             | NavigationNotice::FastForward
             | NavigationNotice::SquashStaged

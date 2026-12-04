@@ -232,12 +232,44 @@ impl NavigationUi {
                                 {
                                     action = Some(selected);
                                 }
+                                self.tag_actions(ui, view, entry, writable, l);
                             });
                         });
                     }
                 });
         });
         action
+    }
+
+    fn tag_actions(
+        &mut self,
+        ui: &mut Ui,
+        view: &NavigationView,
+        entry: &HistoryRow,
+        writable: bool,
+        l: Language,
+    ) {
+        ui.separator();
+        let enabled = writable && !view.busy && view.merge == Merge::None;
+        ui.add_enabled_ui(enabled, |ui| {
+            let id = &entry.revision.id;
+            if ui.button(l.local("Create tag…", "Criar tag…")).clicked() {
+                self.open(view, Form::CreateTag(id.clone()));
+                ui.close();
+            }
+            if let Some(tags) = view.tags.get(id) {
+                for tag in tags {
+                    ui.push_id(tag.name.as_ref(), |ui| {
+                        let text =
+                            format!("{} {}…", l.local("Delete tag", "Excluir tag"), tag.label);
+                        if ui.button(text).clicked() {
+                            self.open(view, Form::DeleteTag(tag.clone()));
+                            ui.close();
+                        }
+                    });
+                }
+            }
+        });
     }
 
     fn history_controls(
@@ -396,6 +428,8 @@ impl NavigationUi {
             meta.push_str(" · ");
             meta.push_str(&reference.label);
         }
+        let tags = view.tags.get(&commit.id).map_or(&[][..], Vec::as_slice);
+        let (accessible_summary, reserved) = history_tag_badge(&painter, rect, tags, &summary, p);
         let x = rect.left() + self.graph_width + 2.0;
         for (caption, y, font, color) in [
             (&summary, 4.0, FontId::new(14.0, weight()), p.text),
@@ -405,18 +439,26 @@ impl NavigationUi {
                 caption.clone(),
                 font,
                 color,
-                (rect.right() - x - 6.0).max(0.0),
+                (rect.right() - x - 6.0 - if y < 10.0 { reserved } else { 0.0 }).max(0.0),
             );
             job.wrap.max_rows = 1;
             painter.galley(pos2(x, rect.top() + y), painter.layout_job(job), color);
         }
         response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &summary)
+            egui::WidgetInfo::selected(
+                egui::Role::Button,
+                ui.is_enabled(),
+                selected,
+                &accessible_summary,
+            )
         });
         response.on_hover_ui(|ui| {
             ui.strong(&commit.subject);
             ui.label(format!("{} · {}", commit.author.name, commit.author.time));
             ui.monospace(&commit.id);
+            for tag in tags.iter().take(8) {
+                ui.colored_label(p.accent, &tag.label);
+            }
             for reference in view
                 .refs
                 .iter()
@@ -629,6 +671,40 @@ impl NavigationUi {
             p,
         );
     }
+}
+
+fn history_tag_badge(
+    painter: &egui::Painter,
+    row: egui::Rect,
+    tags: &[gitrust_core::navigation::Tag],
+    summary: &str,
+    p: Palette,
+) -> (String, f32) {
+    let Some(first) = tags.first() else {
+        return (summary.to_owned(), 0.0);
+    };
+    let label = if tags.len() > 1 {
+        format!("{} +{}", first.label, tags.len() - 1)
+    } else {
+        first.label.clone()
+    };
+    let accessible = format!("{summary} · Tag: {label}");
+    let mut job = egui::text::LayoutJob::simple(
+        label,
+        FontId::proportional(12.0),
+        p.accent,
+        row.width() * 0.35,
+    );
+    job.wrap.max_rows = 1;
+    let galley = painter.layout_job(job);
+    let width = galley.size().x + 12.0;
+    let badge = egui::Rect::from_min_size(
+        pos2(row.right() - width - 5.0, row.top() + 5.0),
+        vec2(width, 18.0),
+    );
+    painter.rect_filled(badge, 4.0, p.background);
+    painter.galley(badge.min + vec2(6.0, 1.0), galley, p.accent);
+    (accessible, width + 4.0)
 }
 
 fn revision_actions(

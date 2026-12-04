@@ -655,9 +655,11 @@ impl Runner<'_> {
             }
             Inspection::Remotes => self.remotes(trusted, width).map(TaskValue::Remotes),
             Inspection::Branches => self.branches(trusted, width).map(TaskValue::Branches),
-            Inspection::Navigation => self.navigation(trusted, width).map(TaskValue::Navigation),
+            Inspection::Navigation => self
+                .navigation(trusted, width, true)
+                .map(TaskValue::Navigation),
             Inspection::WorkspaceNavigation => {
-                let navigation = self.navigation(trusted, width)?;
+                let navigation = self.navigation(trusted, width, true)?;
                 let remotes = self.remotes(trusted, width)?;
                 Ok(TaskValue::WorkspaceNavigation(Box::new((
                     navigation, remotes,

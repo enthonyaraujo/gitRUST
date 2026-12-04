@@ -57,6 +57,17 @@ pub struct History {
     pub next_offset: Option<u32>,
 }
 
+/// A local tag and the commit it labels, when it points to a commit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TagInfo {
+    /// Full tag ref with original bytes.
+    pub name: ReferenceName,
+    /// Object stored in the reference, including annotated tag objects.
+    pub id: ObjectId,
+    /// Peeled commit, if the tag points to one.
+    pub commit: Option<ObjectId>,
+}
+
 /// A local branch or remote-tracking ref.
 #[allow(clippy::struct_excessive_bools)] // Symbolic aliases, remote tracking and checkout are independent.
 #[derive(Clone, Debug, Eq, PartialEq)]

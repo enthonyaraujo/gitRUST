@@ -129,6 +129,8 @@ pub enum RemoteAction {
     Remove(String),
     Upstream(String, String),
     Fetch(Vec<String>, Auth),
+    FetchTags(String, Auth),
+    PushTags(String, Auth),
     Pull(String, Integration, Auth),
     Push {
         remote: String,

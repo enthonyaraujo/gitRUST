@@ -1263,3 +1263,50 @@ fn on_disk_rebase_recovery_supports_continue_skip_abort_and_rejects_exec_and_sym
         );
     }
 }
+
+#[test]
+fn tag_transfer_uses_only_tag_refs_and_preserves_conflicting_tags() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let (publisher, engine, publishing_repo) = setup();
+    let (reader, _, reading_repo) = setup();
+    let origin = || server.url("public");
+    add(&engine, &publishing_repo, "origin", origin());
+    add(&engine, &reading_repo, "origin", origin());
+    publisher.write("shared", "release\n");
+    let release_id = publisher.commit("release");
+    publisher.git(["tag", "preview"]);
+    publisher.git(["tag", "--annotate", "-m", "Release note", "v1"]);
+    let annotated = publisher.oid("refs/tags/v1");
+
+    let push = || RemoteAction::PushTags("origin".into(), server.auth());
+    let fetch = || RemoteAction::FetchTags("origin".into(), server.auth());
+    assert_eq!(run(&engine, &publishing_repo, push()), RemoteNotice::Pushed);
+
+    let original = reader.oid("HEAD");
+    reader.git(["tag", "v1"]);
+    assert_ne!(run(&engine, &reading_repo, fetch()), RemoteNotice::Fetched);
+    assert_eq!(reader.oid("refs/tags/v1"), original);
+    assert!(!reader.path().join(".git/refs/tags/preview").exists());
+    reader.git(["tag", "--delete", "v1"]);
+    reader.git(["tag", "local-only"]);
+    reader.git(["config", "--local", "fetch.pruneTags", "true"]);
+    assert_eq!(run(&engine, &reading_repo, fetch()), RemoteNotice::Fetched);
+    assert_eq!(reader.oid("HEAD"), original);
+    assert_eq!(reader.oid("refs/tags/local-only"), original);
+    assert_eq!(reader.oid("refs/tags/preview"), release_id);
+    assert_eq!(reader.oid("refs/tags/v1"), annotated);
+
+    publisher.git(["tag", "--force", "v1", release_id.as_str()]);
+    assert_ne!(run(&engine, &publishing_repo, push()), RemoteNotice::Pushed);
+    assert_eq!(run(&engine, &reading_repo, fetch()), RemoteNotice::Fetched);
+    assert_eq!(reader.oid("refs/tags/v1"), annotated);
+    let remote = server.directory.path().join("public.git");
+    let refs = fixture_command(&remote)
+        .args(["for-each-ref", "--format=%(refname)"])
+        .output()
+        .expect("list remote refs");
+    assert!(refs.status.success());
+    assert_eq!(refs.stdout, b"refs/tags/preview\nrefs/tags/v1\n");
+}

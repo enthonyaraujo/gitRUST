@@ -115,12 +115,13 @@ impl Coordinator {
             {
                 Some((names.first().filter(|_| names.len() == 1), false))
             }
-            RemoteAction::Pull(name, _, auth)
+            RemoteAction::FetchTags(name, auth) | RemoteAction::Pull(name, _, auth)
                 if matches!(auth.credential, Credential::LinkedAccount) =>
             {
                 Some((Some(name), false))
             }
-            RemoteAction::Push { remote, auth, .. }
+            RemoteAction::PushTags(remote, auth)
+            | RemoteAction::Push { remote, auth, .. }
             | RemoteAction::ForcePushWithLease { remote, auth, .. }
                 if matches!(auth.credential, Credential::LinkedAccount) =>
             {

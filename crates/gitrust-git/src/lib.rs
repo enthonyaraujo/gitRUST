@@ -23,7 +23,9 @@ pub use engine::{
 };
 pub use engine::{RebaseProof, RemoteRequest, RemoteResult, RemoteSnapshot};
 pub use executable::{GitExecutable, GitVersion};
-pub use history::{BranchInfo, BranchList, CommitInfo, CommitSignature, History, Signature};
+pub use history::{
+    BranchInfo, BranchList, CommitInfo, CommitSignature, History, Signature, TagInfo,
+};
 pub use model::{
     FileChange, GitError, GitPath, HeadState, ObjectId, OutputStream, ProcessOutput, ReferenceName,
 };

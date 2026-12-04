@@ -1109,6 +1109,68 @@ fn setup_history_menu_fixture(ctx: &Context, selected: &str) -> Desktop {
     shell
 }
 
+fn history_widget(ctx: &Context, shell: &mut Desktop, time: f64, label: &str) -> Pos2 {
+    ctx.disable_accesskit();
+    ctx.enable_accesskit();
+    let tree = render(ctx, shell, input(time))
+        .platform_output
+        .accesskit_update
+        .expect("accessibility tree");
+    let bounds = tree
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            (node.label() == Some(label))
+                .then(|| node.bounds())
+                .flatten()
+        })
+        .unwrap_or_else(|| {
+            let labels = tree
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| node.label())
+                .collect::<Vec<_>>();
+            panic!("Missing {label} in {labels:?}");
+        });
+    #[allow(clippy::cast_possible_truncation)]
+    Pos2::new(
+        f64::midpoint(bounds.x0, bounds.x1) as f32,
+        f64::midpoint(bounds.y0, bounds.y1) as f32,
+    )
+}
+
+fn history_click(
+    ctx: &Context,
+    shell: &mut Desktop,
+    pos: Pos2,
+    button: egui::PointerButton,
+    time: f64,
+) {
+    let _ = render(
+        ctx,
+        shell,
+        RawInput {
+            events: vec![Event::PointerMoved(pos)],
+            ..input(time)
+        },
+    );
+    for (pressed, dt) in [(true, 0.01), (false, 0.02)] {
+        let _ = render(
+            ctx,
+            shell,
+            RawInput {
+                events: vec![Event::PointerButton {
+                    pos,
+                    pressed,
+                    button,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..input(time + dt)
+            },
+        );
+    }
+}
+
 #[test]
 fn history_context_menu_dispatches_cherry_pick_and_revert_for_the_selected_commit() {
     use gitrust_core::navigation::NavigationCommand;
@@ -1116,76 +1178,33 @@ fn history_context_menu_dispatches_cherry_pick_and_revert_for_the_selected_commi
     let ctx = Context::default();
     let selected = "2".repeat(40);
     let mut shell = setup_history_menu_fixture(&ctx, &selected);
-    let target = |shell: &mut Desktop, time, label| {
-        ctx.disable_accesskit();
-        ctx.enable_accesskit();
-        let tree = render(&ctx, shell, input(time))
-            .platform_output
-            .accesskit_update
-            .expect("accessibility tree");
-        let bounds = tree
-            .nodes
-            .iter()
-            .find_map(|(_, node)| {
-                (node.label() == Some(label))
-                    .then(|| node.bounds())
-                    .flatten()
-            })
-            .unwrap_or_else(|| {
-                let labels = tree
-                    .nodes
-                    .iter()
-                    .filter_map(|(_, node)| node.label())
-                    .collect::<Vec<_>>();
-                panic!("Missing {label} in {labels:?}");
-            });
-        #[allow(clippy::cast_possible_truncation)]
-        Pos2::new(
-            f64::midpoint(bounds.x0, bounds.x1) as f32,
-            f64::midpoint(bounds.y0, bounds.y1) as f32,
-        )
-    };
-    let click = |shell: &mut Desktop, pos, button, time| {
-        let _ = render(
-            &ctx,
-            shell,
-            RawInput {
-                events: vec![Event::PointerMoved(pos)],
-                ..input(time)
-            },
-        );
-        for (pressed, dt) in [(true, 0.01), (false, 0.02)] {
-            let _ = render(
-                &ctx,
-                shell,
-                RawInput {
-                    events: vec![Event::PointerButton {
-                        pos,
-                        pressed,
-                        button,
-                        modifiers: Modifiers::NONE,
-                    }],
-                    ..input(time + dt)
-                },
-            );
-        }
-    };
-
     for (time, label) in [
         (0.1, "Cherry-pick using first parent"),
         (0.7, "Revert using first parent"),
     ] {
-        let row = target(&mut shell, time, "Merge · Join topic");
+        let row = history_widget(&ctx, &mut shell, time, "Merge · Join topic");
         let _ = shell.take_repository_action();
-        click(&mut shell, row, egui::PointerButton::Secondary, time + 0.1);
+        history_click(
+            &ctx,
+            &mut shell,
+            row,
+            egui::PointerButton::Secondary,
+            time + 0.1,
+        );
         let background = shell.take_repository_action();
         assert!(
             !matches!(background, Some(RepositoryAction::Navigate(ref intent))
                 if matches!(intent.command, NavigationCommand::CherryPick(_) | NavigationCommand::Revert(_))),
             "context-menu opening ran a mutation: {background:?}"
         );
-        let action = target(&mut shell, time + 0.3, label);
-        click(&mut shell, action, egui::PointerButton::Primary, time + 0.4);
+        let action = history_widget(&ctx, &mut shell, time + 0.3, label);
+        history_click(
+            &ctx,
+            &mut shell,
+            action,
+            egui::PointerButton::Primary,
+            time + 0.4,
+        );
         let Some(RepositoryAction::Navigate(intent)) = shell.take_repository_action() else {
             panic!("expected a navigation intent");
         };
@@ -2199,5 +2218,52 @@ fn on_disk_recovery_banners_offer_continue_skip_and_confirmed_abort() {
                     intent.command,
                     NavigationCommand::ContinueSequencer(SequencerKind::CherryPick)
                 )
+    ));
+}
+
+#[test]
+fn history_tag_badge_offers_creation_and_confirms_deletion() {
+    use gitrust_core::navigation::{NavigationCommand, Tag};
+
+    let ctx = Context::default();
+    let selected = "2".repeat(40);
+    let tag = Tag {
+        name: (&b"refs/tags/v1"[..]).into(),
+        label: "v1".into(),
+        object: "a".repeat(40),
+    };
+    let mut shell = setup_history_menu_fixture(&ctx, &selected);
+    let view = shell
+        .managed
+        .as_mut()
+        .expect("managed workspace")
+        .view
+        .navigation
+        .as_mut()
+        .expect("history view");
+    view.tags = [(selected.clone(), vec![tag.clone()])]
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into();
+
+    let row = history_widget(&ctx, &mut shell, 0.1, "Merge · Join topic · Tag: v1");
+    let _ = shell.take_repository_action();
+    history_click(&ctx, &mut shell, row, egui::PointerButton::Secondary, 0.2);
+    let _ = shell.take_repository_action();
+    let _ = history_widget(&ctx, &mut shell, 0.3, "Create tag…");
+    let delete = history_widget(&ctx, &mut shell, 0.4, "Delete tag v1…");
+    history_click(&ctx, &mut shell, delete, egui::PointerButton::Primary, 0.5);
+    assert!(!matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Navigate(intent)) if matches!(intent.command, NavigationCommand::DeleteTag(_))
+    ));
+    let _ = render(&ctx, &mut shell, input(0.7));
+    let _ = history_widget(&ctx, &mut shell, 0.8, "Cancel");
+    let confirm = history_widget(&ctx, &mut shell, 0.9, "Delete local tag");
+    history_click(&ctx, &mut shell, confirm, egui::PointerButton::Primary, 1.0);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Navigate(intent)) if intent.version == 17
+            && matches!(intent.command, NavigationCommand::DeleteTag(ref reviewed) if reviewed == &tag)
     ));
 }

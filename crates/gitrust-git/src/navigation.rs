@@ -15,7 +15,7 @@ use gitrust_core::{
 
 use crate::{
     BranchInfo, BranchList, ChangePatch, CommitInfo, GitError, HeadState, ObjectId, ReferenceName,
-    RepoPath, RepositoryDiff, RepositoryStatus, TaskValue, TrustedRepository, change_rows,
+    RepoPath, RepositoryDiff, RepositoryStatus, TagInfo, TaskValue, TrustedRepository, change_rows,
     history::object, model::decimal,
 };
 
@@ -82,6 +82,10 @@ pub enum RefMutation {
         /// Expected commit OID at `stash@{index}`.
         expected_id: ObjectId,
     },
+    /// Place a lightweight tag or an annotated tag with the given message.
+    CreateTag(String, ObjectId, Option<String>, CommitAuthor),
+    /// Delete only the reviewed tag object.
+    DeleteTag(RefTip),
     /// Create the merge commit from the current index.
     Finish(ObjectId, CommitDraft),
     /// Abort a merge started with a clean worktree and unchanged since start.
@@ -158,6 +162,8 @@ pub struct HeadCommitSummary {
 pub struct NavigationSnapshot {
     /// Branches and HEAD.
     pub refs: BranchList,
+    /// Local tags.
+    pub tags: Vec<TagInfo>,
     /// Current sequencer state.
     pub merge: MergeState,
     /// Local commit identity, if configured.
@@ -171,6 +177,8 @@ pub struct NavigationSnapshot {
 pub enum NavigationOutcome {
     /// Branch list or checkout changed.
     BranchUpdated,
+    /// Local tags changed.
+    TagsUpdated,
     /// Source is already reachable from HEAD.
     Integrated,
     /// Branch advanced without creating a new commit.
@@ -331,6 +339,7 @@ impl Runner<'_> {
         &mut self,
         repo: &TrustedRepository,
         width: usize,
+        include_tags: bool,
     ) -> Result<NavigationSnapshot, GitError> {
         let refs = self.branches(repo, width)?;
         let merge = if repo.repository().worktree().is_none() || blocking_rebase_or_autostash(repo)?
@@ -375,6 +384,11 @@ impl Runner<'_> {
         };
         Ok(NavigationSnapshot {
             refs,
+            tags: if include_tags {
+                self.tags(repo, width)?
+            } else {
+                Vec::new()
+            },
             merge,
             author: draft.author,
             head_commit,
@@ -400,20 +414,8 @@ impl Runner<'_> {
             .ok_or(GitError::UnsupportedRepositoryFeature(
                 "branch mutation in bare repository",
             ))?;
-        repo.validate_reflogs(self.control)?;
-        repo.validate_worktrees(self.control)?;
-        validate_merge_files(repo)?;
-        let status = self.worktree_status(repo, width, false)?;
-        if &status != expected {
-            return Err(GitError::StaleSnapshot);
-        }
-        let snapshot = self.navigation(repo, width)?;
-        if !navigation_operation_allowed(&snapshot.merge, operation) {
-            return Err(GitError::UnsupportedRepositoryFeature(
-                "incompatible repository operation in progress",
-            ));
-        }
-        self.control.check()?;
+        let (status, snapshot) =
+            self.navigation_mutation_status(repo, width, expected, operation)?;
         let result = match operation {
             RefMutation::Merge(tip, author) | RefMutation::Squash(tip, author) => {
                 let HeadState::Attached(_, head) = &snapshot.refs.head else {
@@ -441,6 +443,16 @@ impl Runner<'_> {
             }
             RefMutation::Finish(source, draft) => {
                 self.finish_merge(repo, width, &snapshot, source, draft)?
+            }
+            RefMutation::CreateTag(name, id, message, author) => {
+                self.validate_ref_namespace(repo, "refs/tags", None)?;
+                self.create_tag(cwd, width, name, id, message.as_deref(), author)?;
+                result(NavigationOutcome::TagsUpdated)
+            }
+            RefMutation::DeleteTag(tag) => {
+                self.validate_ref_namespace(repo, "refs/tags", None)?;
+                self.delete_tag(cwd, &snapshot.tags, tag)?;
+                result(NavigationOutcome::TagsUpdated)
             }
             RefMutation::Abort(proof) => {
                 if self.abort_proof(repo, width)? != **proof {
@@ -487,6 +499,163 @@ impl Runner<'_> {
             }
         };
         Ok(TaskValue::NavigationResult(result))
+    }
+
+    fn navigation_mutation_status(
+        &mut self,
+        repo: &TrustedRepository,
+        width: usize,
+        expected: &RepositoryStatus,
+        operation: &RefMutation,
+    ) -> Result<(RepositoryStatus, NavigationSnapshot), GitError> {
+        repo.validate_reflogs(self.control)?;
+        repo.validate_worktrees(self.control)?;
+        validate_merge_files(repo)?;
+        let status = self.worktree_status(repo, width, false)?;
+        if &status != expected {
+            return Err(GitError::StaleSnapshot);
+        }
+        let snapshot =
+            self.navigation(repo, width, matches!(operation, RefMutation::DeleteTag(_)))?;
+        if !navigation_operation_allowed(&snapshot.merge, operation) {
+            return Err(GitError::UnsupportedRepositoryFeature(
+                "incompatible repository operation in progress",
+            ));
+        }
+        self.control.check()?;
+        Ok((status, snapshot))
+    }
+
+    fn tags(&self, repo: &TrustedRepository, width: usize) -> Result<Vec<TagInfo>, GitError> {
+        let cwd = repo.repository().location();
+        let output = self.checked_local(
+            cwd,
+            GitCommandSpec::new(Builtin::ForEachRef).args([
+                "--format=%(refname)%09%(objectname)%09%(objecttype)%09%(*objectname)%09%(*objecttype)%09%(symref)",
+                "--",
+                "refs/tags/",
+            ]),
+        )?;
+        let mut tags = Vec::new();
+        for line in output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+        {
+            self.control.check()?;
+            let fields: Vec<_> = line.split(|byte| *byte == b'\t').collect();
+            let [name, id, kind, peeled, peeled_kind, symbolic] = fields.as_slice() else {
+                return Err(GitError::MalformedOutput("tag reference"));
+            };
+            if !symbolic.is_empty() {
+                continue;
+            }
+            let id = object(id, width)?;
+            let commit = match (*kind, *peeled_kind) {
+                (b"commit", _) => Some(id.clone()),
+                (b"tag", b"commit") => Some(object(peeled, width)?),
+                (b"tag", b"tag") => {
+                    let revision = format!("{}^{{commit}}", id.as_str());
+                    let resolved = self.run(
+                        Some(cwd),
+                        GitCommandSpec::new(Builtin::RevParse).args([
+                            "--verify",
+                            "--quiet",
+                            "--end-of-options",
+                            &revision,
+                        ]),
+                        &[],
+                        self.limits,
+                    )?;
+                    if resolved.status.success() {
+                        Some(object(strip_line_end(&resolved.stdout)?, width)?)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            tags.push(TagInfo {
+                name: ReferenceName::new(name)?,
+                id,
+                commit,
+            });
+        }
+        Ok(tags)
+    }
+
+    fn create_tag(
+        &self,
+        cwd: &Path,
+        width: usize,
+        name: &str,
+        id: &ObjectId,
+        message: Option<&str>,
+        author: &CommitAuthor,
+    ) -> Result<(), GitError> {
+        self.require_commit(cwd, id, width)?;
+        let full_name = format!("refs/tags/{name}");
+        if name.starts_with('-')
+            || ReferenceName::new(full_name.as_bytes()).is_err()
+            || !self
+                .run(
+                    Some(cwd),
+                    GitCommandSpec::new(Builtin::CheckRef).arg(&full_name),
+                    &[],
+                    self.limits,
+                )?
+                .status
+                .success()
+        {
+            return Err(GitError::InvalidReference);
+        }
+        let base = GitCommandSpec::new(Builtin::Tag).arg("--no-sign");
+        if let Some(message) = message {
+            if message.trim().is_empty() || message.len() > 64 * 1024 || message.contains('\0') {
+                return Err(GitError::InvalidArgument("tag annotation"));
+            }
+            let identity = write::identity(author, None)?;
+            let command = base.args([
+                "--annotate",
+                "--cleanup=verbatim",
+                "-F",
+                "-",
+                "--",
+                name,
+                id.as_str(),
+            ]);
+            checked(
+                self.run_policy(
+                    Some(cwd),
+                    command,
+                    message.as_bytes(),
+                    self.limits,
+                    process::Policy::Author(&identity, process::SigningEnv::None),
+                    &["-c".into(), "maintenance.auto=false".into()],
+                )?,
+                false,
+            )?;
+        } else {
+            self.checked_local(cwd, base.args(["--", name, id.as_str()]))?;
+        }
+        Ok(())
+    }
+
+    fn delete_tag(&self, cwd: &Path, tags: &[TagInfo], reviewed: &RefTip) -> Result<(), GitError> {
+        if !tags
+            .iter()
+            .any(|tag| tag.name == reviewed.name && tag.id == reviewed.id)
+        {
+            return Err(GitError::StaleSnapshot);
+        }
+        self.checked_local(
+            cwd,
+            GitCommandSpec::new(Builtin::UpdateRef)
+                .args(["--no-deref", "-d", "--"])
+                .arg(native(reviewed.name.as_bytes())?)
+                .arg(reviewed.id.as_str()),
+        )?;
+        Ok(())
     }
 
     fn change_branch(
@@ -1062,6 +1231,12 @@ impl Runner<'_> {
 }
 
 fn navigation_operation_allowed(merge: &MergeState, operation: &RefMutation) -> bool {
+    if matches!(
+        operation,
+        RefMutation::CreateTag(..) | RefMutation::DeleteTag(_)
+    ) {
+        return *merge == MergeState::None;
+    }
     match (merge, operation) {
         (
             MergeState::None,

@@ -1,7 +1,7 @@
 //! Native branch, history and merge state shared by the coordinator and UI.
 #![allow(missing_docs)]
 
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use crate::changes::{ChangePreview, CommitAuthor, CommitDraft};
 
@@ -39,6 +39,13 @@ pub struct HistoryRow {
     pub node: usize,
     /// Visible segments for every active lane. Edges end at the next row.
     pub edges: Vec<(usize, usize)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Tag {
+    pub name: Arc<[u8]>,
+    pub label: String,
+    pub object: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -90,6 +97,7 @@ pub enum Merge {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NavigationNotice {
     BranchUpdated,
+    TagsUpdated,
     Integrated,
     FastForward,
     MergePending,
@@ -151,6 +159,7 @@ pub struct NavigationView {
     pub root: Option<String>,
     pub refs: Arc<[Reference]>,
     pub history: Arc<Vec<HistoryRow>>,
+    pub tags: Arc<BTreeMap<String, Vec<Tag>>>,
     pub pagination: Pagination,
     pub all_refs: bool,
     pub details: Option<Arc<Details>>,
@@ -184,15 +193,31 @@ pub enum NavigationCommand {
     Compare(Reference),
     ListStash,
     Stash(Option<String>),
-    StashApply { index: usize, expected_id: String },
-    StashPop { index: usize, expected_id: String },
-    StashDrop { index: usize, expected_id: String },
+    StashApply {
+        index: usize,
+        expected_id: String,
+    },
+    StashPop {
+        index: usize,
+        expected_id: String,
+    },
+    StashDrop {
+        index: usize,
+        expected_id: String,
+    },
     Details(String, Option<String>),
     Patch(String, Option<String>, PathBuf),
     Create(String, BranchBase),
     Switch(Reference),
     Rename(Reference, String),
     Delete(Reference),
+    CreateTag {
+        name: String,
+        commit: String,
+        annotation: Option<String>,
+        author: CommitAuthor,
+    },
+    DeleteTag(Tag),
     Merge(Reference, CommitAuthor),
     Squash(Reference, CommitAuthor),
     Rebase(Reference),

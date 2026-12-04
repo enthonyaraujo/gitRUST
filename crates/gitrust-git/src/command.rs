@@ -178,6 +178,7 @@ impl Request {
 pub(crate) enum Builtin {
     Add,
     Branch,
+    Tag,
     Remote,
     Fetch,
     Push,
@@ -217,6 +218,7 @@ impl Builtin {
             Self::CatFile => "cat-file",
             Self::Add => "add",
             Self::Branch => "branch",
+            Self::Tag => "tag",
             Self::Remote => "remote",
             Self::Fetch => "fetch",
             Self::Push => "push",
