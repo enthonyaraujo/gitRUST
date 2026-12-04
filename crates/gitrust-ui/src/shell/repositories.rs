@@ -697,8 +697,10 @@ impl ManagerUi {
                             ui.colored_label(p.error, message);
                         }
                         Self::safety_notices(ui, safety, p, l);
-                        if let Some(view) = navigation {
-                            self.navigation.status(ui, view, l, p);
+                        if let Some(view) = navigation
+                            && let Some(action) = self.navigation.status(ui, view, l, p)
+                        {
+                            self.action = Some(RepositoryAction::Navigate(action));
                         }
                         if let Some(view) = remotes.filter(|_| show_remote_status)
                             && let Some(action) =

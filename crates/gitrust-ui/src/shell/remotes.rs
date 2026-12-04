@@ -513,28 +513,37 @@ impl RemoteUi {
                     )
                 } else {
                     l.local(
-                        "Rebase in progress. Review its state with the Git CLI.",
-                        "Rebase em andamento. Revise o estado pela CLI do Git.",
+                        "Interrupted rebase detected on disk. Resolve conflicts in Changes, then continue, skip, or abort.",
+                        "Rebase interrompido detectado em disco. Resolva os conflitos em Alterações e continue, pule ou aborte.",
                     )
                 },
             );
             return ui
                 .horizontal_wrapped(|ui| {
+                    let mut action = None;
                     if ui
-                        .add_enabled(
-                            view.rebase == RebaseState::Recoverable,
-                            Button::new(l.local("Abort rebase", "Abortar rebase")),
-                        )
+                        .button(l.local("Continue rebase", "Continuar rebase"))
+                        .clicked()
+                    {
+                        action = Some(send(
+                            view,
+                            if view.rebase == RebaseState::Recoverable {
+                                Action::ContinueRebase
+                            } else {
+                                Action::ContinueRebaseOnDisk
+                            },
+                        ));
+                    }
+                    if ui.button(l.local("Skip commit", "Pular commit")).clicked() {
+                        action = Some(send(view, Action::SkipRebase));
+                    }
+                    if ui
+                        .button(l.local("Abort rebase", "Abortar rebase"))
                         .clicked()
                     {
                         self.open(view, Dialog::Abort);
                     }
-                    ui.add_enabled(
-                        view.rebase == RebaseState::Recoverable,
-                        Button::new(l.local("Continue rebase", "Continuar rebase")),
-                    )
-                    .clicked()
-                    .then_some(send(view, Action::ContinueRebase))
+                    action
                 })
                 .inner;
         }
@@ -716,7 +725,13 @@ impl RemoteUi {
                 expected_oid,
             } => self.force_push_fields(ui, remote, branch, expected_oid, linked, l, p),
             Dialog::Abort => {
-                ui.label(l.local("Restore the pre-rebase state. New work blocks abort.", "Restaurar o estado anterior ao rebase. Alterações posteriores impedem o aborto."));
+                ui.colored_label(
+                    p.warning,
+                    l.local(
+                        "Abort the rebase, discard any conflict edits, and restore the branch to its pre-rebase commit.",
+                        "Abortar o rebase, descartar edições de conflito e restaurar a branch para o commit anterior ao rebase.",
+                    ),
+                );
             }
         }
     }
@@ -866,7 +881,7 @@ impl RemoteUi {
                 expected_remote_oid: expected_oid,
                 auth: self.auth.take(remote.push.as_deref().is_some_and(ssh_url)),
             },
-            Dialog::Abort => Action::AbortRebase,
+            Dialog::Abort => Action::AbortRebaseConfirmed,
         }
     }
 }

@@ -8,7 +8,10 @@ use std::{
     sync::Arc,
 };
 
-use gitrust_core::changes::{ChangeKey, ChangeSide, CommitAuthor, CommitDraft, CommitSigning};
+use gitrust_core::{
+    changes::{ChangeKey, ChangeSide, CommitAuthor, CommitDraft, CommitSigning},
+    navigation::SequencerKind,
+};
 
 use crate::{
     BranchInfo, BranchList, ChangePatch, CommitInfo, GitError, HeadState, ObjectId, ReferenceName,
@@ -83,6 +86,14 @@ pub enum RefMutation {
     Finish(ObjectId, CommitDraft),
     /// Abort a merge started with a clean worktree and unchanged since start.
     Abort(Arc<AbortProof>),
+    /// Explicitly confirmed abort of an on-disk or edited merge (`git merge --abort`).
+    AbortConfirmed,
+    /// Continue an interrupted cherry-pick or revert after resolving conflicts.
+    ContinueSequencer(SequencerKind),
+    /// Skip the current commit in an interrupted cherry-pick or revert.
+    SkipSequencer(SequencerKind),
+    /// Explicitly confirmed abort of an interrupted cherry-pick or revert.
+    AbortSequencer(SequencerKind),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -99,6 +110,8 @@ pub enum MergeState {
     None,
     /// Source and current unresolved file count.
     Active(ObjectId, usize),
+    /// Interrupted cherry-pick or revert with unresolved file count.
+    Sequencer(SequencerKind, usize),
     /// Another sequencer operation occupies the worktree.
     Other,
 }
@@ -156,6 +169,14 @@ pub enum NavigationOutcome {
     MergeCommitted,
     /// Merge aborted.
     MergeAborted,
+    /// Multi-commit cherry-pick or revert stopped on another conflict.
+    SequencerPending,
+    /// Cherry-pick or revert continued cleanly.
+    SequencerContinued,
+    /// Cherry-pick or revert skipped cleanly.
+    SequencerSkipped,
+    /// Cherry-pick or revert aborted cleanly.
+    SequencerAborted,
 }
 
 /// Result of a local branch or merge operation.
@@ -284,8 +305,19 @@ impl Runner<'_> {
         width: usize,
     ) -> Result<NavigationSnapshot, GitError> {
         let refs = self.branches(repo, width)?;
-        let merge = if repo.repository().worktree().is_none() || incompatible(repo)? {
+        let merge = if repo.repository().worktree().is_none() || blocking_rebase_or_autostash(repo)?
+        {
             MergeState::Other
+        } else if let Some(kind) = sequencer_kind(repo, width)? {
+            let status = self.worktree_status(repo, width, false)?;
+            MergeState::Sequencer(
+                kind,
+                status
+                    .entries
+                    .iter()
+                    .filter(|entry| matches!(entry.kind, crate::EntryKind::Unmerged { .. }))
+                    .count(),
+            )
         } else if let Some(source) = merge_source(repo, width)? {
             let status = self.worktree_status(repo, width, false)?;
             MergeState::Active(
@@ -296,6 +328,8 @@ impl Runner<'_> {
                     .filter(|entry| matches!(entry.kind, crate::EntryKind::Unmerged { .. }))
                     .count(),
             )
+        } else if incompatible(repo)? {
+            MergeState::Other
         } else {
             MergeState::None
         };
@@ -335,6 +369,10 @@ impl Runner<'_> {
                     | RefMutation::Squash(..)
                     | RefMutation::Finish(..)
                     | RefMutation::Abort(_)
+                    | RefMutation::AbortConfirmed
+                    | RefMutation::ContinueSequencer(_)
+                    | RefMutation::SkipSequencer(_)
+                    | RefMutation::AbortSequencer(_)
                     | RefMutation::Stash(_)
                     | RefMutation::StashApply { .. }
                     | RefMutation::StashPop { .. }
@@ -358,26 +396,7 @@ impl Runner<'_> {
             return Err(GitError::StaleSnapshot);
         }
         let snapshot = self.navigation(repo, width)?;
-        let valid = matches!(
-            (&snapshot.merge, operation),
-            (
-                MergeState::None,
-                RefMutation::Create(..)
-                    | RefMutation::Switch(_)
-                    | RefMutation::Rename(..)
-                    | RefMutation::Delete(_)
-                    | RefMutation::Merge(..)
-                    | RefMutation::Squash(..)
-                    | RefMutation::Stash(_)
-                    | RefMutation::StashApply { .. }
-                    | RefMutation::StashPop { .. }
-                    | RefMutation::StashDrop { .. }
-            ) | (
-                MergeState::Active(_, _),
-                RefMutation::Finish(..) | RefMutation::Abort(_)
-            )
-        );
-        if !valid {
+        if !navigation_operation_allowed(&snapshot.merge, operation) {
             return Err(GitError::UnsupportedRepositoryFeature(
                 "incompatible repository operation in progress",
             ));
@@ -417,6 +436,20 @@ impl Runner<'_> {
                 }
                 self.checked_local(cwd, GitCommandSpec::new(Builtin::Merge).arg("--abort"))?;
                 result(NavigationOutcome::MergeAborted)
+            }
+            RefMutation::AbortConfirmed => {
+                validate_merge_files(repo)?;
+                self.checked_local(cwd, GitCommandSpec::new(Builtin::Merge).arg("--abort"))?;
+                result(NavigationOutcome::MergeAborted)
+            }
+            RefMutation::ContinueSequencer(kind) => {
+                self.recover_sequencer(repo, width, *kind, "--continue", &snapshot.author, &status)?
+            }
+            RefMutation::SkipSequencer(kind) => {
+                self.recover_sequencer(repo, width, *kind, "--skip", &snapshot.author, &status)?
+            }
+            RefMutation::AbortSequencer(kind) => {
+                self.recover_sequencer(repo, width, *kind, "--abort", &snapshot.author, &status)?
             }
             _ => {
                 self.change_branch(cwd, &snapshot.refs, operation)?;
@@ -804,6 +837,58 @@ impl Runner<'_> {
         Ok(result(NavigationOutcome::MergeCommitted))
     }
 
+    fn recover_sequencer(
+        &self,
+        repo: &TrustedRepository,
+        width: usize,
+        kind: SequencerKind,
+        flag: &str,
+        author: &CommitAuthor,
+        status: &RepositoryStatus,
+    ) -> Result<NavigationResult, GitError> {
+        validate_merge_files(repo)?;
+        repo.validate_sequencer_metadata(self.control)?;
+        if flag == "--continue"
+            && status
+                .entries
+                .iter()
+                .any(|entry| matches!(entry.kind, crate::EntryKind::Unmerged { .. }))
+        {
+            return Err(GitError::MergeDirty);
+        }
+        let builtin = match kind {
+            SequencerKind::CherryPick => Builtin::CherryPick,
+            SequencerKind::Revert => Builtin::Revert,
+        };
+        let identity = write::identity(author, None)?;
+        let output = self.run_policy(
+            Some(repo.repository().location()),
+            GitCommandSpec::new(builtin).arg(flag),
+            &[],
+            self.limits,
+            process::Policy::Author(&identity, false),
+            &[
+                "-c".into(),
+                "core.editor=true".into(),
+                "-c".into(),
+                "maintenance.auto=false".into(),
+                "-c".into(),
+                "rerere.enabled=false".into(),
+                "-c".into(),
+                "commit.gpgSign=false".into(),
+            ],
+        )?;
+        if !output.status.success() && sequencer_kind(repo, width)? == Some(kind) {
+            return Ok(result(NavigationOutcome::SequencerPending));
+        }
+        checked(output, false)?;
+        Ok(result(match flag {
+            "--continue" => NavigationOutcome::SequencerContinued,
+            "--skip" => NavigationOutcome::SequencerSkipped,
+            _ => NavigationOutcome::SequencerAborted,
+        }))
+    }
+
     fn abort_proof(
         &mut self,
         repo: &TrustedRepository,
@@ -894,6 +979,35 @@ impl Runner<'_> {
     }
 }
 
+fn navigation_operation_allowed(merge: &MergeState, operation: &RefMutation) -> bool {
+    match (merge, operation) {
+        (
+            MergeState::None,
+            RefMutation::Create(..)
+            | RefMutation::Switch(_)
+            | RefMutation::Rename(..)
+            | RefMutation::Delete(_)
+            | RefMutation::Merge(..)
+            | RefMutation::Squash(..)
+            | RefMutation::Stash(_)
+            | RefMutation::StashApply { .. }
+            | RefMutation::StashPop { .. }
+            | RefMutation::StashDrop { .. },
+        )
+        | (
+            MergeState::Active(_, _),
+            RefMutation::Finish(..) | RefMutation::Abort(_) | RefMutation::AbortConfirmed,
+        ) => true,
+        (
+            MergeState::Sequencer(active, _),
+            RefMutation::ContinueSequencer(target)
+            | RefMutation::SkipSequencer(target)
+            | RefMutation::AbortSequencer(target),
+        ) => active == target,
+        _ => false,
+    }
+}
+
 fn result(outcome: NavigationOutcome) -> NavigationResult {
     NavigationResult {
         outcome,
@@ -974,6 +1088,8 @@ fn validate_merge_files(repo: &TrustedRepository) -> Result<(), GitError> {
         "MERGE_HEAD",
         "MERGE_MSG",
         "MERGE_MODE",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
         "ORIG_HEAD",
         "AUTO_MERGE",
         "COMMIT_EDITMSG",
@@ -996,6 +1112,56 @@ fn validate_merge_files(repo: &TrustedRepository) -> Result<(), GitError> {
         }
     }
     Ok(())
+}
+
+fn blocking_rebase_or_autostash(repo: &TrustedRepository) -> Result<bool, GitError> {
+    for name in ["rebase-apply", "rebase-merge", "MERGE_AUTOSTASH"] {
+        match fs::symlink_metadata(repo.repository().git_dir().join(name)) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(GitError::io(error)),
+        }
+    }
+    Ok(false)
+}
+
+fn sequencer_kind(
+    repo: &TrustedRepository,
+    width: usize,
+) -> Result<Option<SequencerKind>, GitError> {
+    for (file, kind) in [
+        ("CHERRY_PICK_HEAD", SequencerKind::CherryPick),
+        ("REVERT_HEAD", SequencerKind::Revert),
+    ] {
+        let path = repo.repository().git_dir().join(file);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() <= 65 => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    if meta.nlink() != 1 {
+                        return Err(GitError::security("hard-linked Git transaction file"));
+                    }
+                }
+                meta
+            }
+            Ok(_) => return Err(GitError::security("redirected Git transaction file")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(GitError::io(error)),
+        };
+        let mut bytes = Vec::new();
+        File::open(&path)
+            .map_err(GitError::io)?
+            .take(66)
+            .read_to_end(&mut bytes)
+            .map_err(GitError::io)?;
+        if bytes.len() as u64 != meta.len() {
+            return Err(GitError::StaleSnapshot);
+        }
+        object(strip_line_end(&bytes)?, width)?;
+        return Ok(Some(kind));
+    }
+    Ok(None)
 }
 
 pub(super) fn incompatible(repo: &TrustedRepository) -> Result<bool, GitError> {

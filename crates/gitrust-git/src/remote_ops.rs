@@ -295,7 +295,10 @@ impl Runner<'_> {
                     | RemoteAction::RebaseLocal(_)
                     | RemoteAction::CheckoutReview { .. }
                     | RemoteAction::ContinueRebase
+                    | RemoteAction::ContinueRebaseOnDisk
+                    | RemoteAction::SkipRebase
                     | RemoteAction::AbortRebase
+                    | RemoteAction::AbortRebaseConfirmed
             )
         {
             return Err(GitError::UnsupportedRepositoryFeature(
@@ -354,6 +357,11 @@ impl Runner<'_> {
             RemoteAction::RebaseLocal(branch) => self.rebase_local(repo, width, request, branch)?,
             RemoteAction::ContinueRebase | RemoteAction::AbortRebase => {
                 self.recover_rebase(repo, width, request)?
+            }
+            RemoteAction::ContinueRebaseOnDisk
+            | RemoteAction::SkipRebase
+            | RemoteAction::AbortRebaseConfirmed => {
+                self.recover_rebase_on_disk(repo, width, request)?
             }
             operation => {
                 if snapshot.rebase
@@ -1178,6 +1186,47 @@ impl Runner<'_> {
         )
     }
 
+    fn recover_rebase_on_disk(
+        &self,
+        repo: &TrustedRepository,
+        width: usize,
+        request: &RemoteRequest,
+    ) -> Result<RemoteResult, GitError> {
+        let Some(rebase_dir) = rebase_path(repo)? else {
+            return Err(GitError::StaleSnapshot);
+        };
+        repo.validate_rebase_metadata(self.control)?;
+        let (flag, success) = match request.action {
+            RemoteAction::ContinueRebaseOnDisk => ("--continue", RemoteNotice::Integrated),
+            RemoteAction::SkipRebase => ("--skip", RemoteNotice::Integrated),
+            RemoteAction::AbortRebaseConfirmed => ("--abort", RemoteNotice::RebaseAborted),
+            _ => return Err(GitError::InvalidArgument("rebase recovery action")),
+        };
+        if flag != "--abort" {
+            if rebase_dir.file_name().is_some_and(|n| n == "rebase-merge") {
+                validate_rebase_merge_instructions(&rebase_dir, width)?;
+            }
+            if flag == "--continue" {
+                let current = self.fresh_status(repo, width, false)?;
+                if current
+                    .entries
+                    .iter()
+                    .any(|entry| matches!(entry.kind, crate::EntryKind::Unmerged { .. }))
+                {
+                    return Err(GitError::MergeDirty);
+                }
+            }
+        }
+        let (draft, _) = self.draft(repo, width, false)?;
+        self.rebase_command(
+            repo,
+            width,
+            GitCommandSpec::new(Builtin::Rebase).arg(flag),
+            &draft.author,
+            Some(success),
+        )
+    }
+
     fn rebase_command(
         &self,
         repo: &TrustedRepository,
@@ -1195,7 +1244,7 @@ impl Runner<'_> {
             process::Policy::Author(&identity, false),
             &[
                 "-c".into(),
-                "core.editor=/usr/bin/true".into(),
+                "core.editor=true".into(),
                 "-c".into(),
                 "maintenance.auto=false".into(),
                 "-c".into(),
@@ -1206,7 +1255,7 @@ impl Runner<'_> {
         )?;
         if !output.status.success() && rebase_path(repo)?.is_some() {
             let mut result = RemoteResult::new(RemoteNotice::RebasePending);
-            result.rebase = Some(Arc::new(self.rebase_proof(repo, width)?));
+            result.rebase = self.rebase_proof(repo, width).ok().map(Arc::new);
             return Ok(result);
         }
         checked(output, false)?;
@@ -1296,14 +1345,45 @@ fn bounded(path: &Path) -> Result<Vec<u8>, GitError> {
     Ok(bytes)
 }
 
-fn rebase_path(repo: &TrustedRepository) -> Result<Option<PathBuf>, GitError> {
-    let path = repo.repository().git_dir().join("rebase-merge");
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_dir() => Ok(Some(path)),
-        Ok(_) => Err(GitError::security("redirected rebase metadata")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(GitError::io(error)),
+fn validate_rebase_merge_instructions(path: &Path, width: usize) -> Result<(), GitError> {
+    for file in ["git-rebase-todo", "done"] {
+        let entry = path.join(file);
+        if matches!(fs::symlink_metadata(&entry), Err(err) if err.kind() == io::ErrorKind::NotFound)
+        {
+            continue;
+        }
+        let bytes = bounded(&entry)?;
+        for line in bytes.split(|&byte| byte == b'\n') {
+            if line.is_empty() || line.starts_with(b"#") {
+                continue;
+            }
+            let Some(id) = line
+                .strip_prefix(b"pick ")
+                .and_then(|line| line.split(|&byte| byte == b' ').next())
+            else {
+                return Err(GitError::UnsupportedRepositoryFeature(
+                    "rebase contains non-pick instructions",
+                ));
+            };
+            if id.len() < 4 || id.len() > width || !id.iter().all(u8::is_ascii_hexdigit) {
+                return Err(GitError::StaleSnapshot);
+            }
+        }
     }
+    Ok(())
+}
+
+fn rebase_path(repo: &TrustedRepository) -> Result<Option<PathBuf>, GitError> {
+    for name in ["rebase-merge", "rebase-apply"] {
+        let path = repo.repository().git_dir().join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => return Ok(Some(path)),
+            Ok(_) => return Err(GitError::security("redirected rebase metadata")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(GitError::io(error)),
+        }
+    }
+    Ok(None)
 }
 
 fn single_url(values: &[Option<RemoteEndpoint>]) -> Option<String> {

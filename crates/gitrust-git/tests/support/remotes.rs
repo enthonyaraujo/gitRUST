@@ -1138,3 +1138,128 @@ fn force_push_with_lease_succeeds_when_oid_matches_and_rejects_concurrent_remote
         fixture.oid("HEAD").as_str()
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)] // Exercise on-disk rebase continue, skip, abort, exec guard, and symlink guard.
+fn on_disk_rebase_recovery_supports_continue_skip_abort_and_rejects_exec_and_symlinks() {
+    let make_conflicting_rebase = || {
+        let (fixture, engine, repo) = setup();
+        fixture.write("conflict.txt", "base\n");
+        fixture.commit("base");
+        fixture.git(["switch", "-c", "topic"]);
+        fixture.write("conflict.txt", "topic\n");
+        fixture.commit("topic");
+        fixture.git(["switch", "main"]);
+        fixture.write("conflict.txt", "main\n");
+        let pre_rebase = fixture.commit("main");
+        let out = fixture_command(fixture.path())
+            .args(["rebase", "topic"])
+            .output()
+            .expect("start external rebase");
+        assert!(!out.status.success(), "expected rebase conflict");
+        (fixture, engine, repo, pre_rebase)
+    };
+
+    // 1. ContinueRebaseOnDisk rejects unmerged conflicts, then succeeds after staging resolution.
+    let (fixture, engine, repo, _) = make_conflicting_rebase();
+    assert!(snapshot(&engine, &repo).rebase);
+    assert!(matches!(
+        submit(
+            &engine,
+            Request::Remote(
+                repo.clone(),
+                Box::new(RemoteRequest {
+                    expected: snapshot(&engine, &repo),
+                    status: Some(Arc::new(status(&engine, &repo, false))),
+                    action: RemoteAction::ContinueRebaseOnDisk,
+                    bridge: None,
+                    progress: None,
+                    rebase: None,
+                }),
+            ),
+        )
+        .result,
+        Err(GitError::MergeDirty)
+    ));
+    fixture.write("conflict.txt", "resolved\n");
+    fixture.git(["add", "--", "conflict.txt"]);
+    assert_eq!(
+        run(&engine, &repo, RemoteAction::ContinueRebaseOnDisk),
+        RemoteNotice::Integrated
+    );
+    assert!(!snapshot(&engine, &repo).rebase);
+    assert_eq!(
+        fs::read(fixture.path().join("conflict.txt")).expect("resolved"),
+        b"resolved\n"
+    );
+
+    // 2. SkipRebase skips the conflicting commit cleanly.
+    let (fixture, engine, repo, _) = make_conflicting_rebase();
+    assert_eq!(
+        run(&engine, &repo, RemoteAction::SkipRebase),
+        RemoteNotice::Integrated
+    );
+    assert!(!snapshot(&engine, &repo).rebase);
+    assert_eq!(
+        fs::read(fixture.path().join("conflict.txt")).expect("skipped to topic"),
+        b"topic\n"
+    );
+
+    // 3. AbortRebaseConfirmed aborts even after local edits and restores pre-rebase HEAD.
+    let (fixture, engine, repo, pre_rebase) = make_conflicting_rebase();
+    fixture.write("conflict.txt", "manual edit before abort\n");
+    assert_eq!(
+        run(&engine, &repo, RemoteAction::AbortRebaseConfirmed),
+        RemoteNotice::RebaseAborted
+    );
+    assert!(!snapshot(&engine, &repo).rebase);
+    assert_eq!(fixture.oid("HEAD"), pre_rebase);
+
+    // 4. Security: malicious `exec` instruction in rebase-merge/git-rebase-todo is blocked.
+    let (fixture, engine, repo, _) = make_conflicting_rebase();
+    let marker = fixture.path().join("pwned");
+    let todo = fixture.path().join(".git/rebase-merge/git-rebase-todo");
+    fs::write(&todo, format!("exec touch \"{}\"\n", marker.display())).expect("inject exec");
+    fixture.write("conflict.txt", "resolved\n");
+    fixture.git(["add", "--", "conflict.txt"]);
+    let err = submit(
+        &engine,
+        Request::Remote(
+            repo.clone(),
+            Box::new(RemoteRequest {
+                expected: snapshot(&engine, &repo),
+                status: Some(Arc::new(status(&engine, &repo, false))),
+                action: RemoteAction::ContinueRebaseOnDisk,
+                bridge: None,
+                progress: None,
+                rebase: None,
+            }),
+        ),
+    )
+    .result
+    .expect_err("exec in git-rebase-todo must fail closed");
+    assert!(
+        matches!(
+            err,
+            GitError::UnsupportedRepositoryFeature("rebase contains non-pick instructions")
+        ),
+        "got {err:?}"
+    );
+    assert!(!marker.exists(), "exec command must never execute");
+
+    // 5. Security: symlink at .git/rebase-merge is rejected.
+    #[cfg(unix)]
+    {
+        let (fixture, engine, repo) = setup();
+        let outside = tempfile::tempdir().expect("outside");
+        std::os::unix::fs::symlink(outside.path(), fixture.path().join(".git/rebase-merge"))
+            .expect("symlink rebase-merge");
+        let err = submit(&engine, Request::Inspect(repo, Inspection::Remotes))
+            .result
+            .expect_err("symlinked rebase-merge must fail closed");
+        assert!(
+            matches!(err, GitError::SecurityPolicyViolation(_)),
+            "got {err:?}"
+        );
+    }
+}

@@ -780,3 +780,131 @@ fn stash_pop_conflict_preserves_stash_entry_and_reports_conflicts() {
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].id, stash_id.as_str());
 }
+
+#[test]
+#[allow(clippy::too_many_lines)] // Exercise on-disk merge, cherry-pick, revert recovery, and symlink guard.
+fn on_disk_recovery_handles_external_merge_cherry_pick_revert_and_rejects_symlinks() {
+    use gitrust_core::navigation::SequencerKind;
+
+    // 1. External CLI merge aborted cleanly across restart with AbortConfirmed.
+    let fixture = Fixture::new(&[]);
+    fixture.write("file.txt", "base\n");
+    fixture.commit("base");
+    fixture.git(["switch", "-c", "topic"]);
+    fixture.write("file.txt", "topic\n");
+    let topic_oid = fixture.commit("topic change");
+    fixture.git(["switch", "main"]);
+    fixture.write("file.txt", "main\n");
+    let main_oid = fixture.commit("main change");
+    fixture.git(["config", "--local", "user.name", "Fixture"]);
+    fixture.git(["config", "--local", "user.email", "fixture@example.invalid"]);
+
+    let merge = fixture_command(fixture.path())
+        .args(["merge", "topic"])
+        .output()
+        .expect("start external merge");
+    assert!(!merge.status.success());
+
+    let service = engine(EngineOptions::default());
+    let repo = trust(&service, fixture.path());
+    let TaskValue::Navigation(nav) = inspect(&service, &repo, Inspection::Navigation) else {
+        panic!("expected navigation");
+    };
+    assert!(matches!(nav.merge, MergeState::Active(_, 1)));
+    outcome(
+        run(&service, &repo, RefMutation::AbortConfirmed),
+        NavigationOutcome::MergeAborted,
+    );
+    assert_eq!(fixture.oid("HEAD"), main_oid);
+    assert!(!fixture.path().join(".git/MERGE_HEAD").exists());
+
+    // 2. External CLI cherry-pick: detect, resolve, continue cleanly.
+    let cp = fixture_command(fixture.path())
+        .args(["cherry-pick", topic_oid.as_str()])
+        .output()
+        .expect("start external cherry-pick");
+    assert!(!cp.status.success());
+    let TaskValue::Navigation(nav) = inspect(&service, &repo, Inspection::Navigation) else {
+        panic!("expected navigation");
+    };
+    assert_eq!(
+        nav.merge,
+        MergeState::Sequencer(SequencerKind::CherryPick, 1)
+    );
+    assert!(matches!(
+        run(
+            &service,
+            &repo,
+            RefMutation::ContinueSequencer(SequencerKind::CherryPick)
+        ),
+        Err(GitError::MergeDirty)
+    ));
+    fixture.write("file.txt", "resolved cherry-pick\n");
+    fixture.git(["add", "--", "file.txt"]);
+    outcome(
+        run(
+            &service,
+            &repo,
+            RefMutation::ContinueSequencer(SequencerKind::CherryPick),
+        ),
+        NavigationOutcome::SequencerContinued,
+    );
+    assert!(!fixture.path().join(".git/CHERRY_PICK_HEAD").exists());
+    assert_eq!(
+        fs::read(fixture.path().join("file.txt")).expect("resolved"),
+        b"resolved cherry-pick\n"
+    );
+
+    // 3. External CLI cherry-pick: skip works cleanly.
+    let cp2 = fixture_command(fixture.path())
+        .args(["cherry-pick", topic_oid.as_str()])
+        .output()
+        .expect("start second cherry-pick");
+    assert!(!cp2.status.success());
+    outcome(
+        run(
+            &service,
+            &repo,
+            RefMutation::SkipSequencer(SequencerKind::CherryPick),
+        ),
+        NavigationOutcome::SequencerSkipped,
+    );
+    assert!(!fixture.path().join(".git/CHERRY_PICK_HEAD").exists());
+
+    // 4. External CLI revert: detect and abort cleanly.
+    let rev = fixture_command(fixture.path())
+        .args(["revert", main_oid.as_str()])
+        .output()
+        .expect("start external revert");
+    assert!(!rev.status.success());
+    let TaskValue::Navigation(nav) = inspect(&service, &repo, Inspection::Navigation) else {
+        panic!("expected navigation");
+    };
+    assert_eq!(nav.merge, MergeState::Sequencer(SequencerKind::Revert, 1));
+    outcome(
+        run(
+            &service,
+            &repo,
+            RefMutation::AbortSequencer(SequencerKind::Revert),
+        ),
+        NavigationOutcome::SequencerAborted,
+    );
+    assert!(!fixture.path().join(".git/REVERT_HEAD").exists());
+
+    // 5. Symlink at CHERRY_PICK_HEAD is rejected by security policy.
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().expect("outside");
+        let target = outside.path().join("oid");
+        fs::write(&target, format!("{}\n", main_oid.as_str())).expect("write oid");
+        std::os::unix::fs::symlink(&target, fixture.path().join(".git/CHERRY_PICK_HEAD"))
+            .expect("symlink CHERRY_PICK_HEAD");
+        let err = submit(&service, Request::Inspect(repo, Inspection::Navigation))
+            .result
+            .expect_err("symlinked sequencer file must be rejected");
+        assert!(
+            matches!(err, GitError::SecurityPolicyViolation(_)),
+            "got {err:?}"
+        );
+    }
+}

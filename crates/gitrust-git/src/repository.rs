@@ -342,7 +342,21 @@ impl TrustedRepository {
     }
 
     pub(crate) fn validate_rebase_metadata(&self, control: Control<'_>) -> Result<(), GitError> {
-        validate_tree(&self.0.git_dir.join("rebase-merge"), control)
+        for dir in ["rebase-merge", "rebase-apply"] {
+            let path = self.0.git_dir.join(dir);
+            if metadata(&path)?.is_some() {
+                validate_tree(&path, control)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_sequencer_metadata(&self, control: Control<'_>) -> Result<(), GitError> {
+        let path = self.0.git_dir.join("sequencer");
+        if metadata(&path)?.is_some() {
+            validate_tree(&path, control)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn validate_worktrees(&self, control: Control<'_>) -> Result<(), GitError> {

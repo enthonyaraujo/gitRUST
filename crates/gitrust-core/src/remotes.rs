@@ -154,7 +154,10 @@ pub enum RemoteAction {
     },
     RebaseLocal(crate::navigation::Reference),
     ContinueRebase,
+    ContinueRebaseOnDisk,
+    SkipRebase,
     AbortRebase,
+    AbortRebaseConfirmed,
 }
 
 impl fmt::Debug for RemoteAction {

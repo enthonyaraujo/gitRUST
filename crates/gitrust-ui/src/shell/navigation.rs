@@ -7,7 +7,7 @@ use gitrust_core::{
     changes::{CommitAuthor, CommitDraft, CommitSigning},
     navigation::{
         BranchBase, Details, HistoryRow, Merge, NavigationCommand as Command, NavigationIntent,
-        NavigationNotice, NavigationView, Reference,
+        NavigationNotice, NavigationView, Reference, SequencerKind,
     },
     workspaces::Checkout,
 };
@@ -52,7 +52,10 @@ enum Form {
         subject: String,
     },
     Finish(String),
-    Abort,
+    Abort {
+        confirmed_discard: bool,
+    },
+    AbortSequencer(SequencerKind),
     Choose(MenuCommand),
 }
 
@@ -342,54 +345,72 @@ impl NavigationUi {
         }
     }
 
-    pub(super) fn status(&mut self, ui: &mut Ui, view: &NavigationView, l: Language, p: Palette) {
-        if let Merge::Active {
-            source,
-            unresolved,
-            can_abort,
-        } = &view.merge
-        {
-            ui.horizontal_wrapped(|ui| {
-                if *unresolved == 0 {
-                    ui.colored_label(
-                        p.success,
-                        l.local("Merge ready to finish", "Merge pronto para conclusão"),
-                    );
-                } else {
-                    ui.colored_label(
-                        p.warning,
-                        format!(
-                            "{} · {unresolved}",
-                            l.local(
-                                "Merge in progress, conflicts pending",
-                                "Merge em andamento, conflitos pendentes"
-                            )
-                        ),
-                    );
-                }
-                if ui
-                    .add_enabled(
-                        !view.busy && *unresolved == 0,
-                        Button::new(l.local("Finish merge", "Concluir merge")),
-                    )
-                    .clicked()
-                {
-                    self.open(view, Form::Finish(source.clone()));
-                }
-                if ui
-                    .add_enabled(
-                        !view.busy && *can_abort,
-                        Button::new(l.local("Abort merge", "Abortar merge")),
-                    )
-                    .clicked()
-                {
-                    self.open(view, Form::Abort);
-                }
-            });
+    pub(super) fn status(
+        &mut self,
+        ui: &mut Ui,
+        view: &NavigationView,
+        l: Language,
+        p: Palette,
+    ) -> Option<NavigationIntent> {
+        let mut dispatched = None;
+        match &view.merge {
+            Merge::Active {
+                source,
+                unresolved,
+                can_abort,
+            } => {
+                ui.horizontal_wrapped(|ui| {
+                    if *unresolved == 0 {
+                        ui.colored_label(
+                            p.success,
+                            l.local("Merge ready to finish", "Merge pronto para conclusão"),
+                        );
+                    } else {
+                        ui.colored_label(
+                            p.warning,
+                            format!(
+                                "{} · {unresolved}",
+                                l.local(
+                                    "Merge in progress, conflicts pending",
+                                    "Merge em andamento, conflitos pendentes"
+                                )
+                            ),
+                        );
+                    }
+                    if ui
+                        .add_enabled(
+                            !view.busy && *unresolved == 0,
+                            Button::new(l.local("Finish merge", "Concluir merge")),
+                        )
+                        .clicked()
+                    {
+                        self.open(view, Form::Finish(source.clone()));
+                    }
+                    if ui
+                        .add_enabled(
+                            !view.busy,
+                            Button::new(l.local("Abort merge", "Abortar merge")),
+                        )
+                        .clicked()
+                    {
+                        self.open(
+                            view,
+                            Form::Abort {
+                                confirmed_discard: !*can_abort,
+                            },
+                        );
+                    }
+                });
+            }
+            Merge::Sequencer { kind, unresolved } => {
+                dispatched = self.sequencer_status(ui, view, *kind, *unresolved, l, p);
+            }
+            Merge::None | Merge::Incompatible => {}
         }
         if let Some(notice) = view.notice.filter(|notice| actionable_notice(*notice)) {
             ui.label(notice_text(notice, l));
         }
+        dispatched
     }
 
     fn open(&mut self, view: &NavigationView, form: Form) {
@@ -427,21 +448,7 @@ impl NavigationUi {
         if let Form::Choose(command) = form {
             return self.choose_dialog(ui, view, l, p, command);
         }
-        let heading = match &form {
-            Form::Create(_) => l.local("Create branch", "Criar branch"),
-            Form::Rename(_) => l.local("Rename branch", "Renomear branch"),
-            Form::Delete(_) => l.local("Delete integrated branch", "Excluir branch integrada"),
-            Form::Merge(_) => l.local("Review merge", "Revisar merge"),
-            Form::Squash(_) => l.local("Confirm squash merge", "Confirmar merge com squash"),
-            Form::Rebase(_) => l.local("Confirm rebase", "Confirmar rebase"),
-            Form::Stash => l.local("Stash working changes", "Guardar alterações locais"),
-            Form::DropStash { .. } => {
-                l.local("Drop stash permanently", "Descartar stash permanentemente")
-            }
-            Form::Finish(_) => l.local("Create merge commit", "Criar commit de merge"),
-            Form::Abort => l.local("Confirm merge abort", "Confirmar aborto do merge"),
-            Form::Choose(_) => unreachable!(),
-        };
+        let heading = form_heading(&form, l);
         let dialog = c::modal(ui, "navigation-operation", p, heading, |ui| {
             ScrollArea::vertical()
                 .max_height((ui.ctx().content_rect().height() - 124.0).max(76.0))
@@ -449,8 +456,13 @@ impl NavigationUi {
                     self.form_content(ui, &form, checkout, l, p);
                 });
             ui.horizontal_wrapped(|ui| {
-                let destructive =
-                    matches!(form, Form::DropStash { .. } | Form::Delete(_) | Form::Abort);
+                let destructive = matches!(
+                    form,
+                    Form::DropStash { .. }
+                        | Form::Delete(_)
+                        | Form::Abort { .. }
+                        | Form::AbortSequencer(_)
+                );
                 if destructive {
                     let cancel = ui.button(l.text(Text::Cancel));
                     if ui.memory(|memory| memory.focused().is_none()) {
@@ -473,44 +485,111 @@ impl NavigationUi {
             .inner
         });
         if dialog.inner.0 {
-            let command = match form {
-                Form::Create(base) => Command::Create(self.input.trim().to_owned(), base),
-                Form::Rename(branch) => Command::Rename(branch, self.input.trim().to_owned()),
-                Form::Delete(branch) => Command::Delete(branch),
-                Form::Merge(branch) => Command::Merge(branch, self.author.clone()),
-                Form::Squash(branch) => Command::Squash(branch, self.author.clone()),
-                Form::Rebase(branch) => Command::Rebase(branch),
-                Form::Stash => {
-                    let message = self.input.trim();
-                    Command::Stash((!message.is_empty()).then(|| message.to_owned()))
-                }
-                Form::DropStash { index, id, .. } => Command::StashDrop {
-                    index,
-                    expected_id: id,
-                },
-                Form::Finish(source) => Command::Finish(
-                    source,
-                    CommitDraft {
-                        title: self.input.clone(),
-                        description: self.body.clone(),
-                        author: self.author.clone(),
-                        signing: match self.signing {
-                            Signing::None => CommitSigning::None,
-                            Signing::Gpg => CommitSigning::OpenPgp(self.key.trim().to_owned()),
-                            Signing::Ssh => CommitSigning::Ssh(PathBuf::from(self.key.trim())),
-                        },
-                        amend: false,
-                    },
-                ),
-                Form::Abort => Command::Abort,
-                Form::Choose(_) => unreachable!(),
-            };
-            return Some(intent(view, command));
+            return Some(intent(view, self.form_command(form)));
         }
         if !dialog.inner.1 && !dialog.should_close() {
             self.form = Some((version, form));
         }
         None
+    }
+
+    fn sequencer_status(
+        &mut self,
+        ui: &mut Ui,
+        view: &NavigationView,
+        kind: SequencerKind,
+        unresolved: usize,
+        l: Language,
+        p: Palette,
+    ) -> Option<NavigationIntent> {
+        let mut dispatched = None;
+        let op = sequencer_name(kind, l);
+        ui.horizontal_wrapped(|ui| {
+            if unresolved == 0 {
+                ui.colored_label(
+                    p.success,
+                    format!(
+                        "{op}: {}",
+                        l.local("ready to continue", "pronto para continuar")
+                    ),
+                );
+            } else {
+                ui.colored_label(
+                    p.warning,
+                    format!(
+                        "{op} {} · {unresolved}",
+                        l.local(
+                            "in progress, conflicts pending",
+                            "em andamento, conflitos pendentes"
+                        )
+                    ),
+                );
+            }
+            if ui
+                .add_enabled(
+                    !view.busy && unresolved == 0,
+                    Button::new(l.local("Continue", "Continuar")),
+                )
+                .clicked()
+            {
+                dispatched = Some(intent(view, Command::ContinueSequencer(kind)));
+            }
+            if ui
+                .add_enabled(!view.busy, Button::new(l.local("Skip", "Pular")))
+                .clicked()
+            {
+                dispatched = Some(intent(view, Command::SkipSequencer(kind)));
+            }
+            if ui
+                .add_enabled(!view.busy, Button::new(l.local("Abort…", "Abortar…")))
+                .clicked()
+            {
+                self.open(view, Form::AbortSequencer(kind));
+            }
+        });
+        dispatched
+    }
+
+    fn form_command(&self, form: Form) -> Command {
+        match form {
+            Form::Create(base) => Command::Create(self.input.trim().to_owned(), base),
+            Form::Rename(branch) => Command::Rename(branch, self.input.trim().to_owned()),
+            Form::Delete(branch) => Command::Delete(branch),
+            Form::Merge(branch) => Command::Merge(branch, self.author.clone()),
+            Form::Squash(branch) => Command::Squash(branch, self.author.clone()),
+            Form::Rebase(branch) => Command::Rebase(branch),
+            Form::Stash => {
+                let message = self.input.trim();
+                Command::Stash((!message.is_empty()).then(|| message.to_owned()))
+            }
+            Form::DropStash { index, id, .. } => Command::StashDrop {
+                index,
+                expected_id: id,
+            },
+            Form::Finish(source) => Command::Finish(
+                source,
+                CommitDraft {
+                    title: self.input.clone(),
+                    description: self.body.clone(),
+                    author: self.author.clone(),
+                    signing: match self.signing {
+                        Signing::None => CommitSigning::None,
+                        Signing::Gpg => CommitSigning::OpenPgp(self.key.trim().to_owned()),
+                        Signing::Ssh => CommitSigning::Ssh(PathBuf::from(self.key.trim())),
+                    },
+                    amend: false,
+                },
+            ),
+            Form::Abort { confirmed_discard } => {
+                if confirmed_discard {
+                    Command::AbortConfirmed
+                } else {
+                    Command::Abort
+                }
+            }
+            Form::AbortSequencer(kind) => Command::AbortSequencer(kind),
+            Form::Choose(_) => unreachable!(),
+        }
     }
 
     fn stash_dialog(
@@ -703,37 +782,35 @@ impl NavigationUi {
                 ui.label(l.local("Git requires a clean index and worktree. A three-way merge pauses for a commit.", "O Git exige o index e a árvore de trabalho limpos. O merge de três vias pausa para o commit."));
                 author(ui, &mut self.author, l);
             }
-            Form::Finish(_) => {
-                field(ui, l.local("Title", "Título"), &mut self.input);
-                let label = ui.label(l.local("Description", "Descrição"));
-                ui.add(
-                    TextEdit::multiline(&mut self.body)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(2),
-                )
-                .labelled_by(label.id);
-                author(ui, &mut self.author, l);
-                c::tabs(
-                    ui,
-                    &mut self.signing,
-                    &[
-                        (Signing::None, l.local("Unsigned", "Sem assinatura")),
-                        (Signing::Gpg, "GPG"),
-                        (Signing::Ssh, "SSH"),
-                    ],
-                    p,
-                );
-                if self.signing != Signing::None {
-                    let key = if self.signing == Signing::Gpg {
-                        l.local("Key fingerprint", "Impressão digital da chave")
-                    } else {
-                        l.local("Absolute key path", "Caminho absoluto da chave")
-                    };
-                    field(ui, key, &mut self.key);
+            Form::Finish(_) => self.finish_merge_fields(ui, l, p),
+            Form::Abort { confirmed_discard } => {
+                if *confirmed_discard {
+                    ui.colored_label(
+                        p.warning,
+                        l.local(
+                            "This merge was started outside this session or edited since it began. Aborting will discard conflict edits and restore the pre-merge state.",
+                            "Este merge foi iniciado fora desta sessão ou editado desde o início. Abortar descartará as edições de conflito e restaurará o estado anterior ao merge.",
+                        ),
+                    );
+                } else {
+                    ui.label(l.local(
+                        "Restore the pre-merge state. Aborting discards pending merge changes.",
+                        "Restaurar o estado anterior ao merge. Abortar descarta as alterações pendentes do merge.",
+                    ));
                 }
             }
-            Form::Abort => {
-                ui.label(l.local("Restore the pre-merge state. Aborting is blocked if the merge content has changed.", "Restaurar o estado anterior ao merge. O aborto é bloqueado se o conteúdo do merge tiver mudado."));
+            Form::AbortSequencer(kind) => {
+                let op = sequencer_name(*kind, l);
+                ui.colored_label(
+                    p.warning,
+                    format!(
+                        "{op}: {}",
+                        l.local(
+                            "Aborting discards pending conflict edits and restores the branch to its previous commit.",
+                            "Abortar descarta edições de conflito pendentes e restaura a branch para o commit anterior."
+                        )
+                    ),
+                );
             }
             Form::Squash(branch) => {
                 ui.strong(&branch.label);
@@ -769,6 +846,61 @@ impl NavigationUi {
             }
             Form::Choose(_) => unreachable!(),
         }
+    }
+
+    fn finish_merge_fields(&mut self, ui: &mut Ui, l: Language, p: Palette) {
+        field(ui, l.local("Title", "Título"), &mut self.input);
+        let label = ui.label(l.local("Description", "Descrição"));
+        ui.add(
+            TextEdit::multiline(&mut self.body)
+                .desired_width(f32::INFINITY)
+                .desired_rows(2),
+        )
+        .labelled_by(label.id);
+        author(ui, &mut self.author, l);
+        c::tabs(
+            ui,
+            &mut self.signing,
+            &[
+                (Signing::None, l.local("Unsigned", "Sem assinatura")),
+                (Signing::Gpg, "GPG"),
+                (Signing::Ssh, "SSH"),
+            ],
+            p,
+        );
+        if self.signing != Signing::None {
+            let key = if self.signing == Signing::Gpg {
+                l.local("Key fingerprint", "Impressão digital da chave")
+            } else {
+                l.local("Absolute key path", "Caminho absoluto da chave")
+            };
+            field(ui, key, &mut self.key);
+        }
+    }
+}
+
+fn form_heading(form: &Form, l: Language) -> &'static str {
+    match form {
+        Form::Create(_) => l.local("Create branch", "Criar branch"),
+        Form::Rename(_) => l.local("Rename branch", "Renomear branch"),
+        Form::Delete(_) => l.local("Delete integrated branch", "Excluir branch integrada"),
+        Form::Merge(_) => l.local("Review merge", "Revisar merge"),
+        Form::Squash(_) => l.local("Confirm squash merge", "Confirmar merge com squash"),
+        Form::Rebase(_) => l.local("Confirm rebase", "Confirmar rebase"),
+        Form::Stash => l.local("Stash working changes", "Guardar alterações locais"),
+        Form::DropStash { .. } => {
+            l.local("Drop stash permanently", "Descartar stash permanentemente")
+        }
+        Form::Finish(_) => l.local("Create merge commit", "Criar commit de merge"),
+        Form::Abort { .. } => l.local("Confirm merge abort", "Confirmar aborto do merge"),
+        Form::AbortSequencer(SequencerKind::CherryPick) => l.local(
+            "Confirm cherry-pick abort",
+            "Confirmar aborto do cherry-pick",
+        ),
+        Form::AbortSequencer(SequencerKind::Revert) => {
+            l.local("Confirm revert abort", "Confirmar aborto do revert")
+        }
+        Form::Choose(_) => unreachable!(),
     }
 }
 
@@ -899,6 +1031,13 @@ fn notice_text(notice: NavigationNotice, l: Language) -> &'static str {
         ),
         N::MergeCommitted => l.local("Merge commit created.", "Commit de merge criado."),
         N::MergeAborted => l.local("Merge aborted.", "Merge abortado."),
+        N::SequencerPending => l.local(
+            "Operation paused on another conflict. Resolve conflicts in Changes and continue.",
+            "Operação pausada em outro conflito. Resolva os conflitos em Alterações e continue.",
+        ),
+        N::SequencerContinued => l.local("Operation continued.", "Operação continuada."),
+        N::SequencerSkipped => l.local("Commit skipped.", "Commit pulado."),
+        N::SequencerAborted => l.local("Operation aborted.", "Operação abortada."),
         N::Stale => l.local(
             "Repository changed. Refresh and review the current state.",
             "O repositório mudou. Atualize e revise o estado atual.",
@@ -943,8 +1082,16 @@ fn notice_text(notice: NavigationNotice, l: Language) -> &'static str {
     }
 }
 
+fn sequencer_name(kind: SequencerKind, l: Language) -> &'static str {
+    match kind {
+        SequencerKind::CherryPick => l.local("Cherry-pick", "Cherry-pick"),
+        SequencerKind::Revert => l.local("Revert", "Revert"),
+    }
+}
+
 pub(super) fn has_status(view: &NavigationView) -> bool {
-    matches!(view.merge, Merge::Active { .. }) || view.notice.is_some_and(actionable_notice)
+    matches!(view.merge, Merge::Active { .. } | Merge::Sequencer { .. })
+        || view.notice.is_some_and(actionable_notice)
 }
 
 fn actionable_notice(notice: NavigationNotice) -> bool {
@@ -960,5 +1107,8 @@ fn actionable_notice(notice: NavigationNotice) -> bool {
             | NavigationNotice::StashDropped
             | NavigationNotice::MergeCommitted
             | NavigationNotice::MergeAborted
+            | NavigationNotice::SequencerContinued
+            | NavigationNotice::SequencerSkipped
+            | NavigationNotice::SequencerAborted
     )
 }

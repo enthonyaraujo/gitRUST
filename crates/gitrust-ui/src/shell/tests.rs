@@ -1913,3 +1913,144 @@ fn guided_conflict_bar_displays_marker_counts_and_dispatches_ours_theirs_and_edi
                 )
     ));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)] // Exercise on-disk rebase and sequencer recovery banners.
+fn on_disk_recovery_banners_offer_continue_skip_and_confirmed_abort() {
+    use gitrust_core::{
+        changes::ChangesView,
+        navigation::{Merge, NavigationCommand, NavigationView, SequencerKind},
+        remotes::{RebaseState, RemoteAction, RemotesView},
+        workspaces::{
+            Activity, ChangeCounts, Checkout, RepositorySafety, RepositoryView, Workspace,
+        },
+    };
+
+    let ctx = Context::default();
+    let mut shell = Desktop::new(&ctx, UiOptions::default());
+    shell.enable_repository_management();
+
+    let click = |shell: &mut Desktop, target: &str, time: f64| {
+        let _ = render(&ctx, shell, input(time));
+        ctx.disable_accesskit();
+        ctx.enable_accesskit();
+        let tree = render(&ctx, shell, input(time + 0.01))
+            .platform_output
+            .accesskit_update
+            .expect("accessibility tree");
+        let bounds = tree
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some(target))
+                    .then(|| node.bounds())
+                    .flatten()
+            })
+            .unwrap_or_else(|| panic!("missing button {target}"));
+        #[allow(clippy::cast_possible_truncation)]
+        let pos = Pos2::new(
+            f64::midpoint(bounds.x0, bounds.x1) as f32,
+            f64::midpoint(bounds.y0, bounds.y1) as f32,
+        );
+        let _ = render(
+            &ctx,
+            shell,
+            RawInput {
+                events: vec![Event::PointerMoved(pos)],
+                ..input(time + 0.02)
+            },
+        );
+        for (pressed, dt) in [(true, 0.03), (false, 0.04)] {
+            let _ = render(
+                &ctx,
+                shell,
+                RawInput {
+                    events: vec![Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..input(time + dt)
+                },
+            );
+        }
+    };
+
+    // 1. Unverified on-disk rebase offers Continue (on-disk), Skip, and confirmed Abort.
+    shell.set_repository_view(RepositoryView {
+        git_available: true,
+        activity: Activity::Idle,
+        active: Some(Workspace {
+            path: "/fixture".into(),
+            checkout: Checkout::Detached("1234567".into()),
+            has_remote: false,
+            changes: Some(ChangeCounts::default()),
+            safety: RepositorySafety::default(),
+        }),
+        changes: Some(ChangesView::default()),
+        remotes: Some(RemotesView {
+            version: 11,
+            rebase: RebaseState::Unverified,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let _ = render(&ctx, &mut shell, input(0.0));
+    let _ = shell.take_repository_action();
+    click(&mut shell, "Continue rebase", 0.1);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Remote(intent))
+            if intent.version == 11 && matches!(intent.action, RemoteAction::ContinueRebaseOnDisk)
+    ));
+    click(&mut shell, "Skip commit", 0.2);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Remote(intent))
+            if intent.version == 11 && matches!(intent.action, RemoteAction::SkipRebase)
+    ));
+    click(&mut shell, "Abort rebase", 0.3);
+    assert!(shell.take_repository_action().is_none());
+    click(&mut shell, "Confirm rebase abort", 0.5);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Remote(intent))
+            if intent.version == 11 && matches!(intent.action, RemoteAction::AbortRebaseConfirmed)
+    ));
+
+    // 2. Interrupted cherry-pick offers Continue, Skip, and confirmed Abort.
+    shell.set_repository_view(RepositoryView {
+        git_available: true,
+        activity: Activity::Idle,
+        active: Some(Workspace {
+            path: "/fixture".into(),
+            checkout: Checkout::Branch("main".into()),
+            has_remote: false,
+            changes: Some(ChangeCounts::default()),
+            safety: RepositorySafety::default(),
+        }),
+        changes: Some(ChangesView::default()),
+        navigation: Some(NavigationView {
+            version: 12,
+            merge: Merge::Sequencer {
+                kind: SequencerKind::CherryPick,
+                unresolved: 0,
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let _ = render(&ctx, &mut shell, input(0.6));
+    let _ = shell.take_repository_action();
+    click(&mut shell, "Continue", 0.7);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Navigate(intent))
+            if intent.version == 12
+                && matches!(
+                    intent.command,
+                    NavigationCommand::ContinueSequencer(SequencerKind::CherryPick)
+                )
+    ));
+}

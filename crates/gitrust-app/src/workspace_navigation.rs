@@ -198,6 +198,10 @@ impl Coordinator {
                 .clone()
                 .map(RefMutation::Abort)
                 .ok_or(GitError::StaleSnapshot),
+            NavigationCommand::AbortConfirmed => Ok(RefMutation::AbortConfirmed),
+            NavigationCommand::ContinueSequencer(kind) => Ok(RefMutation::ContinueSequencer(kind)),
+            NavigationCommand::SkipSequencer(kind) => Ok(RefMutation::SkipSequencer(kind)),
+            NavigationCommand::AbortSequencer(kind) => Ok(RefMutation::AbortSequencer(kind)),
             _ => return,
         };
         let command = match command {
@@ -390,6 +394,7 @@ impl Coordinator {
                 unresolved,
                 can_abort: self.navigation.abort.is_some(),
             },
+            MergeState::Sequencer(kind, unresolved) => Merge::Sequencer { kind, unresolved },
             MergeState::Other => Merge::Incompatible,
             MergeState::None => {
                 self.navigation.abort = None;
@@ -583,6 +588,10 @@ fn notice(outcome: NavigationOutcome) -> NavigationNotice {
         NavigationOutcome::StashConflicts => NavigationNotice::StashConflicts,
         NavigationOutcome::MergeCommitted => NavigationNotice::MergeCommitted,
         NavigationOutcome::MergeAborted => NavigationNotice::MergeAborted,
+        NavigationOutcome::SequencerPending => NavigationNotice::SequencerPending,
+        NavigationOutcome::SequencerContinued => NavigationNotice::SequencerContinued,
+        NavigationOutcome::SequencerSkipped => NavigationNotice::SequencerSkipped,
+        NavigationOutcome::SequencerAborted => NavigationNotice::SequencerAborted,
     }
 }
 

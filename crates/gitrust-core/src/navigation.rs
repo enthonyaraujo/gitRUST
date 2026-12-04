@@ -65,6 +65,12 @@ pub struct Details {
     pub files: Vec<HistoryFile>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SequencerKind {
+    CherryPick,
+    Revert,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum Merge {
     #[default]
@@ -73,6 +79,10 @@ pub enum Merge {
         source: String,
         unresolved: usize,
         can_abort: bool,
+    },
+    Sequencer {
+        kind: SequencerKind,
+        unresolved: usize,
     },
     Incompatible,
 }
@@ -92,6 +102,10 @@ pub enum NavigationNotice {
     StashConflicts,
     MergeCommitted,
     MergeAborted,
+    SequencerPending,
+    SequencerContinued,
+    SequencerSkipped,
+    SequencerAborted,
     Stale,
     InvalidRef,
     Occupied,
@@ -183,4 +197,8 @@ pub enum NavigationCommand {
     Rebase(Reference),
     Finish(String, CommitDraft),
     Abort,
+    AbortConfirmed,
+    ContinueSequencer(SequencerKind),
+    SkipSequencer(SequencerKind),
+    AbortSequencer(SequencerKind),
 }
