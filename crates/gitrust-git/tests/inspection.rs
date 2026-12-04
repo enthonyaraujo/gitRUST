@@ -1473,7 +1473,14 @@ mod writes {
         assert!(reviewed[1].display().binary);
         f.write("tracked", b"changed since review\n");
         assert!(matches!(
-            write(&e, &r, MutationAction::Discard(reviewed)),
+            write(
+                &e,
+                &r,
+                MutationAction::Discard {
+                    patches: reviewed,
+                    mode: gitrust_core::changes::DiscardMode::Permanent,
+                },
+            ),
             Err(GitError::StaleSnapshot)
         ));
         assert!(f.path().join("new").exists());
@@ -1491,27 +1498,40 @@ mod writes {
         ));
         assert_eq!(fs::read(&lock).expect("lock preserved"), b"external lock");
         fs::remove_file(lock).expect("release fixture lock");
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         write(
             &e,
             &r,
-            MutationAction::Discard(review(&e, &r, vec![key1, key2])),
+            MutationAction::Discard {
+                patches: review(&e, &r, vec![key1, key2]),
+                mode: gitrust_core::changes::DiscardMode::Permanent,
+            },
         )
         .expect("confirmed discard");
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        write(&e, &r, MutationAction::Discard(review(&e, &r, vec![key1])))
-            .expect("confirmed discard");
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        write(
+            &e,
+            &r,
+            MutationAction::Discard {
+                patches: review(&e, &r, vec![key1]),
+                mode: gitrust_core::changes::DiscardMode::Permanent,
+            },
+        )
+        .expect("confirmed discard");
         assert_eq!(
             fs::read(f.path().join("tracked")).expect("worktree"),
             b"index\n"
         );
         assert_eq!(f.git(["show", ":tracked"]).stdout, b"index\n");
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         assert!(!f.path().join("new").exists());
         write(
             &e,
             &r,
-            MutationAction::Discard(review(&e, &r, vec![key(ChangeSide::Staged, "tracked")])),
+            MutationAction::Discard {
+                patches: review(&e, &r, vec![key(ChangeSide::Staged, "tracked")]),
+                mode: gitrust_core::changes::DiscardMode::Permanent,
+            },
         )
         .expect("confirmed staged discard");
         assert_eq!(
@@ -2150,6 +2170,182 @@ mod writes {
                 "undoing a merge commit"
             ))
         ));
+    }
+
+    #[test]
+    fn discard_all_with_staged_and_unstaged_on_same_file_restores_both_atomically() {
+        use gitrust_core::changes::DiscardMode;
+
+        let f = Fixture::new(&[]);
+        f.write("both.txt", b"head\n");
+        f.commit("base");
+        f.write("both.txt", b"staged\n");
+        f.git(["add", "--", "both.txt"]);
+        f.write("both.txt", b"unstaged\n");
+        f.write("added.txt", b"newly staged\n");
+        f.git(["add", "--", "added.txt"]);
+        f.write("extra.txt", b"untracked\n");
+
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+
+        // Discarding ONLY staged while unstaged exists on the same file must still fail closed.
+        let staged_only = submit(
+            &e,
+            Request::Inspect(
+                r.clone(),
+                Inspection::DiscardReview(vec![key(ChangeSide::Staged, "both.txt")]),
+            ),
+        )
+        .result;
+        assert!(matches!(
+            staged_only,
+            Err(GitError::UnsupportedRepositoryFeature(
+                "staged discard would overwrite unstaged content"
+            ))
+        ));
+
+        // Discarding all rows together (including staged + unstaged for both.txt) succeeds cleanly.
+        let all_keys = vec![
+            key(ChangeSide::Staged, "both.txt"),
+            key(ChangeSide::Unstaged, "both.txt"),
+            key(ChangeSide::Staged, "added.txt"),
+            key(ChangeSide::Untracked, "extra.txt"),
+        ];
+        let patches = review(&e, &r, all_keys);
+        write(
+            &e,
+            &r,
+            MutationAction::Discard {
+                patches,
+                mode: DiscardMode::Permanent,
+            },
+        )
+        .expect("discard all");
+        assert_eq!(
+            fs::read(f.path().join("both.txt")).expect("both"),
+            b"head\n"
+        );
+        assert_eq!(f.git(["show", ":both.txt"]).stdout, b"head\n");
+        assert!(!f.path().join("added.txt").exists());
+        assert!(!f.path().join("extra.txt").exists());
+        assert_eq!(status(&e, &r, false).entries.len(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "invoked in a child process with an isolated XDG_DATA_HOME"]
+    fn fixture_isolated_trash_discard_child() {
+        use gitrust_core::changes::DiscardMode;
+
+        let mode = std::env::var("GITRUST_TRASH_TEST_CASE").expect("test case");
+        let f = Fixture::new(&[]);
+        f.commit("base");
+        f.write("untracked.txt", b"recoverable payload\n");
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+        let patches = review(&e, &r, vec![key(ChangeSide::Untracked, "untracked.txt")]);
+
+        match mode.as_str() {
+            "trash_ok" => {
+                write(
+                    &e,
+                    &r,
+                    MutationAction::Discard {
+                        patches,
+                        mode: DiscardMode::Trash,
+                    },
+                )
+                .expect("move untracked file to isolated OS Trash");
+                assert!(!f.path().join("untracked.txt").exists());
+                let xdg = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("XDG_DATA_HOME"));
+                assert_eq!(
+                    fs::read(xdg.join("Trash/files/untracked.txt")).expect("trashed file bytes"),
+                    b"recoverable payload\n"
+                );
+                let info = fs::read_to_string(xdg.join("Trash/info/untracked.txt.trashinfo"))
+                    .expect("trashinfo");
+                assert!(info.contains("[Trash Info]") && info.contains("untracked.txt"));
+            }
+            "trash_unavailable" => {
+                let err = write(
+                    &e,
+                    &r,
+                    MutationAction::Discard {
+                        patches: patches.clone(),
+                        mode: DiscardMode::Trash,
+                    },
+                )
+                .expect_err("unavailable Trash must fail closed");
+                assert!(matches!(err, GitError::TrashUnavailable), "got {err:?}");
+                assert_eq!(
+                    fs::read(f.path().join("untracked.txt")).expect("file preserved on failure"),
+                    b"recoverable payload\n"
+                );
+                // Explicit permanent fallback succeeds afterwards.
+                write(
+                    &e,
+                    &r,
+                    MutationAction::Discard {
+                        patches,
+                        mode: DiscardMode::Permanent,
+                    },
+                )
+                .expect("explicit permanent fallback");
+                assert!(!f.path().join("untracked.txt").exists());
+            }
+            other => panic!("unknown case {other}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn discard_untracked_moves_to_isolated_os_trash_and_fails_closed_when_unavailable() {
+        let exe = std::env::current_exe().expect("test binary");
+
+        // Case 1: valid isolated XDG_DATA_HOME moves file to Trash/files with .trashinfo.
+        let isolated_xdg = tempfile::tempdir().expect("isolated XDG_DATA_HOME");
+        let ok_out = Command::new(&exe)
+            .args([
+                "--exact",
+                "writes::fixture_isolated_trash_discard_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("XDG_DATA_HOME", isolated_xdg.path())
+            .env("GITRUST_TRASH_TEST_CASE", "trash_ok")
+            .output()
+            .expect("spawn trash_ok child");
+        assert!(
+            ok_out.status.success(),
+            "trash_ok child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&ok_out.stdout),
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+
+        // Case 2: invalid XDG_DATA_HOME (regular file instead of directory) fails closed with
+        // TrashUnavailable, preserves file untouched, then allows explicit Permanent fallback.
+        let blocked = tempfile::tempdir().expect("blocked dir");
+        let blocking_file = blocked.path().join("not-a-dir");
+        fs::write(&blocking_file, b"block").expect("blocking file");
+        let fail_out = Command::new(&exe)
+            .args([
+                "--exact",
+                "writes::fixture_isolated_trash_discard_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("XDG_DATA_HOME", &blocking_file)
+            .env("HOME", &blocking_file)
+            .env("GITRUST_TRASH_TEST_CASE", "trash_unavailable")
+            .output()
+            .expect("spawn trash_unavailable child");
+        assert!(
+            fail_out.status.success(),
+            "trash_unavailable child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&fail_out.stdout),
+            String::from_utf8_lossy(&fail_out.stderr)
+        );
     }
 }
 

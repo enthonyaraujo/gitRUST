@@ -10,7 +10,8 @@ use egui::{Id, Panel, RichText, ScrollArea, TextEdit, Ui};
 use gitrust_core::{
     changes::{
         ChangeKey, ChangeSide, ChangedPath, ChangesCommand, ChangesIntent, ChangesNotice,
-        ChangesView, CommitDraft, CommitSigning, DiscardReview, LastCommitSummary, PatchSelection,
+        ChangesView, CommitDraft, CommitSigning, DiscardMode, DiscardReview, LastCommitSummary,
+        PatchSelection,
     },
     workspaces::{Checkout, Workspace},
 };
@@ -642,6 +643,24 @@ impl ChangesUi {
                         .collect(),
                 ));
             }
+            if ui
+                .add_enabled(
+                    view.rows
+                        .iter()
+                        .any(|row| row.key.side != ChangeSide::Conflict),
+                    egui::Button::new(l.local("Discard all…", "Descartar tudo…")),
+                )
+                .clicked()
+            {
+                return Some(ChangesCommand::ReviewDiscard(
+                    view.rows
+                        .iter()
+                        .map(|row| &row.key)
+                        .filter(|key| key.side != ChangeSide::Conflict)
+                        .cloned()
+                        .collect(),
+                ));
+            }
             None
         })
         .inner
@@ -949,75 +968,127 @@ fn discard_dialog(
         .files
         .iter()
         .any(|file| file.key.side == ChangeSide::Untracked);
-    let modal = c::modal(
-        ui,
-        "discard-real-changes",
-        p,
-        l.local("Review permanent discard", "Revisar descarte permanente"),
-        |ui| {
+    let title = if review.trash_failed {
+        l.local(
+            "OS Trash unavailable — permanent delete?",
+            "Lixeira indisponível — excluir permanentemente?",
+        )
+    } else {
+        l.local("Review discard", "Revisar descarte")
+    };
+    let modal = c::modal(ui, "discard-real-changes", p, title, |ui| {
+        if review.trash_failed {
             ui.colored_label(
                 p.error,
                 l.local(
-                    "Git cannot recover discarded working-tree content.",
-                    "O Git não consegue recuperar o conteúdo descartado da árvore de trabalho.",
+                    "Moving untracked files to the OS Trash failed. Confirm only if you want to delete them permanently.",
+                    "Não foi possível mover arquivos não rastreados para a Lixeira. Confirme apenas se deseja excluí-los permanentemente.",
                 ),
             );
-            ScrollArea::vertical()
-                .max_height((ui.ctx().content_rect().height() - 185.0).clamp(55.0, 270.0))
-                .show(ui, |ui| {
-                    for file in &review.files {
-                        ui.collapsing(file.key.path.to_string_lossy(), |ui| {
-                            if file.binary {
-                                ui.label(l.text(Text::Binary));
-                            }
-                            ui.add(
-                                egui::Label::new(RichText::new(&file.text).monospace())
-                                    .wrap()
-                                    .selectable(true),
-                            );
-                        });
-                        let version = match file.key.side {
-                            ChangeSide::Staged => l.local(
-                                "Restore index and working tree from HEAD.",
-                                "Restaura o index e a árvore de trabalho a partir do HEAD.",
-                            ),
-                            ChangeSide::Unstaged => l.local(
-                                "Restore working tree from the index.",
-                                "Restaura a árvore de trabalho a partir do index.",
-                            ),
-                            ChangeSide::Untracked => l.local(
-                                "Permanently delete the untracked file.",
-                                "Exclui permanentemente o arquivo não rastreado.",
-                            ),
-                            ChangeSide::Conflict => "",
-                        };
-                        ui.colored_label(p.muted, version);
-                    }
-                });
-            let label = if contains_untracked {
+        } else {
+            ui.colored_label(
+                p.warning,
+                if contains_untracked {
+                    l.local(
+                        "Tracked modifications cannot be recovered from Git. Untracked files will be moved to the OS Trash.",
+                        "Modificações rastreadas não podem ser recuperadas pelo Git. Arquivos não rastreados serão movidos para a Lixeira.",
+                    )
+                } else {
+                    l.local(
+                        "Git cannot recover discarded working-tree content.",
+                        "O Git não consegue recuperar o conteúdo descartado da árvore de trabalho.",
+                    )
+                },
+            );
+        }
+        ScrollArea::vertical()
+            .max_height((ui.ctx().content_rect().height() - 185.0).clamp(55.0, 270.0))
+            .show(ui, |ui| {
+                for file in &review.files {
+                    discard_file_entry(ui, file, review.trash_failed, l, p);
+                }
+            });
+        let (label, mode) = if review.trash_failed {
+            (
                 l.local(
-                    "Discard and delete untracked files",
-                    "Descartar e excluir arquivos não rastreados",
-                )
-            } else {
-                l.local("Discard permanently", "Descartar permanentemente")
-            };
-            ui.horizontal_wrapped(|ui| {
-                (
-                    ui.add_enabled(enabled, egui::Button::new(label)).clicked(),
-                    ui.button(l.text(Text::Cancel)).clicked(),
-                )
-            })
-            .inner
-        },
-    );
-    if modal.inner.0 {
-        Some(ChangesCommand::Discard(review.id))
+                    "Delete untracked files permanently",
+                    "Excluir arquivos não rastreados permanentemente",
+                ),
+                DiscardMode::Permanent,
+            )
+        } else if contains_untracked {
+            (
+                l.local(
+                    "Discard and move untracked to Trash",
+                    "Descartar e mover não rastreados para a Lixeira",
+                ),
+                DiscardMode::Trash,
+            )
+        } else {
+            (
+                l.local("Discard changes", "Descartar alterações"),
+                DiscardMode::Trash,
+            )
+        };
+        ui.horizontal_wrapped(|ui| {
+            let cancel = ui.button(l.text(Text::Cancel));
+            if ui.memory(|memory| memory.focused().is_none()) {
+                cancel.request_focus();
+            }
+            let confirm = ui.add_enabled(enabled, egui::Button::new(label)).clicked();
+            (confirm.then_some(mode), cancel.clicked())
+        })
+        .inner
+    });
+    if let Some(mode) = modal.inner.0 {
+        Some(ChangesCommand::Discard {
+            id: review.id,
+            mode,
+        })
     } else if modal.inner.1 || modal.should_close() {
         Some(ChangesCommand::DismissDiscard)
     } else {
         None
     }
+}
+
+fn discard_file_entry(
+    ui: &mut Ui,
+    file: &gitrust_core::changes::ChangePreview,
+    trash_failed: bool,
+    l: Language,
+    p: Palette,
+) {
+    ui.collapsing(file.key.path.to_string_lossy(), |ui| {
+        if file.binary {
+            ui.label(l.text(Text::Binary));
+        }
+        ui.add(
+            egui::Label::new(RichText::new(&file.text).monospace())
+                .wrap()
+                .selectable(true),
+        );
+    });
+    let version = match file.key.side {
+        ChangeSide::Staged => l.local(
+            "Restore index and working tree from HEAD.",
+            "Restaura o index e a árvore de trabalho a partir do HEAD.",
+        ),
+        ChangeSide::Unstaged => l.local(
+            "Restore working tree from the index.",
+            "Restaura a árvore de trabalho a partir do index.",
+        ),
+        ChangeSide::Untracked if trash_failed => l.local(
+            "Permanently delete the untracked file.",
+            "Exclui permanentemente o arquivo não rastreado.",
+        ),
+        ChangeSide::Untracked => l.local(
+            "Move the untracked file to the OS Trash.",
+            "Move o arquivo não rastreado para a Lixeira do sistema.",
+        ),
+        ChangeSide::Conflict => "",
+    };
+    ui.colored_label(p.muted, version);
 }
 
 pub(super) fn can_save_or_discard(view: &ChangesView) -> bool {
@@ -1036,6 +1107,7 @@ pub(super) fn notice(view: &ChangesView, l: Language) -> Option<(bool, &str)> {
         ChangesNotice::Stale => (false, l.local("Repository changed. Review the refreshed changes and retry.", "O repositório mudou. Revise as alterações atualizadas e tente novamente.")),
         ChangesNotice::AuthorRequired => (false, l.local("Enter a valid name and email under Author and signing.", "Informe nome e e-mail válidos em Autoria e assinatura.")),
         ChangesNotice::SigningFailed => (false, l.local("Signing failed or was required. Verify the authorized signer and key.", "A assinatura falhou ou era obrigatória. Verifique o assinador autorizado e a chave.")),
+        ChangesNotice::TrashUnavailable => (false, l.local("Could not move untracked files to the OS Trash. Confirm permanent deletion or delete manually.", "Não foi possível mover arquivos não rastreados para a Lixeira. Confirme a exclusão permanente ou remova manualmente.")),
         ChangesNotice::Unsupported => (false, l.local("Git rejected this operation for the selected state or message. Review the selection.", "O Git rejeitou a operação para o estado ou mensagem selecionados. Revise a seleção.")),
         ChangesNotice::Failed => (false, l.local("Operation interrupted or failed. Check the current files and index before retrying.", "Operação interrompida ou malsucedida. Confira os arquivos e o index atuais antes de tentar novamente.")),
     })

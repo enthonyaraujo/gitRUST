@@ -260,6 +260,8 @@ pub enum GitError {
     AuthorRequired,
     /// The approved signer cannot produce the required signature.
     SigningFailed,
+    /// Moving untracked files to the OS Trash failed; no files were permanently deleted.
+    TrashUnavailable,
     /// A Git command returned a non-success status. Bytes are available for
     /// private diagnostics and the display representation omits them.
     CommandFailed(Box<ProcessOutput>),
@@ -344,6 +346,9 @@ impl fmt::Display for GitError {
             Self::StaleSnapshot => f.write_str("repository state changed since review"),
             Self::AuthorRequired => f.write_str("a valid author name and email are required"),
             Self::SigningFailed => f.write_str("commit signing did not succeed"),
+            Self::TrashUnavailable => {
+                f.write_str("OS Trash is unavailable for untracked file discard")
+            }
             Self::CommandFailed(output) => write!(f, "Git command failed ({})", output.status),
             Self::SpawnFailed(error) => write!(f, "process or worker could not start: {error}"),
             Self::Timeout => f.write_str("Git operation timed out"),

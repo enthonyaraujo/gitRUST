@@ -213,15 +213,13 @@ impl Runner<'_> {
                 )?;
                 self.apply_partial(repo, cwd, &edit, &rows, patch, selection, width)?;
             }
-            MutationAction::Discard(patches) => {
+            MutationAction::Discard { patches, mode } => {
                 check_submodule_targets(
                     &actual.entries,
                     patches.iter().map(|patch| patch.key().path.as_path()),
                 )?;
-                let index_changed = self.discard(repo, &edit, patches, &rows, &head, width)?;
-                if !index_changed {
-                    return Ok(TaskValue::Changed(None));
-                }
+                self.discard(repo, &mut edit, patches, *mode, &rows, &head, width)?;
+                return Ok(TaskValue::Changed(None));
             }
             MutationAction::Commit(draft) => {
                 let id = self.commit(repo, &edit, &head, &rows, width, draft)?;
@@ -309,15 +307,17 @@ impl Runner<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn discard(
         &self,
         repo: &TrustedRepository,
-        edit: &IndexEdit,
+        edit: &mut IndexEdit,
         patches: &[ChangePatch],
+        mode: gitrust_core::changes::DiscardMode,
         rows: &[ChangedPath],
         head: &HeadState,
         width: usize,
-    ) -> Result<bool, GitError> {
+    ) -> Result<(), GitError> {
         check_batch(patches.len())?;
         check_discard_keys(rows, patches.iter().map(ChangePatch::key))?;
         let cwd = repo.repository().location();
@@ -326,59 +326,88 @@ impl Runner<'_> {
                 return Err(GitError::StaleSnapshot);
             }
         }
-        let mut staged = Vec::new();
-        let mut unstaged = Vec::new();
-        let mut untracked = Vec::new();
-        for patch in patches {
-            let group = match patch.key.side {
-                ChangeSide::Staged => &mut staged,
-                ChangeSide::Unstaged => &mut unstaged,
-                ChangeSide::Untracked => &mut untracked,
-                ChangeSide::Conflict => {
-                    return Err(GitError::UnsupportedRepositoryFeature(
-                        "discarding conflicts",
-                    ));
-                }
-            };
-            group.extend(path_operands(patch.key(), rows)?);
-        }
-        if !staged.is_empty() && matches!(head, HeadState::Unborn(_)) {
-            return Err(GitError::UnsupportedRepositoryFeature(
-                "discard staged changes in an unborn repository; unstage first",
-            ));
-        }
-        for path in staged.iter().chain(&unstaged) {
+        let mut plan = plan_discard(patches, rows, head)?;
+        for path in plan.staged.iter().chain(&plan.unstaged) {
             inspect_path(cwd, path, false)?;
         }
-        for path in &untracked {
+        for path in &plan.untracked {
             inspect_path(cwd, path, true)?;
+            validate_untracked_regular(cwd, path)?;
         }
-        if !unstaged.is_empty() {
+        self.control.check()?;
+
+        // Update the scratch index and publish atomically BEFORE mutating any worktree files
+        // so cancellation or I/O errors can never leave `.git/index` out of sync with the worktree.
+        let published_index = !plan.staged.is_empty();
+        if published_index {
+            plan.staged.sort_unstable();
+            plan.staged.dedup();
             self.run_paths(
                 cwd,
                 edit,
-                GitCommandSpec::new(Builtin::Restore).arg("--worktree"),
-                &unstaged,
+                GitCommandSpec::new(Builtin::Restore).args(["--source=HEAD", "--staged"]),
+                &plan.staged,
             )?;
-        }
-        let index_changed = !staged.is_empty();
-        if index_changed {
-            self.run_paths(
-                cwd,
-                edit,
-                GitCommandSpec::new(Builtin::Restore).args([
-                    "--source=HEAD",
-                    "--staged",
-                    "--worktree",
-                ]),
-                &staged,
-            )?;
-        }
-        for path in untracked {
             self.control.check()?;
-            remove_untracked(cwd, &path)?;
+            edit.publish()?;
         }
-        Ok(index_changed)
+
+        let staged_added_set: HashSet<&PathBuf> = plan.staged_added.iter().collect();
+        let mut worktree_restore: Vec<PathBuf> = plan
+            .staged_in_head
+            .into_iter()
+            .chain(
+                plan.unstaged
+                    .into_iter()
+                    .filter(|path| !staged_added_set.contains(path)),
+            )
+            .collect();
+        worktree_restore.sort_unstable();
+        worktree_restore.dedup();
+        if !worktree_restore.is_empty() {
+            if published_index {
+                let mut input = Vec::new();
+                for path in &worktree_restore {
+                    input.extend_from_slice(git_path(path).as_encoded_bytes());
+                    input.push(0);
+                }
+                checked(
+                    self.run(
+                        Some(cwd),
+                        GitCommandSpec::new(Builtin::Restore).args([
+                            "--worktree",
+                            "--pathspec-from-file=-",
+                            "--pathspec-file-nul",
+                            "--",
+                        ]),
+                        &input,
+                        self.limits,
+                    )?,
+                    false,
+                )?;
+            } else {
+                self.run_paths(
+                    cwd,
+                    edit,
+                    GitCommandSpec::new(Builtin::Restore).arg("--worktree"),
+                    &worktree_restore,
+                )?;
+            }
+        }
+
+        for path in plan.staged_added {
+            self.control.check()?;
+            match fs::symlink_metadata(cwd.join(&path)) {
+                Ok(_) => discard_untracked_file(cwd, &path, mode)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(GitError::io(error)),
+            }
+        }
+        for path in plan.untracked {
+            self.control.check()?;
+            discard_untracked_file(cwd, &path, mode)?;
+        }
+        Ok(())
     }
 
     pub(super) fn draft(
@@ -698,6 +727,58 @@ fn check_submodule_targets<'a>(
     Ok(())
 }
 
+#[derive(Default)]
+struct DiscardPlan {
+    staged: Vec<PathBuf>,
+    staged_in_head: Vec<PathBuf>,
+    staged_added: Vec<PathBuf>,
+    unstaged: Vec<PathBuf>,
+    untracked: Vec<PathBuf>,
+}
+
+fn plan_discard(
+    patches: &[ChangePatch],
+    rows: &[ChangedPath],
+    head: &HeadState,
+) -> Result<DiscardPlan, GitError> {
+    let mut plan = DiscardPlan::default();
+    for patch in patches {
+        let key = patch.key();
+        match key.side {
+            ChangeSide::Staged => {
+                let row = rows
+                    .iter()
+                    .find(|row| row.key == *key)
+                    .ok_or(GitError::StaleSnapshot)?;
+                plan.staged.extend(path_operands(key, rows)?);
+                match row.status {
+                    'A' => plan.staged_added.push(key.path.clone()),
+                    'R' => {
+                        plan.staged_added.push(key.path.clone());
+                        if let Some(original) = &row.from {
+                            plan.staged_in_head.push(original.clone());
+                        }
+                    }
+                    _ => plan.staged_in_head.push(key.path.clone()),
+                }
+            }
+            ChangeSide::Unstaged => plan.unstaged.extend(path_operands(key, rows)?),
+            ChangeSide::Untracked => plan.untracked.extend(path_operands(key, rows)?),
+            ChangeSide::Conflict => {
+                return Err(GitError::UnsupportedRepositoryFeature(
+                    "discarding conflicts",
+                ));
+            }
+        }
+    }
+    if !plan.staged.is_empty() && matches!(head, HeadState::Unborn(_)) {
+        return Err(GitError::UnsupportedRepositoryFeature(
+            "discard staged changes in an unborn repository; unstage first",
+        ));
+    }
+    Ok(plan)
+}
+
 fn check_batch(count: usize) -> Result<(), GitError> {
     if !(1..=MAX_KEYS).contains(&count) {
         return Err(GitError::InvalidArgument("path selection count"));
@@ -709,18 +790,28 @@ fn check_discard_keys<'a>(
     rows: &[ChangedPath],
     keys: impl Iterator<Item = &'a ChangeKey>,
 ) -> Result<(), GitError> {
-    let mut seen = HashSet::new();
-    for key in keys {
-        if key.side == ChangeSide::Conflict || !seen.insert(&key.path) {
+    let selected: Vec<&'a ChangeKey> = keys.collect();
+    let mut seen_keys = HashSet::new();
+    let mut selected_unstaged = HashSet::new();
+    for key in &selected {
+        if key.side == ChangeSide::Conflict || !seen_keys.insert(*key) {
             return Err(GitError::UnsupportedRepositoryFeature(
                 "discard requires distinct resolved paths",
             ));
         }
+        if key.side == ChangeSide::Unstaged {
+            selected_unstaged.insert(&key.path);
+        }
+    }
+    for key in &selected {
         let operands = path_operands(key, rows)?;
         if key.side == ChangeSide::Staged
-            && rows
-                .iter()
-                .any(|row| row.key.side != ChangeSide::Staged && operands.contains(&row.key.path))
+            && rows.iter().any(|row| {
+                row.key.side != ChangeSide::Staged
+                    && operands.contains(&row.key.path)
+                    && !(row.key.side == ChangeSide::Unstaged
+                        && selected_unstaged.contains(&row.key.path))
+            })
         {
             return Err(GitError::UnsupportedRepositoryFeature(
                 "staged discard would overwrite unstaged content",
@@ -799,6 +890,87 @@ pub(super) fn inspect_path(root: &Path, path: &Path, regular: bool) -> Result<()
     Ok(())
 }
 
+fn discard_untracked_file(
+    root: &Path,
+    path: &Path,
+    mode: gitrust_core::changes::DiscardMode,
+) -> Result<(), GitError> {
+    match mode {
+        gitrust_core::changes::DiscardMode::Trash => trash_untracked(root, path),
+        gitrust_core::changes::DiscardMode::Permanent => remove_untracked(root, path),
+    }
+}
+
+fn trash_untracked(root: &Path, path: &Path) -> Result<(), GitError> {
+    validate_untracked_regular(root, path)?;
+    let full = root.join(path);
+    let canonical_root = fs::canonicalize(root).map_err(GitError::io)?;
+    let parent = full
+        .parent()
+        .ok_or(GitError::InvalidArgument("untracked deletion path"))?;
+    let canonical_parent = fs::canonicalize(parent).map_err(GitError::io)?;
+    if !canonical_parent.starts_with(&canonical_root) {
+        return Err(GitError::security("untracked discard escapes repository"));
+    }
+    trash::delete(&full).map_err(|_| GitError::TrashUnavailable)?;
+    match fs::symlink_metadata(&full) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(GitError::TrashUnavailable),
+        Err(error) => Err(GitError::io(error)),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn validate_untracked_regular(root: &Path, path: &Path) -> Result<(), GitError> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let err = |error| GitError::io(io::Error::from(error));
+    let mut parent = open(root, flags, Mode::empty()).map_err(err)?;
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            let leaf = statat(&parent, part.as_os_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(err)?;
+            if FileType::from_raw_mode(leaf.st_mode) != FileType::RegularFile {
+                return Err(GitError::StaleSnapshot);
+            }
+            return Ok(());
+        }
+        parent = openat(&parent, part.as_os_str(), flags, Mode::empty()).map_err(err)?;
+    }
+    Err(GitError::InvalidArgument("untracked deletion path"))
+}
+
+#[cfg(windows)]
+fn validate_untracked_regular(root: &Path, path: &Path) -> Result<(), GitError> {
+    use std::os::windows::fs::MetadataExt as _;
+    let mut current = root.to_path_buf();
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        current.push(part);
+        let meta = fs::symlink_metadata(&current).map_err(GitError::io)?;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(GitError::security(
+                "reparse point in untracked discard path",
+            ));
+        }
+        if parts.peek().is_none() {
+            if !meta.is_file() {
+                return Err(GitError::StaleSnapshot);
+            }
+            return Ok(());
+        }
+        if !meta.is_dir() {
+            return Err(GitError::StaleSnapshot);
+        }
+    }
+    Err(GitError::InvalidArgument("untracked deletion path"))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn validate_untracked_regular(root: &Path, path: &Path) -> Result<(), GitError> {
+    inspect_path(root, path, true)
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn remove_untracked(root: &Path, path: &Path) -> Result<(), GitError> {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat, unlinkat};
@@ -819,7 +991,13 @@ fn remove_untracked(root: &Path, path: &Path) -> Result<(), GitError> {
     Err(GitError::InvalidArgument("untracked deletion path"))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+fn remove_untracked(root: &Path, path: &Path) -> Result<(), GitError> {
+    validate_untracked_regular(root, path)?;
+    fs::remove_file(root.join(path)).map_err(GitError::io)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn remove_untracked(_root: &Path, _path: &Path) -> Result<(), GitError> {
     Err(GitError::UnsupportedRepositoryFeature(
         "descriptor-relative untracked deletion",

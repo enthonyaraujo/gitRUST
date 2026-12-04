@@ -1462,3 +1462,142 @@ fn undo_last_commit_warns_when_pushed_and_restores_message_into_composer() {
         "missing restored body: {values:?}"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)] // Exercise Trash default and permanent fallback modal states.
+fn discard_dialog_uses_trash_by_default_and_offers_permanent_fallback_only_after_failure() {
+    use gitrust_core::{
+        changes::{
+            ChangeKey, ChangePreview, ChangeSide, ChangesCommand, ChangesView, DiscardMode,
+            DiscardReview,
+        },
+        workspaces::{
+            Activity, ChangeCounts, Checkout, RepositorySafety, RepositoryView, Workspace,
+        },
+    };
+
+    let ctx = Context::default();
+    let mut shell = Desktop::new(&ctx, UiOptions::default());
+    shell.enable_repository_management();
+    let preview = ChangePreview {
+        key: ChangeKey {
+            path: "untracked.txt".into(),
+            side: ChangeSide::Untracked,
+        },
+        text: "+hello\n".into(),
+        binary: false,
+        hunks: Vec::new(),
+        metadata: Vec::new(),
+        unified: Vec::new(),
+        split: Vec::new(),
+        columns: 10,
+        partial: false,
+    };
+    let mut view = RepositoryView {
+        git_available: true,
+        activity: Activity::Idle,
+        active: Some(Workspace {
+            path: "/fixture".into(),
+            checkout: Checkout::Branch("main".into()),
+            has_remote: false,
+            changes: Some(ChangeCounts::default()),
+            safety: RepositorySafety::default(),
+        }),
+        changes: Some(ChangesView {
+            identity: 1,
+            version: 7,
+            discard: Some(std::sync::Arc::new(DiscardReview {
+                id: 11,
+                files: vec![preview.clone()],
+                trash_failed: false,
+            })),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    shell.set_repository_view(view.clone());
+
+    let click_label = |shell: &mut Desktop, label: &str, time: f64| {
+        let _ = render(&ctx, shell, input(time));
+        ctx.disable_accesskit();
+        ctx.enable_accesskit();
+        let tree = render(&ctx, shell, input(time + 0.01))
+            .platform_output
+            .accesskit_update
+            .expect("accessibility tree");
+        let bounds = tree
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some(label))
+                    .then(|| node.bounds())
+                    .flatten()
+            })
+            .unwrap_or_else(|| panic!("missing control {label}"));
+        #[allow(clippy::cast_possible_truncation)]
+        let pos = Pos2::new(
+            f64::midpoint(bounds.x0, bounds.x1) as f32,
+            f64::midpoint(bounds.y0, bounds.y1) as f32,
+        );
+        let _ = render(
+            &ctx,
+            shell,
+            RawInput {
+                events: vec![Event::PointerMoved(pos)],
+                ..input(time + 0.02)
+            },
+        );
+        for (pressed, dt) in [(true, 0.03), (false, 0.04)] {
+            let _ = render(
+                &ctx,
+                shell,
+                RawInput {
+                    events: vec![Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..input(time + dt)
+                },
+            );
+        }
+    };
+
+    let _ = render(&ctx, &mut shell, input(0.0));
+    let _ = shell.take_repository_action();
+    click_label(&mut shell, "Discard and move untracked to Trash", 0.1);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Changes(intent))
+            if intent.version == 7
+                && matches!(
+                    intent.command,
+                    ChangesCommand::Discard {
+                        id: 11,
+                        mode: DiscardMode::Trash
+                    }
+                )
+    ));
+
+    // After Trash failure, modal switches to explicit permanent fallback.
+    view.changes.as_mut().expect("changes").discard = Some(std::sync::Arc::new(DiscardReview {
+        id: 11,
+        files: vec![preview],
+        trash_failed: true,
+    }));
+    shell.set_repository_view(view);
+    click_label(&mut shell, "Delete untracked files permanently", 0.3);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Changes(intent))
+            if intent.version == 7
+                && matches!(
+                    intent.command,
+                    ChangesCommand::Discard {
+                        id: 11,
+                        mode: DiscardMode::Permanent
+                    }
+                )
+    ));
+}

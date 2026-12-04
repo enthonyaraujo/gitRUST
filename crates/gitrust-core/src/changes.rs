@@ -167,6 +167,16 @@ impl std::fmt::Debug for CommitDraft {
     }
 }
 
+/// How untracked files are removed during a confirmed discard.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DiscardMode {
+    /// Move untracked files to the OS Trash / Recycle Bin (safe default).
+    #[default]
+    Trash,
+    /// Permanently delete untracked files after explicit fallback confirmation.
+    Permanent,
+}
+
 /// Worker-prepared list of the content covered by discard confirmation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DiscardReview {
@@ -174,6 +184,8 @@ pub struct DiscardReview {
     pub id: u64,
     /// Every affected path and the corresponding diff.
     pub files: Vec<ChangePreview>,
+    /// Set when moving untracked files to the OS Trash failed and explicit permanent fallback is offered.
+    pub trash_failed: bool,
 }
 
 /// A workspace action tied to the displayed version.
@@ -199,7 +211,12 @@ pub enum ChangesCommand {
     /// Read all affected files for confirmation.
     ReviewDiscard(Vec<ChangeKey>),
     /// Confirm a specific destructive review.
-    Discard(u64),
+    Discard {
+        /// Review identifier.
+        id: u64,
+        /// Safe Trash default or explicit permanent deletion fallback.
+        mode: DiscardMode,
+    },
     /// Close a destructive review.
     DismissDiscard,
     /// Read the current commit for amend.
@@ -230,6 +247,8 @@ pub enum ChangesNotice {
     AuthorRequired,
     /// Explicit signing did not succeed.
     SigningFailed,
+    /// OS Trash could not accept the discarded untracked file(s); permanent deletion requires explicit fallback confirmation.
+    TrashUnavailable,
     /// Git rejected an unsupported or unsafe operation.
     Unsupported,
     /// Operation did not complete; refresh before retrying.

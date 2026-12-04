@@ -12,6 +12,7 @@ publish.workspace = true
 gitrust-core.workspace = true
 process-wrap = { version = "10.0.2", default-features = false, features = ["std", "process-group", "job-object"] }
 tempfile = "3.27.0"
+trash = { version = "5.4.0", default-features = false, features = ["freedesktop", "coinit_apartmentthreaded"] }
 url = "2.5.9"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

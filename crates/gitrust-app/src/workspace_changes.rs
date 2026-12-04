@@ -23,6 +23,8 @@ pub(super) struct ChangesState {
     pub(super) status: Option<Arc<RepositoryStatus>>,
     patch: Option<Arc<ChangePatch>>,
     review: Option<(u64, Vec<ChangePatch>)>,
+    pending_discard: Option<(u64, Vec<ChangePatch>)>,
+    trash_failed_review: Option<(u64, Vec<ChangePatch>)>,
     restored_message: Option<Arc<(String, String)>>,
     head_commit: Option<gitrust_git::HeadCommitSummary>,
     result: Option<ChangesNotice>,
@@ -33,6 +35,8 @@ impl Coordinator {
         if switched {
             self.changes.result = None;
             self.changes.amend_head = None;
+            self.changes.pending_discard = None;
+            self.changes.trash_failed_review = None;
             self.changes.restored_message = None;
             self.changes.head_commit = None;
             self.changes.identity = self.changes.identity.wrapping_add(1);
@@ -40,6 +44,17 @@ impl Coordinator {
         self.changes.version = self.changes.version.wrapping_add(1);
         self.changes.patch = None;
         self.changes.review = None;
+        let discard = if let Some((id, patches)) = self.changes.trash_failed_review.take() {
+            let review = Arc::new(DiscardReview {
+                id,
+                files: patches.iter().map(ChangePatch::display).collect(),
+                trash_failed: true,
+            });
+            self.changes.review = Some((id, patches));
+            Some(review)
+        } else {
+            None
+        };
         let shared_rows = if !switched && self.changes.status.as_deref() == status.as_ref() {
             self.view.changes.as_ref().map(|view| view.rows.clone())
         } else {
@@ -66,6 +81,7 @@ impl Coordinator {
                 identity: self.changes.identity,
                 version: self.changes.version,
                 rows,
+                discard,
                 restored_message,
                 notice,
                 ..ChangesView::default()
@@ -162,7 +178,7 @@ impl Coordinator {
                 }
             },
         };
-        if matches!(write, MutationAction::Discard(_)) {
+        if matches!(write, MutationAction::Discard { .. }) {
             view.discard = None;
         }
         let request = Request::Mutate(
@@ -193,12 +209,17 @@ impl Coordinator {
         result: Result<TaskValue, GitError>,
     ) {
         if let Operation::ChangesWrite(trust) = operation {
+            let pending_discard = self.changes.pending_discard.take();
             self.changes.result = Some(match result {
                 Ok(TaskValue::Changed(Some(_))) => ChangesNotice::Committed,
                 Ok(TaskValue::Changed(None)) => ChangesNotice::Updated,
                 Ok(TaskValue::UndoneCommit { title, description }) => {
                     self.changes.restored_message = Some(Arc::new((title, description)));
                     ChangesNotice::Undone
+                }
+                Err(GitError::TrashUnavailable) => {
+                    self.changes.trash_failed_review = pending_discard;
+                    ChangesNotice::TrashUnavailable
                 }
                 Err(ref error) => failure(error),
                 Ok(_) => ChangesNotice::Failed,
@@ -223,6 +244,7 @@ impl Coordinator {
                 view.discard = Some(Arc::new(DiscardReview {
                     id,
                     files: patches.iter().map(ChangePatch::display).collect(),
+                    trash_failed: false,
                 }));
                 self.changes.review = Some((id, patches));
             }
@@ -255,11 +277,12 @@ fn prepare_changes_write(
                 selection,
             })
         }
-        ChangesCommand::Discard(id) => {
+        ChangesCommand::Discard { id, mode } => {
             let Some((_, patches)) = state.review.take().filter(|(shown, _)| *shown == id) else {
                 return Err(ChangesNotice::Stale);
             };
-            Ok(MutationAction::Discard(patches))
+            state.pending_discard = Some((id, patches.clone()));
+            Ok(MutationAction::Discard { patches, mode })
         }
         ChangesCommand::Commit(draft) => {
             if draft.amend && (state.amend_head.is_none() || state.amend_head != status.branch.oid)
@@ -284,6 +307,7 @@ fn failure(error: &GitError) -> ChangesNotice {
         GitError::StaleSnapshot | GitError::RepositoryNotTrusted => ChangesNotice::Stale,
         GitError::AuthorRequired => ChangesNotice::AuthorRequired,
         GitError::SigningFailed => ChangesNotice::SigningFailed,
+        GitError::TrashUnavailable => ChangesNotice::TrashUnavailable,
         GitError::UnsupportedRepositoryFeature(_) | GitError::InvalidArgument(_) => {
             ChangesNotice::Unsupported
         }

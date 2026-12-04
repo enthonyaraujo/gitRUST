@@ -382,7 +382,12 @@ pub enum MutationAction {
         selection: Vec<PatchSelection>,
     },
     /// Discard exactly the changes explicitly confirmed by the user.
-    Discard(Vec<ChangePatch>),
+    Discard {
+        /// Reviewed patches to discard.
+        patches: Vec<ChangePatch>,
+        /// Safe OS Trash default or explicit permanent deletion fallback.
+        mode: gitrust_core::changes::DiscardMode,
+    },
     /// Commit the index or rewrite HEAD if explicitly requested.
     Commit(CommitDraft),
     /// Soft-reset the latest commit on the active branch (`HEAD~1` or unborn on root commit).
@@ -398,7 +403,7 @@ impl fmt::Debug for MutationAction {
             Self::Stage(_) => "Stage",
             Self::Unstage(_) => "Unstage",
             Self::Partial { .. } => "Partial",
-            Self::Discard(_) => "Discard",
+            Self::Discard { .. } => "Discard",
             Self::Commit(_) => "Commit",
             Self::UndoLastCommit { .. } => "UndoLastCommit",
             Self::Navigate(_) => "Navigate",
@@ -410,7 +415,7 @@ impl Mutation {
     pub(crate) const fn safety_class(&self) -> OperationSafetyClass {
         if matches!(
             &self.action,
-            MutationAction::Discard(_)
+            MutationAction::Discard { .. }
                 | MutationAction::Commit(CommitDraft { amend: true, .. })
                 | MutationAction::UndoLastCommit { .. }
                 | MutationAction::Navigate(_)
