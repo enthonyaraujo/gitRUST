@@ -1874,6 +1874,7 @@ impl Runner<'_> {
             file: parsed.files.pop(),
             options,
             media: None,
+            worktree_bytes: None,
         };
         self.decorate_binary(cwd, &mut preview, None);
         Ok(preview)

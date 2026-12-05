@@ -173,6 +173,57 @@ fn malformed() -> GitError {
     GitError::MalformedOutput("two-way diff")
 }
 
+pub(crate) fn apply_exact_patch(patch: &[u8], input: &[u8]) -> Result<Vec<u8>, GitError> {
+    let mut patch_lines = patch
+        .strip_suffix(b"\n")
+        .ok_or_else(malformed)?
+        .split(|&byte| byte == b'\n')
+        .peekable();
+    for _ in 0..3 {
+        patch_lines.next().ok_or_else(malformed)?;
+    }
+    let mut source = input.split_inclusive(|&byte| byte == b'\n');
+    let mut output = Vec::with_capacity(input.len());
+    let mut position = 0;
+    let mut budget = 500_000;
+    while let Some(header) = patch_lines.next() {
+        let hunk = parse_hunk(header, &mut patch_lines, &mut budget)?;
+        let start = hunk.old.0 - u32::from(hunk.old.1 != 0);
+        if start < position {
+            return Err(malformed());
+        }
+        for _ in position..start {
+            output.extend_from_slice(source.next().ok_or(GitError::StaleSnapshot)?);
+        }
+        position = start.checked_add(hunk.old.1).ok_or_else(malformed)?;
+        for line in hunk.lines {
+            if line.kind != DiffLineKind::Added {
+                let original = source.next().ok_or(GitError::StaleSnapshot)?;
+                let expected = if line.has_newline {
+                    original
+                        .strip_suffix(b"\n")
+                        .ok_or(GitError::StaleSnapshot)?
+                } else {
+                    original
+                };
+                if expected != line.content {
+                    return Err(GitError::StaleSnapshot);
+                }
+            }
+            if line.kind != DiffLineKind::Removed {
+                output.extend_from_slice(&line.content);
+                if line.has_newline {
+                    output.push(b'\n');
+                }
+            }
+        }
+    }
+    for line in source {
+        output.extend_from_slice(line);
+    }
+    Ok(output)
+}
+
 fn parse_file(header: &[u8], bytes: &mut &[u8]) -> Result<DiffFile, GitError> {
     let header = header.strip_prefix(b":").ok_or_else(malformed)?;
     let fields: Vec<_> = header.splitn(6, |&byte| byte == b' ').collect();

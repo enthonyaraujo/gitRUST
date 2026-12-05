@@ -165,6 +165,20 @@ pub struct StashEntry {
     pub subject: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HistoryQuery {
+    Message(String),
+    Author(String),
+    Sha(String),
+    Path(PathBuf),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HistoryResults {
+    pub rows: Arc<Vec<HistoryRow>>,
+    pub truncated: bool,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct NavigationView {
     pub version: u64,
@@ -173,6 +187,7 @@ pub struct NavigationView {
     pub root: Option<String>,
     pub refs: Arc<[Reference]>,
     pub history: Arc<Vec<HistoryRow>>,
+    pub search_results: Option<HistoryResults>,
     pub tags: Arc<BTreeMap<String, Vec<Tag>>>,
     pub pagination: Pagination,
     pub all_refs: bool,
@@ -206,6 +221,8 @@ pub enum BranchBase {
 pub enum NavigationCommand {
     UseAllRefs(bool),
     More,
+    Search(HistoryQuery),
+    ClearSearch,
     Compare(Reference),
     ComparePatch(PathBuf),
     PreviewMerge(Reference),
@@ -224,6 +241,7 @@ pub enum NavigationCommand {
         expected_id: String,
     },
     Details(String, Option<String>),
+    Amend(String),
     Patch(String, Option<String>, PathBuf),
     PatchOptions(String, Option<String>, PathBuf, crate::changes::DiffOptions),
     Create(String, BranchBase),

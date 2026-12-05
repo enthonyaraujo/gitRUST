@@ -60,6 +60,18 @@ fn append_trailer(description: &mut String, trailer: &str) {
     description.push_str(trailer);
 }
 
+fn subject_counter(title: &str, p: Palette) -> egui::RichText {
+    let count = title.trim().chars().count();
+    let color = match count {
+        0..=50 => p.muted,
+        51..=72 => p.warning,
+        _ => p.error,
+    };
+    egui::RichText::new(format!("{count} / 50 / 72"))
+        .color(color)
+        .small()
+}
+
 impl ChangesUi {
     pub(super) fn composer(
         &mut self,
@@ -76,7 +88,7 @@ impl ChangesUi {
         };
         let valid = enabled
             && !self.draft.title.trim().is_empty()
-            && (self.counts[0] > 0 || self.draft.amend)
+            && (self.counts[0] > 0 || self.draft.amend || self.draft.options.allow_empty)
             && !matches!(workspace.checkout, Checkout::Detached(_))
             && workspace
                 .changes
@@ -173,8 +185,13 @@ impl ChangesUi {
                 &mut self.draft.title,
             );
         });
+        ui.label(subject_counter(&self.draft.title, p))
+            .on_hover_text(l.local(
+                "Subject length: 50 recommended, 72 maximum recommended",
+                "Tamanho do resumo: 50 recomendado, máximo recomendado de 72",
+            ));
         let description = l.local("Description", "Descrição");
-        let height = (ui.available_height() - 40.0).clamp(34.0, 132.0);
+        let height = (ui.available_height() - 88.0).clamp(34.0, 132.0);
         Frame::new()
             .fill(p.background)
             .stroke(Stroke::new(1.0, p.border))
@@ -203,6 +220,26 @@ impl ChangesUi {
                     self.coauthor = Some(Coauthor::default());
                 }
             });
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(
+                &mut self.draft.options.signoff,
+                l.local("Sign off", "Adicionar sign-off"),
+            );
+            if !self.draft.amend {
+                ui.checkbox(
+                    &mut self.draft.options.allow_empty,
+                    l.local("Allow empty commit", "Permitir commit vazio"),
+                );
+                ui.checkbox(
+                    &mut self.draft.options.push_after,
+                    l.local("Push after commit", "Enviar após commit"),
+                )
+                .on_hover_text(l.local(
+                    "Push to the configured upstream",
+                    "Enviar ao upstream configurado",
+                ));
+            }
+        });
     }
 
     pub(super) fn show_coauthor(&mut self, ui: &Ui, l: Language, p: Palette) {
@@ -360,6 +397,18 @@ fn commit_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_counter_uses_characters_and_exposes_both_thresholds() {
+        let p = Palette::for_theme(egui::Theme::Dark);
+        for count in [50, 51, 72, 73] {
+            let title = format!(" {} ", "á".repeat(count));
+            assert_eq!(
+                subject_counter(&title, p).text(),
+                format!("{count} / 50 / 72")
+            );
+        }
+    }
 
     #[test]
     fn coauthors_are_validated_and_form_one_trailer_block() {

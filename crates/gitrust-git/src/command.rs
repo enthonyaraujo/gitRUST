@@ -121,6 +121,8 @@ pub enum Inspection {
     AnchoredHistory(ObjectId, HistoryPage),
     /// Walk an immutable set of reference tips with the observed HEAD as anchor.
     RelatedHistory(ObjectId, std::sync::Arc<[ObjectId]>, HistoryPage),
+    /// Search all repository refs independently of the loaded History pages.
+    HistorySearch(gitrust_core::navigation::HistoryQuery),
     /// Commit metadata and changed files relative to a selected parent.
     CommitDetails(ObjectId, Option<ObjectId>),
     /// Textual patch for one listed file of a commit.
@@ -237,6 +239,7 @@ pub(crate) enum Builtin {
     Diff,
     ForEachRef,
     Stash,
+    Log,
     RevList,
     RevParse,
     ShowRef,
@@ -277,6 +280,7 @@ impl Builtin {
             Self::Diff => "diff",
             Self::ForEachRef => "for-each-ref",
             Self::Stash => "stash",
+            Self::Log => "log",
             Self::RevList => "rev-list",
             Self::RevParse => "rev-parse",
             Self::ShowRef => "show-ref",

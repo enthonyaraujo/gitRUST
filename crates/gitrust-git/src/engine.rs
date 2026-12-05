@@ -111,6 +111,8 @@ pub enum TaskValue {
     Workspace(RepositoryInfo, Option<RepositoryStatus>),
     /// Status snapshot.
     Status(RepositoryStatus),
+    /// Matching commits and whether more results exist.
+    HistorySearch(Vec<CommitInfo>, bool),
     /// Parsed two-way diff.
     Diff(RepositoryDiff),
     /// A worker-prepared file patch.
@@ -677,6 +679,9 @@ impl Runner<'_> {
                 self.history_page(location, root.clone(), tips, *page, width)
                     .map(TaskValue::History)
             }
+            Inspection::HistorySearch(query) => {
+                self.search_history(location, head()?, query, width)
+            }
             Inspection::Remotes => self.remotes(trusted, width).map(TaskValue::Remotes),
             Inspection::Branches => self.branches(trusted, width).map(TaskValue::Branches),
             Inspection::Navigation => self
@@ -1095,6 +1100,96 @@ impl Runner<'_> {
             commits: parsed,
             next_offset,
         })
+    }
+
+    fn search_history(
+        &mut self,
+        cwd: &Path,
+        head: HeadState,
+        query: &gitrust_core::navigation::HistoryQuery,
+        width: usize,
+    ) -> Result<TaskValue, GitError> {
+        use gitrust_core::navigation::HistoryQuery;
+        const LIMIT: usize = 200;
+        let mut ids = if let HistoryQuery::Sha(prefix) = query {
+            self.matching_commit_ids(cwd, prefix, width, LIMIT)?
+        } else {
+            let mut spec = GitCommandSpec::new(Builtin::Log)
+                .args([
+                    "--all",
+                    "--format=%H",
+                    "--no-notes",
+                    "--no-show-signature",
+                    "--fixed-strings",
+                    "--regexp-ignore-case",
+                ])
+                .arg(format!("--max-count={}", LIMIT + 1));
+            let path = match query {
+                HistoryQuery::Message(needle) | HistoryQuery::Author(needle) => {
+                    if needle.is_empty()
+                        || needle.len() > 4096
+                        || needle.chars().any(char::is_control)
+                    {
+                        return Err(GitError::InvalidArgument("history search query"));
+                    }
+                    let filter = if matches!(query, HistoryQuery::Message(_)) {
+                        "--grep"
+                    } else {
+                        "--author"
+                    };
+                    spec = spec.arg(format!("{filter}={needle}"));
+                    None
+                }
+                HistoryQuery::Path(path) => {
+                    spec = spec.arg("--full-history");
+                    Some(crate::RepoPath::new(path.clone())?)
+                }
+                HistoryQuery::Sha(_) => unreachable!(),
+            };
+            if let HeadState::Attached(_, id) | HeadState::Detached(id) = head {
+                spec = spec.args(["--end-of-options", id.as_str()]);
+            }
+            spec = spec.arg("--");
+            if let Some(path) = path {
+                spec = spec.arg(git_path(path.as_path()));
+            }
+            let data = self.record(cwd, spec, &[], false)?;
+            terminated_lines(&data)?
+                .map(|line| object(line, width))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let truncated = ids.len() > LIMIT;
+        ids.truncate(LIMIT);
+        self.read_commits(cwd, ids, width)
+            .map(|commits| TaskValue::HistorySearch(commits, truncated))
+    }
+
+    fn matching_commit_ids(
+        &mut self,
+        cwd: &Path,
+        prefix: &str,
+        width: usize,
+        limit: usize,
+    ) -> Result<Vec<ObjectId>, GitError> {
+        if !(4..=width).contains(&prefix.len())
+            || !prefix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(GitError::InvalidArgument("commit SHA prefix"));
+        }
+        let query = format!("--disambiguate={}", prefix.to_ascii_lowercase());
+        let spec = GitCommandSpec::new(Builtin::RevParse).arg(query);
+        let data = self.record(cwd, spec, &[], false)?;
+        if data.is_empty() {
+            return Ok(Vec::new());
+        }
+        let spec =
+            GitCommandSpec::new(Builtin::CatFile).arg("--batch-check=%(objectname) %(objecttype)");
+        let types = self.record(cwd, spec, &data, false)?;
+        terminated_lines(&types)?
+            .filter_map(|line| line.strip_suffix(b" commit"))
+            .take(limit + 1)
+            .map(|line| object(line, width))
+            .collect()
     }
 
     fn read_commits(

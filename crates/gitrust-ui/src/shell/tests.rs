@@ -318,7 +318,7 @@ fn profile_virtualized_views() {
         options: DiffOptions::default(),
         metadata: Vec::new(),
         split: std::sync::OnceLock::new(),
-        partial: false,
+        partial: gitrust_core::changes::PartialActions::None,
     };
     for count in [100, 1_000, 10_000, 100_000] {
         let mut list = ListSelection::default();
@@ -1692,7 +1692,7 @@ fn discard_dialog_uses_trash_by_default_and_offers_permanent_fallback_only_after
         unified: Vec::new(),
         split: std::sync::OnceLock::new(),
         columns: 10,
-        partial: false,
+        partial: gitrust_core::changes::PartialActions::None,
         media: None,
         options: gitrust_core::changes::DiffOptions::default(),
         has_bidi: false,
@@ -2013,7 +2013,7 @@ fn guided_conflict_bar_displays_marker_counts_and_dispatches_ours_theirs_and_edi
                 unified: Vec::new(),
                 split: std::sync::OnceLock::new(),
                 columns: 20,
-                partial: false,
+                partial: gitrust_core::changes::PartialActions::None,
                 media: None,
                 options: gitrust_core::changes::DiffOptions::default(),
                 has_bidi: false,

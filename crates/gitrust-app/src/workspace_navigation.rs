@@ -2,9 +2,9 @@ use std::{path::PathBuf, sync::Arc};
 
 use gitrust_core::{
     navigation::{
-        BranchBase, BranchComparison, BranchMergePreview, Details, HistoryFile, HistoryRow, Merge,
-        NavigationCommand, NavigationIntent, NavigationNotice, Pagination, Person, Reference,
-        Revision, SignatureKind,
+        BranchBase, BranchComparison, BranchMergePreview, Details, HistoryFile, HistoryResults,
+        HistoryRow, Merge, NavigationCommand, NavigationIntent, NavigationNotice, Pagination,
+        Person, Reference, Revision, SignatureKind,
     },
     workspaces::Activity,
 };
@@ -23,6 +23,7 @@ const HISTORY_LIMIT: u32 = 8_000;
 pub(super) enum Read {
     Summary,
     Page,
+    Search,
     Details,
     Patch,
     Stashes,
@@ -75,13 +76,16 @@ impl Coordinator {
         if self.view.activity != Activity::Idle || self.pending.is_some() {
             return;
         }
-        let Some(view) = self
+        if self
             .view
-            .state
             .navigation
-            .as_mut()
-            .filter(|view| view.version == intent.version)
-        else {
+            .as_ref()
+            .is_none_or(|view| view.version != intent.version)
+            || self.handle_navigation_controls(&intent.command)
+        {
+            return;
+        }
+        let Some(view) = self.view.state.navigation.as_mut() else {
             return;
         };
         let Some(trust) = self
@@ -95,29 +99,15 @@ impl Coordinator {
             return;
         };
         let command = match intent.command {
-            NavigationCommand::UseAllRefs(all) if view.all_refs != all => {
-                view.all_refs = all;
-                view.root = anchor(view.head.clone(), &self.navigation.tips, all);
-                reset_history(view, &mut self.navigation);
-                self.view.dirty = true;
-                return;
+            NavigationCommand::Search(query) => {
+                Ok((Inspection::HistorySearch(query), Read::Search))
             }
-            NavigationCommand::UseAllRefs(_) => return,
             NavigationCommand::More => {
                 let Some((root, offset)) = view.root.as_deref().zip(self.navigation.offset) else {
                     return;
                 };
                 history_page(root, offset, view.all_refs, &self.navigation.tips)
                     .map(|inspection| (inspection, Read::Page))
-            }
-            NavigationCommand::Rebase(branch) => {
-                if let Some(remotes) = &self.view.remotes {
-                    self.on_remote(gitrust_core::remotes::RemoteIntent {
-                        version: remotes.version,
-                        action: gitrust_core::remotes::RemoteAction::RebaseLocal(branch),
-                    });
-                }
-                return;
             }
             NavigationCommand::ListStash => {
                 view.stashes = None;
@@ -169,6 +159,48 @@ impl Coordinator {
                 self.view.dirty = true;
             }
         }
+    }
+
+    fn handle_navigation_controls(&mut self, command: &NavigationCommand) -> bool {
+        let Some(view) = self.view.state.navigation.as_mut() else {
+            return false;
+        };
+        match command {
+            NavigationCommand::Amend(id) => {
+                if view.head.as_ref() == Some(id)
+                    && let Some(changes) = &self.view.state.changes
+                {
+                    self.on_changes(gitrust_core::changes::ChangesIntent {
+                        version: changes.version,
+                        command: gitrust_core::changes::ChangesCommand::LoadAmend,
+                    });
+                }
+            }
+            NavigationCommand::ClearSearch => {
+                view.search_results = None;
+                view.details = None;
+                view.patch = None;
+                self.view.dirty = true;
+            }
+            NavigationCommand::UseAllRefs(all) => {
+                if view.all_refs != *all {
+                    view.all_refs = *all;
+                    view.root = anchor(view.head.clone(), &self.navigation.tips, *all);
+                    reset_history(view, &mut self.navigation);
+                    self.view.dirty = true;
+                }
+            }
+            NavigationCommand::Rebase(branch) => {
+                if let Some(remotes) = &self.view.remotes {
+                    self.on_remote(gitrust_core::remotes::RemoteIntent {
+                        version: remotes.version,
+                        action: gitrust_core::remotes::RemoteAction::RebaseLocal(branch.clone()),
+                    });
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn navigate_write(&mut self, trust: TrustedRepository, write: NavigationCommand) {
@@ -289,7 +321,11 @@ impl Coordinator {
             self.set_head_commit(head_commit);
             self.sync_github_workspace();
             self.finish_github_clone();
+            self.complete_commit_push();
             return;
+        }
+        if matches!(operation, Operation::NavigationRead(Read::Summary)) {
+            self.cancel_commit_push();
         }
         let Some(view) = &mut self.view.navigation else {
             return;
@@ -312,6 +348,9 @@ impl Coordinator {
                     (None, None) => Pagination::End,
                 };
             }
+            Ok(TaskValue::HistorySearch(commits, truncated)) => {
+                set_search_results(view, &commits, truncated);
+            }
             Ok(TaskValue::Stashes(entries)) => view.stashes = Some(entries.into()),
             Ok(TaskValue::CompareDetails(details)) => {
                 set_comparison_details(view, details, operation);
@@ -327,18 +366,7 @@ impl Coordinator {
                 }
             }
             Ok(TaskValue::CommitDetails(detail)) => {
-                view.details = Some(Arc::new(Details {
-                    revision: revision(&detail.commit),
-                    committer: person(&detail.commit.committer),
-                    message: String::from_utf8_lossy(&detail.commit.message).into_owned(),
-                    signature: detail.commit.signing.map(|signature| match signature {
-                        CommitSignature::OpenPgp => SignatureKind::OpenPgp,
-                        CommitSignature::Ssh => SignatureKind::Ssh,
-                        CommitSignature::Other => SignatureKind::Other,
-                    }),
-                    parent: detail.parent.map(|id| id.as_str().to_owned()),
-                    files: detail.files.into_iter().map(history_file).collect(),
-                }));
+                view.details = Some(Arc::new(history_details(detail)));
             }
             Ok(TaskValue::Change(patch)) => {
                 let patch = Some(Arc::new(patch.display()));
@@ -524,6 +552,43 @@ fn set_comparison_details(
     }
 }
 
+fn history_details(detail: gitrust_git::CommitDetails) -> Details {
+    Details {
+        revision: revision(&detail.commit),
+        committer: person(&detail.commit.committer),
+        message: String::from_utf8_lossy(&detail.commit.message).into_owned(),
+        signature: detail.commit.signing.map(|signature| match signature {
+            CommitSignature::OpenPgp => SignatureKind::OpenPgp,
+            CommitSignature::Ssh => SignatureKind::Ssh,
+            CommitSignature::Other => SignatureKind::Other,
+        }),
+        parent: detail.parent.map(|id| id.as_str().to_owned()),
+        files: detail.files.into_iter().map(history_file).collect(),
+    }
+}
+
+fn set_search_results(
+    view: &mut gitrust_core::navigation::NavigationView,
+    commits: &[CommitInfo],
+    truncated: bool,
+) {
+    let rows = commits
+        .iter()
+        .map(|commit| HistoryRow {
+            revision: revision(commit),
+            node: 0,
+            edges: Vec::new(),
+        })
+        .collect();
+    view.search_results = Some(HistoryResults {
+        rows: Arc::new(rows),
+        truncated,
+    });
+    view.details = None;
+    view.patch = None;
+    view.notice = None;
+}
+
 fn history_file(file: gitrust_git::CommitFile) -> HistoryFile {
     HistoryFile {
         path: file.path,
@@ -607,6 +672,7 @@ fn reset_history(view: &mut gitrust_core::navigation::NavigationView, state: &mu
     };
     view.details = None;
     view.patch = None;
+    view.search_results = None;
     state.lanes.clear();
 }
 

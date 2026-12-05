@@ -106,31 +106,33 @@ fn file_bytes(root: &Path, path: &Path) -> (Option<u64>, Option<Vec<u8>>) {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn open_worktree_file(root: &Path, path: &Path) -> Option<File> {
+pub(super) fn open_worktree_file(root: &Path, path: &Path) -> Option<File> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let parent = open_worktree_parent(root, path)?;
+    openat(
+        &parent,
+        path.file_name()?,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()
+    .map(File::from)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn open_worktree_parent(root: &Path, path: &Path) -> Option<rustix::fd::OwnedFd> {
     use rustix::fs::{Mode, OFlags, open, openat};
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let mut directory = open(root, flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut directory = open(root, flags, Mode::empty()).ok()?;
     let path = crate::RepoPath::new(path.to_owned()).ok()?;
-    let mut parts = path.as_path().components().peekable();
-    while let Some(part) = parts.next() {
-        if parts.peek().is_none() {
-            return openat(&directory, part.as_os_str(), flags, Mode::empty())
-                .ok()
-                .map(File::from);
-        }
-        directory = openat(
-            &directory,
-            part.as_os_str(),
-            flags | OFlags::DIRECTORY,
-            Mode::empty(),
-        )
-        .ok()?;
+    for part in path.as_path().parent()?.components() {
+        directory = openat(&directory, part.as_os_str(), flags, Mode::empty()).ok()?;
     }
-    None
+    Some(directory)
 }
 
 #[cfg(windows)]
-fn open_worktree_file(root: &Path, path: &Path) -> Option<File> {
+pub(super) fn open_worktree_file(root: &Path, path: &Path) -> Option<File> {
     use std::os::windows::fs::OpenOptionsExt as _;
     let relative = crate::RepoPath::new(path.to_owned()).ok()?;
     let mut candidate = root.to_owned();
@@ -152,7 +154,7 @@ fn open_worktree_file(root: &Path, path: &Path) -> Option<File> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn open_worktree_file(_root: &Path, _path: &Path) -> Option<File> {
+pub(super) fn open_worktree_file(_root: &Path, _path: &Path) -> Option<File> {
     None
 }
 

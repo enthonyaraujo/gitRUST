@@ -158,7 +158,7 @@ fn no_follow(_path: &Path) -> io::Result<File> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-fn same_file(before: Option<&Metadata>, after: Option<&Metadata>) -> bool {
+pub(super) fn same_file(before: Option<&Metadata>, after: Option<&Metadata>) -> bool {
     match (before, after) {
         (None, None) => true,
         (Some(before), Some(after)) => {

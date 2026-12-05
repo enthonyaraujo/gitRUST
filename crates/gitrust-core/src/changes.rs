@@ -157,6 +157,18 @@ pub const fn bidi_control(ch: char) -> bool {
     matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// Which operations can use the preview's hunk and line selectors.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PartialActions {
+    /// Display only.
+    #[default]
+    None,
+    /// Stage or unstage selected lines.
+    Index,
+    /// Stage or discard selected working-tree lines.
+    Worktree,
+}
+
 /// A worker-prepared preview for the selected change.
 #[derive(Clone, Debug)]
 pub struct ChangePreview {
@@ -180,7 +192,7 @@ pub struct ChangePreview {
     /// Maximum approximate monospaced width, in columns.
     pub columns: usize,
     /// The engine can safely apply selected hunks or lines.
-    pub partial: bool,
+    pub partial: PartialActions,
 }
 
 impl PartialEq for ChangePreview {
@@ -286,6 +298,19 @@ pub struct CommitDraft {
     pub signing: CommitSigning,
     /// Rewrite the current commit after confirmation.
     pub amend: bool,
+    /// Options selected for one commit.
+    pub options: CommitOptions,
+}
+
+/// Independent options for creating a commit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CommitOptions {
+    /// Append a DCO sign-off trailer using the committer identity.
+    pub signoff: bool,
+    /// Permit an unchanged index for a new commit.
+    pub allow_empty: bool,
+    /// Request a regular push to the configured upstream after a successful new commit.
+    pub push_after: bool,
 }
 
 impl std::fmt::Debug for CommitDraft {
@@ -343,6 +368,8 @@ pub enum ChangesCommand {
     Unstage(Vec<ChangeKey>),
     /// Apply a subset of bytes from the selected preview.
     Partial(ChangeKey, Vec<PatchSelection>),
+    /// Discard the exact selected worktree lines after a destructive confirmation.
+    DiscardPartial(ChangeKey, Vec<PatchSelection>),
     /// Read all affected files for confirmation.
     ReviewDiscard(Vec<ChangeKey>),
     /// Confirm a specific destructive review.

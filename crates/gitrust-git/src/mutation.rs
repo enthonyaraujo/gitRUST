@@ -1,8 +1,8 @@
 use std::{collections::HashSet, fmt, path::PathBuf, sync::Arc};
 
 use gitrust_core::changes::{
-    ChangeKey, ChangePreview, ChangeSide, ChangedPath, CommitDraft, PatchHunk, PatchLine, PatchRow,
-    PatchSelection,
+    ChangeKey, ChangePreview, ChangeSide, ChangedPath, CommitDraft, PartialActions, PatchHunk,
+    PatchLine, PatchRow, PatchSelection,
 };
 
 use crate::{
@@ -18,6 +18,7 @@ pub struct ChangePatch {
     pub(crate) file: Option<DiffFile>,
     pub(crate) options: gitrust_core::changes::DiffOptions,
     pub(crate) media: Option<Arc<gitrust_core::changes::BinaryDiff>>,
+    pub(crate) worktree_bytes: Option<Arc<[u8]>>,
 }
 
 impl fmt::Debug for ChangePatch {
@@ -107,9 +108,20 @@ impl ChangePatch {
             media: self.media.clone(),
             options: self.options,
             has_bidi,
-            partial: self.partial_file().is_some(),
+            partial: match (self.partial_file(), self.worktree_bytes.as_ref()) {
+                (Some(_), Some(_)) => PartialActions::Worktree,
+                (Some(_), None) => PartialActions::Index,
+                _ => PartialActions::None,
+            },
             hunks,
         }
+    }
+
+    pub(crate) fn same_patch(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.raw == other.raw
+            && self.file == other.file
+            && self.options == other.options
     }
 
     fn partial_file(&self) -> Option<&DiffFile> {
@@ -132,6 +144,26 @@ impl ChangePatch {
     }
 
     pub(crate) fn subset(&self, selections: &[PatchSelection]) -> Result<Vec<u8>, GitError> {
+        self.build_subset(selections, self.key.side == ChangeSide::Staged)
+    }
+
+    pub(crate) fn reverse_subset(
+        &self,
+        selections: &[PatchSelection],
+    ) -> Result<Vec<u8>, GitError> {
+        if self.worktree_bytes.is_none() || self.key.side != ChangeSide::Unstaged {
+            return Err(GitError::UnsupportedRepositoryFeature(
+                "partial worktree discard",
+            ));
+        }
+        self.build_subset(selections, true)
+    }
+
+    fn build_subset(
+        &self,
+        selections: &[PatchSelection],
+        reverse: bool,
+    ) -> Result<Vec<u8>, GitError> {
         let file = self
             .partial_file()
             .ok_or(GitError::UnsupportedRepositoryFeature(
@@ -147,7 +179,6 @@ impl ChangePatch {
                     line: Some(line),
                 })
         };
-        let reverse = self.key.side == ChangeSide::Staged;
         let (base_mode, target_mode) = if reverse {
             (file.modes[1], file.modes[0])
         } else {
@@ -372,6 +403,13 @@ pub enum MutationAction {
         /// Approved hunks and lines.
         selection: Vec<PatchSelection>,
     },
+    /// Reverse selected changes in a reviewed worktree file.
+    DiscardPartial {
+        /// Original, byte-preserving patch and worktree bytes.
+        patch: Arc<ChangePatch>,
+        /// Explicitly approved changes.
+        selection: Vec<PatchSelection>,
+    },
     /// Discard exactly the changes explicitly confirmed by the user.
     Discard {
         /// Reviewed patches to discard.
@@ -404,7 +442,7 @@ impl fmt::Debug for MutationAction {
             Self::Ignore(_) => "Ignore",
             Self::Unstage(_) => "Unstage",
             Self::Partial { .. } => "Partial",
-            Self::Discard { .. } => "Discard",
+            Self::Discard { .. } | Self::DiscardPartial { .. } => "Discard",
             Self::Commit(_) | Self::CommitReviewed(_) => "Commit",
             Self::UndoLastCommit { .. } => "UndoLastCommit",
             Self::ResolveConflict { .. } => "ResolveConflict",
@@ -418,6 +456,7 @@ impl Mutation {
         if matches!(
             &self.action,
             MutationAction::Discard { .. }
+                | MutationAction::DiscardPartial { .. }
                 | MutationAction::Commit(CommitDraft { amend: true, .. })
                 | MutationAction::CommitReviewed(CommitDraft { amend: true, .. })
                 | MutationAction::UndoLastCommit { .. }

@@ -1593,7 +1593,7 @@ fn advanced_patch_options_are_bounded_read_only_and_expose_bidi_controls() {
     };
     let shown = patch.display();
     assert!(shown.has_bidi);
-    assert!(!shown.partial);
+    assert_eq!(shown.partial, gitrust_core::changes::PartialActions::None);
     assert_eq!(shown.hunks[0].lines.len(), 25);
     assert!(matches!(
         submit(
@@ -1660,4 +1660,195 @@ fn image_comparison_decodes_current_and_blob_pixels_and_bounds_binary_reads() {
     let oversized = media();
     assert!(oversized.images[1].is_none());
     assert_eq!(oversized.sizes[1], Some(16 * 1024 * 1024 + 1));
+}
+
+#[test]
+fn full_history_search_finds_old_commits_by_literal_message_author_sha_and_path() {
+    use gitrust_core::navigation::HistoryQuery;
+    let fixture = Fixture::new(&[]);
+    fixture.write("[legacy].rs", "old content\n");
+    fixture.git(["add", "--", "[legacy].rs"]);
+    fixture.git([
+        "commit",
+        "--author=Legacy [Owner] <older@example.invalid>",
+        "-m",
+        "first release",
+        "-m",
+        "body-only [hint]",
+    ]);
+    let oldest = fixture.oid("HEAD");
+    for _ in 0..81 {
+        fixture.git(["commit", "--allow-empty", "-m", "newer"]);
+    }
+    let engine = engine(EngineOptions::default());
+    let repo = trust(&engine, fixture.path());
+    let TaskValue::History(first_page) = inspect(
+        &engine,
+        &repo,
+        Inspection::History(HistoryPage::new(0, 80).expect("page")),
+    ) else {
+        panic!("expected first page");
+    };
+    assert!(!first_page.commits.iter().any(|commit| commit.id == oldest));
+    for query in [
+        HistoryQuery::Message("[hint]".into()),
+        HistoryQuery::Author("[Owner]".into()),
+        HistoryQuery::Sha(oldest.as_str()[..12].to_ascii_uppercase()),
+        HistoryQuery::Path("[legacy].rs".into()),
+    ] {
+        let TaskValue::HistorySearch(commits, truncated) =
+            inspect(&engine, &repo, Inspection::HistorySearch(query))
+        else {
+            panic!("expected search matches");
+        };
+        assert!(!truncated);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].id, oldest);
+    }
+}
+
+#[test]
+fn partial_worktree_discard_preserves_index_and_unselected_bytes_and_rejects_stale_preview() {
+    use gitrust_core::changes::PatchSelection;
+    let fixture = Fixture::new(&[]);
+    fixture.write("tracked", b"original\r\nkeep\r\nlast\r\n");
+    fixture.commit("base");
+    fixture.write("tracked", b"new\r\nkeep\r\nlast\r\nadded");
+    let engine = engine(EngineOptions::default());
+    let repo = trust(&engine, fixture.path());
+    let key = ChangeKey {
+        path: "tracked".into(),
+        side: ChangeSide::Unstaged,
+    };
+    let preview = || {
+        let TaskValue::Change(patch) = inspect(&engine, &repo, Inspection::Change(key.clone()))
+        else {
+            panic!("expected preview");
+        };
+        assert_eq!(
+            patch.display().partial,
+            gitrust_core::changes::PartialActions::Worktree
+        );
+        Arc::new(patch)
+    };
+    let discard = |patch, selection| {
+        submit(
+            &engine,
+            Request::Mutate(
+                repo.clone(),
+                Box::new(Mutation {
+                    expected: Arc::new(status(&engine, &repo, false)),
+                    action: MutationAction::DiscardPartial { patch, selection },
+                }),
+            ),
+        )
+        .result
+    };
+    let outdated = preview();
+    fixture.write("tracked", b"new\r\nkeep\r\nlast\r\nother");
+    assert!(matches!(
+        discard(
+            outdated,
+            vec![PatchSelection {
+                hunk: 0,
+                line: None
+            }]
+        ),
+        Err(GitError::StaleSnapshot)
+    ));
+    let reviewed = preview();
+    assert!(matches!(
+        discard(
+            reviewed,
+            vec![
+                PatchSelection {
+                    hunk: 0,
+                    line: Some(0)
+                },
+                PatchSelection {
+                    hunk: 0,
+                    line: Some(1)
+                }
+            ]
+        ),
+        Ok(TaskValue::Changed(None))
+    ));
+    assert_eq!(
+        fs::read(fixture.path().join("tracked")).expect("worktree"),
+        b"original\r\nkeep\r\nlast\r\nother"
+    );
+    assert_eq!(
+        fixture.git(["show", ":tracked"]).stdout,
+        b"original\r\nkeep\r\nlast\r\n"
+    );
+    assert!(matches!(
+        discard(
+            preview(),
+            vec![PatchSelection {
+                hunk: 0,
+                line: None
+            }]
+        ),
+        Ok(TaskValue::Changed(None))
+    ));
+    assert_eq!(status(&engine, &repo, false).entries.len(), 0);
+}
+
+#[test]
+fn explicit_empty_commit_adds_one_signoff_without_changing_the_tree() {
+    let fixture = Fixture::new(&[]);
+    fixture.write("tracked", b"before");
+    fixture.commit("base");
+    let initial_tree = fixture.oid("HEAD^{tree}");
+    let engine = engine(EngineOptions::default());
+    let repo = trust(&engine, fixture.path());
+    let mut draft = CommitDraft {
+        title: "Empty marker".into(),
+        description: "Recorded intentionally.\n\nSigned-off-by: Stage Five <five@example.invalid>"
+            .into(),
+        author: author(),
+        options: gitrust_core::changes::CommitOptions {
+            signoff: true,
+            ..gitrust_core::changes::CommitOptions::default()
+        },
+        ..CommitDraft::default()
+    };
+    let save = |draft| {
+        submit(
+            &engine,
+            Request::Mutate(
+                repo.clone(),
+                Box::new(Mutation {
+                    expected: Arc::new(status(&engine, &repo, false)),
+                    action: MutationAction::Commit(draft),
+                }),
+            ),
+        )
+        .result
+    };
+    assert!(matches!(
+        save(draft.clone()),
+        Err(GitError::InvalidArgument("commit requires staged changes"))
+    ));
+    draft.options.allow_empty = true;
+    let expected = "Signed-off-by: Stage Five <five@example.invalid>";
+    for description in [
+        "Recorded intentionally.".to_owned(),
+        format!("Recorded intentionally.\n\n{expected}"),
+    ] {
+        draft.description = description;
+        assert!(matches!(
+            save(draft.clone()),
+            Ok(TaskValue::Changed(Some(_)))
+        ));
+        assert_eq!(fixture.oid("HEAD^{tree}"), initial_tree);
+        let message = fixture.git(["show", "-s", "--format=%B", "HEAD"]).stdout;
+        assert_eq!(
+            String::from_utf8(message)
+                .expect("UTF-8")
+                .matches(expected)
+                .count(),
+            1
+        );
+    }
 }

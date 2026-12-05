@@ -1,7 +1,9 @@
 use egui::{
     Button, FontId, Id, Label, Margin, Panel, RichText, ScrollArea, Stroke, Ui, pos2, vec2,
 };
-use gitrust_core::navigation::{BranchBase, Details, HistoryRow, Merge, Pagination, SignatureKind};
+use gitrust_core::navigation::{
+    BranchBase, Details, HistoryQuery, HistoryRow, Merge, Pagination, SignatureKind,
+};
 
 use super::super::repositories::{WorkspaceLayout, single_pane};
 use super::{
@@ -22,6 +24,35 @@ pub(super) enum Search {
     Closed,
     Open,
     Focus,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SearchField {
+    #[default]
+    Message,
+    Author,
+    Sha,
+    Path,
+}
+
+impl SearchField {
+    fn label(self, l: Language) -> &'static str {
+        match self {
+            Self::Message => l.local("Message", "Mensagem"),
+            Self::Author => l.local("Author", "Autor"),
+            Self::Sha => l.local("Commit SHA", "SHA do commit"),
+            Self::Path => l.local("File path", "Caminho do arquivo"),
+        }
+    }
+
+    fn query(self, text: &str) -> HistoryQuery {
+        match self {
+            Self::Message => HistoryQuery::Message(text.to_owned()),
+            Self::Author => HistoryQuery::Author(text.to_owned()),
+            Self::Sha => HistoryQuery::Sha(text.to_owned()),
+            Self::Path => HistoryQuery::Path(text.into()),
+        }
+    }
 }
 
 impl NavigationUi {
@@ -69,12 +100,11 @@ impl NavigationUi {
                 ],
                 p,
             );
-            let chosen = match self.pane {
+            command = match self.pane {
                 Pane::Revisions => self.revisions(ui, view, writable && layout.readable, l, p),
                 Pane::Details => self.details(ui, view, writable, l),
                 Pane::Diff => self.patch(ui, view, l, p),
             };
-            command = chosen;
         } else {
             layout.sidebar_width = Some(c::repository_sidebar(ui, p, layout.delta, |ui| {
                 layout.tabs(ui, l, p);
@@ -117,13 +147,18 @@ impl NavigationUi {
             return None;
         }
         if command.is_none() {
-            if view.pagination == Pagination::Initial {
+            if view.search_results.is_none() && view.pagination == Pagination::Initial {
                 command = Some(Command::More);
-            } else if self.selected.is_none() && view.details.is_none() && !view.history.is_empty()
-            {
-                let revision = &view.history[0].revision;
-                self.selected = Some(revision.id.clone());
-                command = Some(Command::Details(revision.id.clone(), None));
+            } else if self.selected.is_none() && view.details.is_none() {
+                let rows = view
+                    .search_results
+                    .as_ref()
+                    .map_or(&view.history, |results| &results.rows);
+                if let Some(entry) = rows.first() {
+                    let revision = &entry.revision;
+                    self.selected = Some(revision.id.clone());
+                    command = Some(Command::Details(revision.id.clone(), None));
+                }
             }
         }
         if let Some(Command::Details(id, _)) = &command {
@@ -140,33 +175,18 @@ impl NavigationUi {
         l: Language,
         p: Palette,
     ) -> Option<Command> {
-        let (changed, command) = self.history_controls(ui, view, l, p);
-        if command.is_some() {
-            return command;
+        if let Some(command) = self.history_controls(ui, view, l, p) {
+            self.selected = None;
+            return Some(command);
         }
-        let changed_rows = self
-            .rows
+        let rows = view
+            .search_results
             .as_ref()
-            .is_none_or(|rows| !Arc::ptr_eq(rows, &view.history));
-        if changed || changed_rows {
-            self.rows = Some(view.history.clone());
-            let needle = self.query.trim().to_lowercase();
-            self.visible = view
-                .history
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| {
-                    let commit = &entry.revision;
-                    commit.subject.to_lowercase().contains(&needle)
-                        || commit.author.name.to_lowercase().contains(&needle)
-                        || commit.id.contains(&needle)
-                })
-                .map(|(index, _)| index)
-                .collect();
-        }
+            .map_or(&view.history, |results| &results.rows);
+        let changed_rows = self.rows.as_ref().is_none_or(|old| !Arc::ptr_eq(old, rows));
         if changed_rows {
-            let lanes = view
-                .history
+            self.rows = Some(rows.clone());
+            let lanes = rows
                 .iter()
                 .map(|row| {
                     row.edges
@@ -182,7 +202,19 @@ impl NavigationUi {
             };
         }
         let mut action = None;
-        if view.pagination == Pagination::More {
+        if let Some(results) = &view.search_results {
+            if results.rows.is_empty() {
+                ui.label(l.local("No matching commits", "Nenhum commit encontrado"));
+            } else if results.truncated {
+                ui.colored_label(
+                    p.muted,
+                    l.local(
+                        "Showing the first 200 matches. Refine your search.",
+                        "Mostrando os primeiros 200 resultados. Refine a busca.",
+                    ),
+                );
+            }
+        } else if view.pagination == Pagination::More {
             action = Panel::bottom("history-pagination")
                 .frame(c::panel(p.surface, 0))
                 .show(ui, |ui| {
@@ -203,22 +235,16 @@ impl NavigationUi {
                 ),
             );
         }
-        if self.visible.is_empty() && view.pagination != Pagination::Initial {
-            ui.label(l.local(
-                "No matching loaded commits",
-                "Nenhum commit carregado corresponde à busca",
-            ));
-        }
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ScrollArea::vertical()
                 .id_salt("real-history-rows")
                 .auto_shrink([false; 2])
-                .show_rows(ui, HISTORY_ROW_HEIGHT, self.visible.len(), |ui, range| {
+                .show_rows(ui, HISTORY_ROW_HEIGHT, rows.len(), |ui, range| {
                     for index in range {
-                        let entry = &view.history[self.visible[index]];
+                        let entry = &rows[index];
                         ui.push_id(&entry.revision.id, |ui| {
-                            let row = self.revision_row(ui, view, entry, self.visible[index], l, p);
+                            let row = self.revision_row(ui, view, entry, index, l, p);
                             if row.clicked() && !view.busy {
                                 action = Some(Command::Details(entry.revision.id.clone(), None));
                                 self.pane = Pane::Details;
@@ -282,7 +308,7 @@ impl NavigationUi {
         view: &NavigationView,
         l: Language,
         p: Palette,
-    ) -> (bool, Option<Command>) {
+    ) -> Option<Command> {
         let mut all_refs = view.all_refs;
         let (compare, ()) = egui::Sides::new().shrink_left().truncate().show(
             ui,
@@ -306,7 +332,10 @@ impl NavigationUi {
                 );
                 egui::Popup::menu(&tools).show(|ui| {
                     if ui
-                        .button(l.local("Filter loaded commits…", "Filtrar commits carregados…"))
+                        .button(l.local(
+                            "Search repository history…",
+                            "Pesquisar histórico do repositório…",
+                        ))
                         .clicked()
                     {
                         self.search = Search::Focus;
@@ -325,43 +354,71 @@ impl NavigationUi {
             self.open_menu(view, MenuCommand::Compare);
         }
         if all_refs != view.all_refs && !view.busy {
-            return (false, Some(Command::UseAllRefs(all_refs)));
+            return Some(Command::UseAllRefs(all_refs));
         }
-        let search = Id::unique("history-search");
+        self.full_history_search(ui, view, l, p)
+    }
+
+    fn full_history_search(
+        &mut self,
+        ui: &mut Ui,
+        view: &NavigationView,
+        l: Language,
+        p: Palette,
+    ) -> Option<Command> {
+        let id = Id::unique("history-search");
         if self.search == Search::Focus {
             self.search = Search::Open;
-            ui.memory_mut(|memory| memory.request_focus(search));
+            ui.memory_mut(|memory| memory.request_focus(id));
         }
-        let mut changed = false;
-        if self.search == Search::Open {
-            egui::Sides::new().shrink_left().show(
-                ui,
-                |ui| {
-                    changed = c::search(ui, search, l, p, &mut self.query)
-                        .on_hover_text(
-                            l.local("Search loaded commits", "Pesquisar commits carregados"),
-                        )
-                        .changed();
-                },
-                |ui| {
-                    if c::icon_button(
-                        ui,
-                        c::Icon::Close,
-                        l.local("Clear commit filter", "Limpar filtro de commits"),
-                        p,
-                    )
-                    .clicked()
-                    {
-                        self.search = Search::Closed;
+        if self.search == Search::Closed {
+            return None;
+        }
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("history-search-field")
+                .selected_text(self.search_field.label(l))
+                .show_ui(ui, |ui| {
+                    for field in [
+                        SearchField::Message,
+                        SearchField::Author,
+                        SearchField::Sha,
+                        SearchField::Path,
+                    ] {
+                        ui.selectable_value(&mut self.search_field, field, field.label(l));
                     }
-                },
-            );
+                });
+            if c::icon_button(
+                ui,
+                c::Icon::Close,
+                l.local("Close search", "Fechar busca"),
+                p,
+            )
+            .clicked()
+                && !view.busy
+            {
+                self.search = Search::Closed;
+                self.query.clear();
+            }
+        });
+        if self.search == Search::Closed {
+            return Some(Command::ClearSearch);
         }
-        if self.search == Search::Closed && !self.query.is_empty() {
-            self.query.clear();
-            changed = true;
-        }
-        (changed, None)
+        let field = c::search(ui, id, l, p, &mut self.query);
+        let needle = if self.search_field == SearchField::Path {
+            self.query.as_str()
+        } else {
+            self.query.trim()
+        };
+        let enabled = !view.busy && !needle.is_empty();
+        let enter = (field.has_focus() || field.lost_focus())
+            && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        let submit = ui
+            .add_enabled(
+                enabled,
+                Button::new(l.local("Search all refs", "Buscar em todas as referências")),
+            )
+            .clicked();
+        (enabled && (enter || submit)).then(|| Command::Search(self.search_field.query(needle)))
     }
 
     fn revision_row(
@@ -753,6 +810,18 @@ fn revision_actions(
         )
     };
     let enabled = writable && !view.busy && view.merge == Merge::None && view.head.is_some();
+    let attached = view.refs.iter().any(|branch| branch.current);
+    if view.head.as_ref() == Some(&entry.revision.id)
+        && ui
+            .add_enabled(
+                enabled && attached,
+                Button::new(l.local("Amend commit…", "Alterar commit…")),
+            )
+            .clicked()
+    {
+        ui.close();
+        return Some(Command::Amend(entry.revision.id.clone()));
+    }
     if ui.add_enabled(enabled, Button::new(pick)).clicked() {
         ui.close();
         return Some(Command::CherryPick(entry.revision.id.clone()));

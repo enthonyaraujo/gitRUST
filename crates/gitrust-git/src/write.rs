@@ -2,8 +2,9 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     fs::{self, File, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use gitrust_core::changes::{
@@ -54,6 +55,20 @@ impl Runner<'_> {
             .worktree()
             .filter(|_| key.side != ChangeSide::Staged);
         self.decorate_binary(repo.repository().location(), &mut patch, worktree);
+        if key.side == ChangeSide::Unstaged
+            && options == gitrust_core::changes::DiffOptions::default()
+            && patch.file.as_ref().is_some_and(|file| {
+                file.change == crate::FileChange::Modified
+                    && matches!(file.modes, [0o100_644, 0o100_644] | [0o100_755, 0o100_755])
+                    && !file.binary
+                    && !file.hunks.is_empty()
+            })
+            && let Some(root) = worktree
+        {
+            patch.worktree_bytes = read_partial_bytes(root, &key.path)
+                .ok()
+                .map(|(bytes, _)| Arc::from(bytes));
+        }
         Ok(TaskValue::Change(patch))
     }
 
@@ -83,6 +98,7 @@ impl Runner<'_> {
                 raw: output.stdout,
                 file: None,
                 media: None,
+                worktree_bytes: None,
                 options,
             });
         }
@@ -146,6 +162,7 @@ impl Runner<'_> {
             file,
             options,
             media: None,
+            worktree_bytes: None,
         })
     }
 
@@ -276,6 +293,14 @@ impl Runner<'_> {
                 )?;
                 self.apply_partial(repo, cwd, &edit, &rows, patch, selection, width)?;
             }
+            MutationAction::DiscardPartial { patch, selection } => {
+                check_submodule_targets(
+                    &actual.entries,
+                    std::iter::once(patch.key().path.as_path()),
+                )?;
+                self.discard_partial(repo, &rows, patch, selection, width)?;
+                return Ok(TaskValue::Changed(None));
+            }
             MutationAction::Discard { patches, mode } => {
                 check_submodule_targets(
                     &actual.entries,
@@ -357,7 +382,7 @@ impl Runner<'_> {
         width: usize,
     ) -> Result<(), GitError> {
         path_operands(patch.key(), rows)?;
-        if self.preview(repo, patch.key(), width)? != *patch {
+        if !patch.same_patch(&self.preview(repo, patch.key(), width)?) {
             return Err(GitError::StaleSnapshot);
         }
         let subset = patch.subset(selection)?;
@@ -372,6 +397,67 @@ impl Runner<'_> {
             }
             self.run_index(cwd, edit, spec.args(["--", "-"]), &subset)?;
         }
+        Ok(())
+    }
+
+    fn discard_partial(
+        &self,
+        repo: &TrustedRepository,
+        rows: &[ChangedPath],
+        patch: &ChangePatch,
+        selection: &[gitrust_core::changes::PatchSelection],
+        width: usize,
+    ) -> Result<(), GitError> {
+        path_operands(patch.key(), rows)?;
+        let root = repo
+            .repository()
+            .worktree()
+            .ok_or(GitError::StaleSnapshot)?;
+        let relative = &patch.key().path;
+        inspect_path(root, relative, true)?;
+        if !patch.same_patch(&self.preview(repo, patch.key(), width)?) {
+            return Err(GitError::StaleSnapshot);
+        }
+        let (original, metadata) = read_partial_bytes(root, relative)?;
+        if patch.worktree_bytes.as_deref() != Some(original.as_slice()) {
+            return Err(GitError::StaleSnapshot);
+        }
+        let reverse = patch.reverse_subset(selection)?;
+        let result = crate::diff::apply_exact_patch(&reverse, &original)?;
+        if result.len() > MAX_REVIEW_BYTES {
+            return Err(GitError::ParsedLimitExceeded("partial discard bytes"));
+        }
+        #[cfg(target_os = "linux")]
+        let parent =
+            super::binary::open_worktree_parent(root, relative).ok_or(GitError::StaleSnapshot)?;
+        #[cfg(target_os = "linux")]
+        let target = {
+            use std::os::fd::AsRawFd as _;
+            PathBuf::from("/proc/self/fd")
+                .join(parent.as_raw_fd().to_string())
+                .join(relative.file_name().ok_or(GitError::StaleSnapshot)?)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let target = root.join(relative);
+        let directory = target.parent().ok_or(GitError::StaleSnapshot)?;
+        let mut draft = tempfile::NamedTempFile::new_in(directory).map_err(GitError::io)?;
+        draft.write_all(&result).map_err(GitError::io)?;
+        draft
+            .as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(GitError::io)?;
+        draft.as_file().sync_all().map_err(GitError::io)?;
+        self.control.check()?;
+        let (live, current) = read_partial_bytes(root, relative)?;
+        if live != original
+            || !super::ignore::same_file(Some(&metadata), Some(&current))
+            || metadata.permissions() != current.permissions()
+        {
+            return Err(GitError::StaleSnapshot);
+        }
+        draft
+            .persist(&target)
+            .map_err(|error| GitError::io(error.error))?;
         Ok(())
     }
 
@@ -613,7 +699,10 @@ impl Runner<'_> {
                 "unresolved conflict",
             ));
         }
-        if !draft.amend && !rows.iter().any(|row| row.key.side == ChangeSide::Staged) {
+        if !draft.amend
+            && !draft.options.allow_empty
+            && !rows.iter().any(|row| row.key.side == ChangeSide::Staged)
+        {
             return Err(GitError::InvalidArgument("commit requires staged changes"));
         }
         for name in [
@@ -1070,6 +1159,33 @@ pub(super) fn inspect_path(root: &Path, path: &Path, regular: bool) -> Result<()
     Ok(())
 }
 
+fn read_partial_bytes(root: &Path, path: &Path) -> Result<(Vec<u8>, fs::Metadata), GitError> {
+    let file = super::binary::open_worktree_file(root, path).ok_or(GitError::StaleSnapshot)?;
+    let metadata = file.metadata().map_err(GitError::io)?;
+    if !metadata.is_file() || crate::repository::is_link(&metadata) {
+        return Err(GitError::StaleSnapshot);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.nlink() != 1 {
+            return Err(GitError::StaleSnapshot);
+        }
+    }
+    let size = metadata.len();
+    if size > MAX_REVIEW_BYTES as u64 {
+        return Err(GitError::ParsedLimitExceeded("partial discard bytes"));
+    }
+    let mut data = Vec::new();
+    file.take(MAX_REVIEW_BYTES as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(GitError::io)?;
+    if data.len() as u64 != size {
+        return Err(GitError::StaleSnapshot);
+    }
+    Ok((data, metadata))
+}
+
 fn discard_untracked_file(
     root: &Path,
     path: &Path,
@@ -1308,10 +1424,37 @@ pub(super) fn commit_message(draft: &CommitDraft) -> Result<Vec<u8>, GitError> {
     {
         return Err(GitError::InvalidArgument("commit message"));
     }
-    if draft.description.is_empty() {
-        return Ok(format!("{title}\n").into_bytes());
+    let mut body = draft.description.trim_end_matches('\n').to_owned();
+    if draft.options.signoff {
+        if !draft.author.is_valid() {
+            return Err(GitError::AuthorRequired);
+        }
+        let trailer = format!(
+            "Signed-off-by: {} <{}>",
+            draft.author.name.trim(),
+            draft.author.email.trim()
+        );
+        let block = body.rsplit("\n\n").next().unwrap_or_default();
+        let is_trailer_block = block.lines().next().is_some_and(|line| {
+            line.split_once(": ").is_some_and(|(key, _)| {
+                !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+        });
+        if !is_trailer_block || !block.lines().any(|line| line == trailer) {
+            if !body.is_empty() {
+                body.push_str(if is_trailer_block { "\n" } else { "\n\n" });
+            }
+            body.push_str(&trailer);
+        }
     }
-    Ok(format!("{title}\n\n{}\n", draft.description.trim_end_matches('\n')).into_bytes())
+    if body.is_empty() {
+        Ok(format!("{title}\n").into_bytes())
+    } else {
+        Ok(format!("{title}\n\n{body}\n").into_bytes())
+    }
 }
 
 pub(super) fn identity(

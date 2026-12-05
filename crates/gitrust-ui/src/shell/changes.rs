@@ -11,7 +11,7 @@ use gitrust_core::{
     changes::{
         ChangeKey, ChangeSide, ChangedPath, ChangesCommand, ChangesIntent, ChangesNotice,
         ChangesView, CommitDraft, CommitSigning, ConflictInfo, ConflictKind, ConflictResolution,
-        DiscardMode, DiscardReview, LastCommitSummary, PatchSelection,
+        DiscardMode, DiscardReview, LastCommitSummary, PartialActions, PatchSelection,
     },
     workspaces::{Checkout, Workspace},
 };
@@ -69,6 +69,7 @@ pub(super) struct ChangesUi {
     coauthor: Option<composer::Coauthor>,
     amend_confirmation: Option<u64>,
     undo_confirmation: Option<(u64, LastCommitSummary)>,
+    partial_confirmation: Option<(u64, ChangeKey, Vec<PatchSelection>)>,
     submitted: bool,
     large_commit: bool,
     ignore_open: bool,
@@ -215,7 +216,46 @@ impl ChangesUi {
             self.show_coauthor(ui, l, p);
         }
         if self.amend_confirmation == Some(view.version) {
-            command = self.confirm_amend(ui, enabled, l, p).or(command);
+            command = self
+                .confirm_amend(
+                    ui,
+                    view.last_commit.as_ref().is_some_and(|last| last.pushed),
+                    enabled,
+                    l,
+                    p,
+                )
+                .or(command);
+        }
+        if let Some((version, key, selection)) = self.partial_confirmation.as_ref()
+            && *version == view.version
+            && view.preview.as_ref().is_some_and(|preview| {
+                preview.key == *key && preview.partial == PartialActions::Worktree
+            })
+        {
+            let modal = c::destructive_dialog(
+                ui,
+                "confirm-partial-discard",
+                p,
+                l.local("Discard selected lines?", "Descartar linhas selecionadas?"),
+                (
+                    l.text(Text::Cancel),
+                    l.local("Discard selection", "Descartar seleção"),
+                ),
+                enabled,
+                |ui| {
+                    ui.label(key.path.to_string_lossy());
+                    ui.label(l.local("This permanently removes the selected working-tree changes.", "Isso remove permanentemente as alterações selecionadas do diretório de trabalho."));
+                },
+            );
+            if modal.inner.0 {
+                command = Some(ChangesCommand::DiscardPartial(
+                    key.clone(),
+                    selection.clone(),
+                ));
+            }
+            if modal.inner.0 || modal.inner.1 || modal.should_close() {
+                self.partial_confirmation = None;
+            }
         }
         if self
             .undo_confirmation
@@ -330,12 +370,16 @@ impl ChangesUi {
             self.seen_version = Some(view.version);
             self.amend_confirmation = None;
             self.undo_confirmation = None;
+            self.partial_confirmation = None;
             self.partial.clear();
             if self.submitted && view.notice == Some(ChangesNotice::Committed) {
                 self.submitted = false;
                 self.draft.title.clear();
                 self.draft.description.clear();
                 self.draft.amend = false;
+                self.draft.options.signoff = false;
+                self.draft.options.allow_empty = false;
+                self.draft.options.push_after = false;
                 self.signed = Signing::None;
                 self.key.clear();
             }
@@ -733,14 +777,7 @@ impl ChangesUi {
                 return Some(action);
             }
             if response.clicked() {
-                if ui.input(|i| i.modifiers.command) {
-                    if !self.selected.remove(&row.key) {
-                        self.selected.insert(row.key.clone());
-                    }
-                } else {
-                    self.selected.clear();
-                    self.selected.insert(row.key.clone());
-                }
+                self.select_file(&row.key, ui.input(|input| input.modifiers));
                 self.current = Some(row.key.clone());
                 self.partial.clear();
                 self.pane = Pane::Diff;
@@ -749,6 +786,37 @@ impl ChangesUi {
             None
         })
         .inner
+    }
+
+    fn select_file(&mut self, key: &ChangeKey, modifiers: egui::Modifiers) {
+        if modifiers.shift
+            && let (Some(rows), Some(anchor)) = (&self.rows, &self.current)
+        {
+            let position = |key: &ChangeKey| {
+                self.filtered
+                    .iter()
+                    .position(|&index| rows[index].key == *key)
+            };
+            if let Some((from, to)) = position(anchor).zip(position(key)) {
+                if !modifiers.command {
+                    self.selected.clear();
+                }
+                self.selected.extend(
+                    self.filtered[from.min(to)..=from.max(to)]
+                        .iter()
+                        .map(|&i| rows[i].key.clone()),
+                );
+                return;
+            }
+        }
+        if modifiers.command {
+            if !self.selected.remove(key) {
+                self.selected.insert(key.clone());
+            }
+        } else {
+            self.selected.clear();
+            self.selected.insert(key.clone());
+        }
     }
 
     fn file_actions(
@@ -900,20 +968,38 @@ impl ChangesUi {
                 .find(|row| row.key == patch.key)
                 .and_then(|row| row.conflict);
             conflict_resolution_bar(ui, &patch.key, info, l, p)
-        } else if patch.partial {
+        } else if patch.partial != PartialActions::None {
             let label = if side == ChangeSide::Staged {
                 l.local("Unstage selection", "Retirar seleção")
             } else {
                 l.local("Stage selection", "Preparar seleção")
             };
-            ui.add_enabled(!self.partial.is_empty(), egui::Button::new(label))
-                .clicked()
-                .then(|| {
-                    ChangesCommand::Partial(
+            ui.horizontal_wrapped(|ui| {
+                let selected = !self.partial.is_empty();
+                if patch.partial == PartialActions::Worktree
+                    && ui
+                        .add_enabled(
+                            selected,
+                            egui::Button::new(l.local("Discard selection…", "Descartar seleção…")),
+                        )
+                        .clicked()
+                {
+                    self.partial_confirmation = Some((
+                        view.version,
                         patch.key.clone(),
                         self.partial.iter().copied().collect(),
-                    )
-                })
+                    ));
+                }
+                ui.add_enabled(selected, egui::Button::new(label))
+                    .clicked()
+                    .then(|| {
+                        ChangesCommand::Partial(
+                            patch.key.clone(),
+                            self.partial.iter().copied().collect(),
+                        )
+                    })
+            })
+            .inner
         } else {
             ui.colored_label(
                 p.muted,
@@ -933,6 +1019,9 @@ impl ChangesUi {
             p,
             Some(&mut self.partial),
         );
+        if let Some(item) = self.diff.take_discard_request() {
+            self.partial_confirmation = Some((view.version, patch.key.clone(), vec![item]));
+        }
         action
     }
 
@@ -946,6 +1035,7 @@ impl ChangesUi {
 
     fn make_draft(&self) -> CommitDraft {
         let mut draft = self.draft.clone();
+        draft.options.push_after &= !draft.amend;
         draft.signing = match self.signed {
             Signing::None => CommitSigning::None,
             Signing::OpenPgp => CommitSigning::OpenPgp(self.key.trim().to_owned()),
@@ -1048,6 +1138,7 @@ impl ChangesUi {
     fn confirm_amend(
         &mut self,
         ui: &Ui,
+        pushed: bool,
         enabled: bool,
         l: Language,
         p: Palette,
@@ -1067,6 +1158,12 @@ impl ChangesUi {
                     "This replaces the current branch tip with a new commit ID.",
                     "Isso substitui a ponta da branch atual por um novo ID de commit.",
                 ));
+                if pushed {
+                    ui.colored_label(p.warning, l.local(
+                        "This commit is already on the upstream branch. Amending it rewrites shared history.",
+                        "Este commit já está na branch upstream. Alterá-lo reescreve o histórico compartilhado.",
+                    ));
+                }
             },
         );
         if modal.inner.0 || modal.inner.1 || modal.should_close() {
@@ -1465,5 +1562,83 @@ mod author_tests {
         author.email = "author@example.invalid".into();
         fill_missing_author(&mut author, &profile);
         assert_eq!(author.email, "author@example.invalid");
+    }
+}
+
+#[cfg(test)]
+mod workflow_tests {
+    use super::*;
+
+    #[test]
+    fn shift_selects_the_visible_file_range() {
+        let rows: Arc<[_]> = (0..5)
+            .map(|index| ChangedPath {
+                key: ChangeKey {
+                    path: format!("file-{index}").into(),
+                    side: ChangeSide::Unstaged,
+                },
+                status: 'M',
+                from: None,
+                mode_changed: false,
+                conflict: None,
+            })
+            .collect();
+        let mut changes = ChangesUi {
+            rows: Some(rows.clone()),
+            filtered: vec![0, 2, 3, 4],
+            current: Some(rows[0].key.clone()),
+            selected: HashSet::from([rows[0].key.clone()]),
+            ..ChangesUi::default()
+        };
+        changes.select_file(&rows[3].key, egui::Modifiers::SHIFT);
+        assert_eq!(
+            changes.selected,
+            HashSet::from([
+                rows[0].key.clone(),
+                rows[2].key.clone(),
+                rows[3].key.clone()
+            ])
+        );
+    }
+
+    #[test]
+    fn amend_warns_when_the_branch_tip_is_already_pushed() {
+        fn contains_warning(shape: &egui::Shape) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text
+                    .galley
+                    .job
+                    .text
+                    .contains("already on the upstream branch"),
+                egui::Shape::Vec(items) => items.iter().any(contains_warning),
+                _ => false,
+            }
+        }
+        for pushed in [false, true] {
+            let ctx = egui::Context::default();
+            let mut changes = ChangesUi::default();
+            let mut observed = false;
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    assert!(
+                        changes
+                            .confirm_amend(
+                                ui,
+                                pushed,
+                                true,
+                                Language::English,
+                                Palette::for_theme(egui::Theme::Dark),
+                            )
+                            .is_none()
+                    );
+                });
+                observed |= output
+                    .shapes
+                    .iter()
+                    .any(|shape| contains_warning(&shape.shape));
+                output.textures_delta.clear();
+            }
+            assert_eq!(observed, pushed);
+        }
     }
 }

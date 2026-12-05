@@ -897,6 +897,9 @@ impl Coordinator {
     }
 
     fn failed(&mut self, operation: Operation, error: &GitError) {
+        if matches!(operation, Operation::Inspect { .. }) {
+            self.cancel_commit_push();
+        }
         tracing::debug!(%error, "workspace inspection ended with an error");
         let problem = issue(error);
         let path = match operation {

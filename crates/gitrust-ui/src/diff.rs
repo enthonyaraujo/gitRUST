@@ -3,7 +3,9 @@ mod image_diff;
 
 use std::collections::BTreeSet;
 
-use gitrust_core::changes::{ChangePreview, DiffOptions, PatchRow, PatchSelection, bidi_control};
+use gitrust_core::changes::{
+    ChangePreview, DiffOptions, PartialActions, PatchRow, PatchSelection, bidi_control,
+};
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -280,7 +282,7 @@ fn selection_at(source: Diff<'_>, mode: DiffMode, index: usize) -> [Option<Patch
     let Diff::Real(preview) = source else {
         return [None; 2];
     };
-    if !preview.partial {
+    if preview.partial == PartialActions::None {
         return [None; 2];
     }
     match patch_rows(preview, mode)[index] {
@@ -327,6 +329,8 @@ pub(crate) struct DiffView {
     focus_on_open: bool,
     active: Option<(Id, DiffMode)>,
     search: Option<DiffSearch>,
+    selection_anchor: Option<PatchSelection>,
+    discard_request: Option<PatchSelection>,
     images: image_diff::ImageDiff,
 }
 
@@ -448,6 +452,10 @@ impl DiffView {
         if close {
             self.search = None;
         }
+    }
+
+    pub(crate) fn take_discard_request(&mut self) -> Option<PatchSelection> {
+        self.discard_request.take()
     }
 
     pub(crate) fn focus_on_open(&mut self) {
@@ -633,7 +641,9 @@ impl DiffView {
                     if self.search.as_ref().is_some_and(|search| search.rows.binary_search(&index).is_ok()) {
                         row_ui.painter().rect_stroke(row, 0.0, egui::Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
                     }
-                    if let Some(selection) = selection.as_deref_mut() {
+                    if let Some(selection) = selection.as_deref_mut()
+                        && let Diff::Real(preview) = source
+                    {
                         for (side, item) in
                             selection_at(source, mode, index).into_iter().enumerate()
                         {
@@ -643,14 +653,28 @@ impl DiffView {
                                 } else {
                                     row.center().x
                                 };
-                                patch_checkbox(
-                                    &mut row_ui,
-                                    selection,
-                                    item,
-                                    egui::pos2(left + 3.0, y),
-                                    l,
-                                    p,
+                                let selected = selection.contains(&item);
+                                let checkbox = patch_checkbox(
+                                    &mut row_ui, selected, item, egui::pos2(left + 3.0, y), l, p,
                                 );
+                                if checkbox.clicked() {
+                                    let shift = row_ui.input(|input| input.modifiers.shift);
+                                    update_patch_selection(preview, selection, &mut self.selection_anchor, item, shift);
+                                }
+                                if preview.partial == PartialActions::Worktree
+                                {
+                                    checkbox.context_menu(|ui| {
+                                        let label = if item.line.is_some() {
+                                            l.local("Discard line…", "Descartar linha…")
+                                        } else {
+                                            l.local("Discard hunk…", "Descartar trecho…")
+                                        };
+                                        if ui.button(label).clicked() {
+                                            self.discard_request = Some(item);
+                                            ui.close();
+                                        }
+                                    });
+                                }
                             }
                         }
                     }
@@ -688,13 +712,12 @@ impl DiffView {
 
 fn patch_checkbox(
     ui: &mut Ui,
-    selection: &mut BTreeSet<PatchSelection>,
+    selected: bool,
     item: PatchSelection,
     position: egui::Pos2,
     l: Language,
     p: Palette,
-) {
-    let selected = selection.contains(&item);
+) -> egui::Response {
     let label = if item.line.is_some() {
         l.local("Select line", "Selecionar linha")
     } else {
@@ -729,9 +752,50 @@ fn patch_checkbox(
             egui::Stroke::new(1.3, p.background),
         ));
     }
-    if response.on_hover_text(label).clicked() && !selection.remove(&item) {
-        selection.insert(item);
+    response.on_hover_text(label)
+}
+
+fn update_patch_selection(
+    preview: &ChangePreview,
+    selection: &mut BTreeSet<PatchSelection>,
+    anchor: &mut Option<PatchSelection>,
+    item: PatchSelection,
+    shift: bool,
+) {
+    let include = !selection.contains(&item);
+    let spanning = shift && !selection.is_empty() && item.line.is_some();
+    let previous = anchor.filter(|_| spanning).unwrap_or(item);
+    let start = previous.min(item);
+    let end = previous.max(item);
+    let set = |selection: &mut BTreeSet<PatchSelection>, choice, include| {
+        if include {
+            selection.insert(choice);
+        } else {
+            selection.remove(&choice);
+        }
+    };
+    for hunk in start.hunk..=end.hunk {
+        let Some(data) = preview.hunks.get(hunk) else {
+            continue;
+        };
+        let lines = data
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.old.is_some() != line.new.is_some())
+            .map(|(line, _)| PatchSelection {
+                hunk,
+                line: Some(line),
+            });
+        for choice in lines.clone() {
+            if item.line.is_none() || (start..=end).contains(&choice) {
+                set(selection, choice, include);
+            }
+        }
+        let all = lines.into_iter().all(|choice| selection.contains(&choice));
+        set(selection, PatchSelection { hunk, line: None }, all);
     }
+    *anchor = item.line.map(|_| item);
 }
 
 fn keyboard_scroll(ui: &Ui, offset: egui::Vec2) -> Option<egui::Vec2> {
@@ -1437,5 +1501,79 @@ mod advanced_tests {
         let search = view.search.as_ref().expect("Ctrl+F opens diff search");
         assert_eq!(search.applied, "find nothing");
         assert_eq!(search.rows, [] as [usize; 0]);
+    }
+}
+
+#[cfg(test)]
+mod patch_selection_tests {
+    use super::*;
+    use gitrust_core::changes::{ChangeKey, ChangeSide, PatchHunk, PatchLine};
+
+    #[test]
+    fn hunk_and_line_checks_stay_in_sync_and_shift_selection_crosses_hunks() {
+        let hunk = PatchHunk {
+            header: String::new(),
+            lines: (1..=3)
+                .map(|line| PatchLine {
+                    old: (line != 3).then_some(line),
+                    new: (line != 1).then_some(line),
+                    text: String::new(),
+                    newline: true,
+                })
+                .collect(),
+        };
+        let patch = ChangePreview {
+            key: ChangeKey {
+                path: "tracked".into(),
+                side: ChangeSide::Unstaged,
+            },
+            text: String::new(),
+            binary: false,
+            media: None,
+            options: DiffOptions::default(),
+            has_bidi: false,
+            hunks: vec![hunk.clone(), hunk],
+            metadata: Vec::new(),
+            unified: Vec::new(),
+            split: std::sync::OnceLock::new(),
+            columns: 0,
+            partial: PartialActions::Worktree,
+        };
+        let header = |hunk| PatchSelection { hunk, line: None };
+        let line = |hunk, index| PatchSelection {
+            hunk,
+            line: Some(index),
+        };
+        let mut anchor = None;
+        let mut selected = BTreeSet::new();
+        update_patch_selection(&patch, &mut selected, &mut anchor, header(0), false);
+        assert_eq!(
+            selected,
+            BTreeSet::from([header(0), line(0, 0), line(0, 2)])
+        );
+        update_patch_selection(&patch, &mut selected, &mut anchor, line(0, 0), false);
+        assert_eq!(selected, BTreeSet::from([line(0, 2)]));
+        update_patch_selection(&patch, &mut selected, &mut anchor, line(0, 0), false);
+        assert_eq!(
+            selected,
+            BTreeSet::from([header(0), line(0, 0), line(0, 2)])
+        );
+        update_patch_selection(&patch, &mut selected, &mut anchor, line(1, 2), true);
+        assert_eq!(
+            selected,
+            BTreeSet::from([
+                header(0),
+                header(1),
+                line(0, 0),
+                line(0, 2),
+                line(1, 0),
+                line(1, 2)
+            ])
+        );
+        update_patch_selection(&patch, &mut selected, &mut anchor, header(1), false);
+        assert_eq!(
+            selected,
+            BTreeSet::from([header(0), line(0, 0), line(0, 2)])
+        );
     }
 }

@@ -588,6 +588,12 @@ impl ManagerUi {
                         self.navigation
                             .history(ui, view, changes.is_some(), l, p, &mut layout)
                     {
+                        if matches!(
+                            action.command,
+                            gitrust_core::navigation::NavigationCommand::Amend(_)
+                        ) {
+                            self.navigation.tab = Tab::Changes;
+                        }
                         self.action = Some(RepositoryAction::Navigate(action));
                     }
                 } else {

@@ -1348,7 +1348,7 @@ mod writes {
         let staged = key(ChangeSide::Staged, name);
         let patch = preview(&e, &r, unstaged.clone());
         let data = patch.display();
-        assert!(data.partial);
+        assert_ne!(data.partial, gitrust_core::changes::PartialActions::None);
         assert_eq!(data.hunks.len(), 2);
         assert!(data.text.contains("\\ No newline"));
         let add = data.hunks[0]
@@ -1579,7 +1579,10 @@ mod writes {
         assert_eq!(renamed.from.as_deref(), Some(Path::new("old")));
         let patch = preview(&e, &r, key.clone());
         assert!(patch.display().text.contains("rename from old"));
-        assert!(!patch.display().partial);
+        assert_eq!(
+            patch.display().partial,
+            gitrust_core::changes::PartialActions::None
+        );
         write(&e, &r, MutationAction::Unstage(vec![key]))
             .expect("unstage original and destination");
         assert_eq!(f.git(["diff", "--cached", "--name-only"]).stdout, []);

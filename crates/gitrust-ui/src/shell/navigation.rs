@@ -94,8 +94,8 @@ pub(super) struct NavigationUi {
     signing: Signing,
     key: String,
     query: String,
+    search_field: history::SearchField,
     rows: Option<Arc<Vec<HistoryRow>>>,
-    visible: Vec<usize>,
     graph_width: f32,
     selected: Option<String>,
     diff: DiffView,
@@ -705,7 +705,7 @@ impl NavigationUi {
                         Signing::Gpg => CommitSigning::OpenPgp(self.key.trim().to_owned()),
                         Signing::Ssh => CommitSigning::Ssh(PathBuf::from(self.key.trim())),
                     },
-                    amend: false,
+                    ..CommitDraft::default()
                 },
             ),
             Form::Abort { confirmed_discard } => {

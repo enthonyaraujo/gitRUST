@@ -5,6 +5,7 @@ use gitrust_core::{
         ChangesCommand, ChangesIntent, ChangesNotice, ChangesView, DiscardReview, LastCommitSummary,
     },
     navigation::Merge,
+    remotes::{Auth, Credential, RemoteAction, RemoteIntent, RemoteNotice, RemotesView},
     workspaces::Activity,
 };
 use gitrust_git::{
@@ -13,6 +14,65 @@ use gitrust_git::{
 };
 
 use super::{Coordinator, Operation};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PushTarget {
+    remote: String,
+    branch: String,
+    endpoint: String,
+    local_branch: String,
+    account: Option<gitrust_core::github::AccountId>,
+}
+
+impl PushTarget {
+    fn capture(
+        view: &RemotesView,
+        account: Option<gitrust_core::github::AccountId>,
+    ) -> Option<Self> {
+        let (remote, branch) = view.upstream.as_ref()?;
+        let endpoint = view
+            .entries
+            .iter()
+            .find(|entry| &entry.name == remote)?
+            .push
+            .as_ref()?;
+        Some(Self {
+            remote: remote.clone(),
+            branch: branch.clone(),
+            endpoint: endpoint.clone(),
+            local_branch: view.current.clone()?,
+            account: account
+                .filter(|_| gitrust_core::github::RepositoryKey::from_https(endpoint).is_some()),
+        })
+    }
+
+    fn intent(self, view: &RemotesView) -> RemoteIntent {
+        RemoteIntent {
+            version: view.version,
+            action: RemoteAction::Push {
+                remote: self.remote,
+                branch: self.branch,
+                track: false,
+                auth: Auth {
+                    credential: if self.account.is_some() {
+                        Credential::LinkedAccount
+                    } else {
+                        Credential::Anonymous
+                    },
+                    ..Auth::default()
+                },
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+enum PushRequest {
+    #[default]
+    Skip,
+    Configured(PushTarget),
+    NoUpstream,
+}
 
 #[derive(Default)]
 pub(super) struct ChangesState {
@@ -27,7 +87,20 @@ pub(super) struct ChangesState {
     trash_failed_review: Option<(u64, Vec<ChangePatch>)>,
     restored_message: Option<Arc<(String, String)>>,
     head_commit: Option<gitrust_git::HeadCommitSummary>,
+    requested_push: PushRequest,
+    pending_push: Option<(ObjectId, PushRequest)>,
     result: Option<ChangesNotice>,
+}
+
+impl ChangesState {
+    fn record_commit_result(&mut self, result: &Result<TaskValue, GitError>) {
+        let push = std::mem::take(&mut self.requested_push);
+        if let Ok(TaskValue::Changed(Some(id))) = result
+            && !matches!(push, PushRequest::Skip)
+        {
+            self.pending_push = Some((id.clone(), push));
+        }
+    }
 }
 
 impl Coordinator {
@@ -39,6 +112,8 @@ impl Coordinator {
             self.changes.trash_failed_review = None;
             self.changes.restored_message = None;
             self.changes.head_commit = None;
+            self.changes.requested_push = PushRequest::Skip;
+            self.changes.pending_push = None;
             self.changes.identity = self.changes.identity.wrapping_add(1);
         }
         self.changes.version = self.changes.version.wrapping_add(1);
@@ -232,6 +307,7 @@ impl Coordinator {
         if matches!(write, MutationAction::Discard { .. }) {
             view.discard = None;
         }
+        let requested_push = self.commit_push_request(&write);
         let request = Request::Mutate(
             trust.clone(),
             Box::new(Mutation {
@@ -240,7 +316,67 @@ impl Coordinator {
             }),
         );
         self.start(request, Operation::ChangesWrite(trust), Activity::Idle);
+        if self.pending.is_some() {
+            self.changes.requested_push = requested_push;
+        }
         self.mark_changes_busy();
+    }
+
+    fn commit_push_request(&self, action: &MutationAction) -> PushRequest {
+        if !matches!(action, MutationAction::Commit(draft) | MutationAction::CommitReviewed(draft)
+            if draft.options.push_after && !draft.amend)
+        {
+            return PushRequest::Skip;
+        }
+        let account = self.view.github.workspace_account;
+        self.view
+            .remotes
+            .as_ref()
+            .and_then(|view| PushTarget::capture(view, account))
+            .map_or(PushRequest::NoUpstream, PushRequest::Configured)
+    }
+
+    pub(super) fn cancel_commit_push(&mut self) {
+        if self.changes.pending_push.take().is_some()
+            && let Some(view) = &mut self.view.remotes
+        {
+            view.notice = Some(RemoteNotice::Stale);
+            self.view.dirty = true;
+        }
+    }
+
+    pub(super) fn complete_commit_push(&mut self) {
+        let Some((id, target)) = self.changes.pending_push.take() else {
+            return;
+        };
+        let account = self.view.github.workspace_account;
+        let current_head = self
+            .view
+            .navigation
+            .as_ref()
+            .and_then(|navigation| navigation.head.as_deref())
+            == Some(id.as_str());
+        let status_head = self
+            .changes
+            .status
+            .as_ref()
+            .and_then(|status| status.branch.oid.as_ref());
+        let Some(view) = self.view.remotes.as_mut() else {
+            return;
+        };
+        let PushRequest::Configured(target) = target else {
+            view.notice = Some(RemoteNotice::NoUpstream);
+            return;
+        };
+        if PushTarget::capture(view, account).as_ref() != Some(&target)
+            || status_head != Some(&id)
+            || !current_head
+        {
+            view.notice = Some(RemoteNotice::Stale);
+            return;
+        }
+        let intent = target.intent(view);
+        self.on_remote(intent);
     }
 
     fn read_changes(&mut self, request: Request) {
@@ -261,6 +397,7 @@ impl Coordinator {
     ) {
         if let Operation::ChangesWrite(trust) = operation {
             let pending_discard = self.changes.pending_discard.take();
+            self.changes.record_commit_result(&result);
             self.changes.result = Some(match result {
                 Ok(TaskValue::Changed(Some(_))) => ChangesNotice::Committed,
                 Ok(TaskValue::Changed(None)) => ChangesNotice::Updated,
@@ -321,13 +458,25 @@ fn prepare_changes_write(
         ChangesCommand::Ignore(edit) => Ok(MutationAction::Ignore(edit)),
         ChangesCommand::Stage(keys) => Ok(MutationAction::Stage(keys)),
         ChangesCommand::Unstage(keys) => Ok(MutationAction::Unstage(keys)),
-        ChangesCommand::Partial(key, selection) => {
+        command @ (ChangesCommand::Partial(..) | ChangesCommand::DiscardPartial(..)) => {
+            let (key, selection, discard) = match command {
+                ChangesCommand::Partial(key, selection) => (key, selection, false),
+                ChangesCommand::DiscardPartial(key, selection) => (key, selection, true),
+                _ => unreachable!(),
+            };
             let Some(patch) = state.patch.as_ref().filter(|patch| *patch.key() == key) else {
                 return Err(ChangesNotice::Stale);
             };
-            Ok(MutationAction::Partial {
-                patch: patch.clone(),
-                selection,
+            Ok(if discard {
+                MutationAction::DiscardPartial {
+                    patch: patch.clone(),
+                    selection,
+                }
+            } else {
+                MutationAction::Partial {
+                    patch: patch.clone(),
+                    selection,
+                }
             })
         }
         ChangesCommand::Discard { id, mode } => {
@@ -379,5 +528,57 @@ fn failure(error: &GitError) -> ChangesNotice {
             ChangesNotice::Unsupported
         }
         _ => ChangesNotice::Failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gitrust_core::remotes::Remote;
+
+    #[test]
+    fn push_after_commit_is_one_shot_and_bound_to_the_confirmed_upstream() {
+        let view = RemotesView {
+            version: 10,
+            upstream: Some(("origin".into(), "target".into())),
+            current: Some("source".into()),
+            entries: vec![Remote {
+                name: "origin".into(),
+                fetch: None,
+                push: Some("https://example.invalid/project.git".into()),
+            }]
+            .into(),
+            ..RemotesView::default()
+        };
+        let captured = PushTarget::capture(&view, None).expect("configured push target");
+        let mut state = ChangesState {
+            requested_push: PushRequest::Configured(captured.clone()),
+            ..ChangesState::default()
+        };
+        state.record_commit_result(&Err(GitError::LargeObject));
+        assert!(state.pending_push.is_none());
+        state.requested_push = PushRequest::Configured(captured.clone());
+        let commit = ObjectId::new(&"a".repeat(40)).expect("commit");
+        state.record_commit_result(&Ok(TaskValue::Changed(Some(commit.clone()))));
+        let (new_head, PushRequest::Configured(target)) =
+            state.pending_push.take().expect("one push")
+        else {
+            panic!("expected configured upstream");
+        };
+        assert_eq!(commit, new_head);
+        assert_eq!(target, captured);
+        let mut updated = view.clone();
+        updated.version = 11;
+        assert_eq!(PushTarget::capture(&updated, None), Some(target.clone()));
+        let intent = target.intent(&updated);
+        assert_eq!(intent.version, 11);
+        assert!(
+            matches!(intent.action, RemoteAction::Push { remote, branch, track: false, auth }
+            if remote == "origin" && branch == "target" && matches!(auth.credential, Credential::Anonymous))
+        );
+        updated.current = Some("different".into());
+        assert_ne!(PushTarget::capture(&updated, None), Some(captured));
+        state.record_commit_result(&Ok(TaskValue::Changed(Some(commit))));
+        assert!(state.pending_push.is_none());
     }
 }
