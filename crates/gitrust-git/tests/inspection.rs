@@ -2813,3 +2813,111 @@ fn repository_templates_publish_initial_commit_and_guard_nested_destinations() {
     ));
     assert!(!nested.exists());
 }
+
+#[test]
+fn persistent_identity_uses_explicit_config_files() {
+    let home = tempfile::tempdir().expect("isolated home");
+    let output = Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--ignored",
+            "--exact",
+            "fixture_persistent_git_identity",
+            "--nocapture",
+        ])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("GITRUST_IDENTITY_FIXTURE", home.path())
+        .output()
+        .expect("isolated child");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "isolated HOME set by persistent_identity_uses_explicit_config_files"]
+fn fixture_persistent_git_identity() {
+    use gitrust_core::workspaces::{GitIdentity, IdentityEdit};
+    let home =
+        PathBuf::from(std::env::var_os("GITRUST_IDENTITY_FIXTURE").expect("fixture directory"));
+    let file = home.join(".gitconfig");
+    fs::write(home.join("included"), "[user]\n\tname = Wrong Name\n").expect("include fixture");
+    fs::write(
+        &file,
+        "[include]\n\tpath = included\n[alias]\n\tcustom = !exit 10\n[user]\n\tname = Initial\n",
+    )
+    .expect("config fixture");
+    let engine = engine(EngineOptions::default());
+    let read = |repository| {
+        let TaskValue::Identity(value) = submit(&engine, Request::Identity(repository, None))
+            .result
+            .expect("identity read")
+        else {
+            panic!("identity result")
+        };
+        value
+    };
+    let save = |repository, expected, value| {
+        submit(
+            &engine,
+            Request::Identity(repository, Some(Box::new(IdentityEdit { expected, value }))),
+        )
+        .result
+    };
+    let global = read(None);
+    assert_eq!(global.name, "Initial");
+    let replacement = GitIdentity {
+        name: "New Name".into(),
+        email: "author@example.invalid".into(),
+        branch: "trunk".into(),
+    };
+    assert!(matches!(
+        save(None, global.clone(), replacement.clone()),
+        Ok(TaskValue::Identity(_))
+    ));
+    assert_eq!(read(None), replacement);
+    assert!(matches!(
+        save(None, global, GitIdentity::default()),
+        Err(GitError::StaleSnapshot)
+    ));
+    let config = fs::read_to_string(&file).expect("preserved config");
+    assert!(config.contains("path = included"));
+    assert!(config.contains("custom = !exit 10"));
+    let repo = Fixture::new(&[]);
+    let trusted = trust(&engine, repo.path());
+    let local = GitIdentity {
+        name: "Local Author".into(),
+        ..GitIdentity::default()
+    };
+    assert!(matches!(
+        save(
+            Some(trusted.clone()),
+            read(Some(trusted.clone())),
+            local.clone()
+        ),
+        Ok(TaskValue::Identity(_))
+    ));
+    assert_eq!(read(Some(trusted.clone())), local);
+    let TaskValue::CommitDraft(draft, _) =
+        inspect(&engine, &trusted, Inspection::CommitDraft { amend: false })
+    else {
+        panic!("commit identity")
+    };
+    assert_eq!(draft.author.name, "Local Author");
+    assert_eq!(draft.author.email, "author@example.invalid");
+    let destination = home.join("new-repo");
+    let request = gitrust_git::CreateRepository::new(destination.clone(), String::new())
+        .expect("valid creation");
+    assert!(matches!(
+        submit(&engine, Request::Create(request)).result,
+        Ok(TaskValue::Provisioned(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(destination.join(".git/HEAD")).expect("created branch"),
+        "ref: refs/heads/trunk\n"
+    );
+    assert!(!home.join(".gitconfig.lock").exists());
+}

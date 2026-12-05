@@ -128,6 +128,7 @@ enum Operation {
     Provision(ProvisionKind),
     ChangesRead,
     ChangesWrite(TrustedRepository),
+    Identity(gitrust_core::workspaces::IdentityScope, bool),
     NavigationRead(navigation::Read),
     NavigationWrite(TrustedRepository),
     RemoteWrite(TrustedRepository),
@@ -504,7 +505,12 @@ impl Coordinator {
         ) {
             return;
         }
+        if let RepositoryAction::GitIdentity(scope, edit) = action {
+            self.edit_identity(scope, edit);
+            return;
+        }
         match action {
+            RepositoryAction::GitIdentity(..) => unreachable!(),
             RepositoryAction::DismissWelcome => {
                 self.cancel_github();
                 self.complete_welcome();
@@ -577,6 +583,44 @@ impl Coordinator {
                 }
             }
         }
+    }
+
+    fn edit_identity(
+        &mut self,
+        scope: gitrust_core::workspaces::IdentityScope,
+        edit: Option<Box<gitrust_core::workspaces::IdentityEdit>>,
+    ) {
+        use gitrust_core::workspaces::{IdentityResult, IdentityScope};
+        if self.pending.is_some() {
+            return;
+        }
+        let trust = match &scope {
+            IdentityScope::Global => None,
+            IdentityScope::Repository(path) => {
+                let Some(trust) = self.trusted.get(path).filter(|_| {
+                    self.view
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.path == *path)
+                }) else {
+                    self.view.identity = Some(IdentityResult {
+                        scope,
+                        value: None,
+                        saved: false,
+                    });
+                    self.view.dirty = true;
+                    return;
+                };
+                Some(trust.clone())
+            }
+        };
+        let saving = edit.is_some();
+        self.view.identity = None;
+        self.start(
+            Request::Identity(trust, edit),
+            Operation::Identity(scope, saving),
+            Activity::Inspecting,
+        );
     }
 
     fn desktop_action(&mut self, action: RepositoryAction) {
@@ -782,6 +826,20 @@ impl Coordinator {
             self.complete_navigation(pending.operation, report.result);
             return;
         }
+        if let Operation::Identity(scope, saving) = pending.operation {
+            let value = match report.result {
+                Ok(TaskValue::Identity(value)) => Some(value),
+                _ => None,
+            };
+            self.view.identity = Some(gitrust_core::workspaces::IdentityResult {
+                scope,
+                saved: saving && value.is_some(),
+                value,
+            });
+            self.view.activity = Activity::Idle;
+            self.view.dirty = true;
+            return;
+        }
         if let Operation::RemoteWrite(trust) = pending.operation {
             self.complete_remote(trust, report.result);
             return;
@@ -906,6 +964,7 @@ impl Coordinator {
             Operation::Identify(path) => Some(path),
             Operation::Inspect { trust, .. } => Some(repo_path(trust.repository()).to_owned()),
             Operation::Provision(_)
+            | Operation::Identity(..)
             | Operation::ChangesRead
             | Operation::ChangesWrite(_)
             | Operation::NavigationRead(_)
@@ -956,6 +1015,7 @@ impl Coordinator {
                     Operation::Identify(target) => target == path,
                     Operation::Inspect { trust, .. } => repo_path(trust.repository()) == path,
                     Operation::Provision(_)
+                    | Operation::Identity(..)
                     | Operation::ChangesRead
                     | Operation::ChangesWrite(_)
                     | Operation::NavigationRead(_)

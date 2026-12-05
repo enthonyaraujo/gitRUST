@@ -2,6 +2,53 @@
 
 use std::path::{Path, PathBuf};
 
+/// Values stored directly in one Git configuration file.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct GitIdentity {
+    /// Explicit author name, or an empty field when unset.
+    pub name: String,
+    /// Explicit author email, or an empty field when unset.
+    pub email: String,
+    /// Initial branch, applicable to the global file.
+    pub branch: String,
+}
+
+impl std::fmt::Debug for GitIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitIdentity").finish_non_exhaustive()
+    }
+}
+
+/// Configuration scope chosen in Settings.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum IdentityScope {
+    /// The current user's Git configuration.
+    #[default]
+    Global,
+    /// The shared local configuration of the selected repository.
+    Repository(PathBuf),
+}
+
+/// A compare-and-swap edit of identity fields.
+#[derive(Clone, Debug)]
+pub struct IdentityEdit {
+    /// Values originally shown.
+    pub expected: GitIdentity,
+    /// Replacement fields. Empty fields remove the corresponding entries.
+    pub value: GitIdentity,
+}
+
+/// Result of an identity read or write for an explicit scope.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IdentityResult {
+    /// The configuration file selected by the user.
+    pub scope: IdentityScope,
+    /// Current fields, or no value when Git rejected the operation.
+    pub value: Option<GitIdentity>,
+    /// Whether this response confirms a save.
+    pub saved: bool,
+}
+
 /// Maximum number of entries in the local repository catalog.
 pub const MAX_RECENT_REPOSITORIES: usize = 64;
 
@@ -258,6 +305,8 @@ pub struct RepositoryView {
     pub issue_detail: Option<String>,
     /// Native Git is available.
     pub git_available: bool,
+    /// Most recent Settings identity operation.
+    pub identity: Option<IdentityResult>,
     /// Preferences or recents could not be loaded or saved.
     pub storage_issue: bool,
     /// Native watcher is active. Focus and manual refresh remain available.
@@ -328,6 +377,8 @@ pub enum RepositoryAction {
     Cancel,
     /// Save changed local appearance preferences.
     SavePreferences(Preferences),
+    /// Read or edit the selected Git configuration scope.
+    GitIdentity(IdentityScope, Option<Box<IdentityEdit>>),
 }
 
 impl std::fmt::Debug for RepositoryAction {
@@ -353,6 +404,7 @@ impl std::fmt::Debug for RepositoryAction {
             Self::Cancel => "Cancel",
             Self::RetryGit => "RetryGit",
             Self::SavePreferences(_) => "SavePreferences",
+            Self::GitIdentity(..) => "GitIdentity",
         };
         f.write_str(action)
     }

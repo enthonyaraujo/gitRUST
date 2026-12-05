@@ -643,6 +643,15 @@ impl Runner<'_> {
                 signing_key = Some(String::from_utf8_lossy(value).trim().to_owned());
             }
         }
+        if author.name.is_empty() || author.email.is_empty() {
+            let global = self.global_identity();
+            if author.name.is_empty() {
+                author.name = global.name;
+            }
+            if author.email.is_empty() {
+                author.email = global.email;
+            }
+        }
         let signing = default_signing(gpg_sign, gpg_format.as_deref(), signing_key.as_deref());
         let mut draft = CommitDraft {
             author,

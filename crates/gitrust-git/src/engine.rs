@@ -1,5 +1,7 @@
 #[path = "binary.rs"]
 mod binary;
+#[path = "identity.rs"]
+mod identity;
 #[path = "ignore.rs"]
 mod ignore;
 #[path = "navigation.rs"]
@@ -36,9 +38,10 @@ pub use navigation::{
 use gitrust_core::changes::DiffOptions;
 
 use crate::{
-    BranchList, CommitInfo, DiffTarget, GitError, GitExecutable, HeadState, History, HistoryPage,
-    Inspection, ObjectId, OperationSafetyClass, ProcessOutput, RepositoryCandidate, RepositoryDiff,
-    RepositoryIdentity, RepositoryInfo, RepositoryStatus, Request, TrustedRepository,
+    BranchList, CommitInfo, CreateRepository, DiffTarget, GitError, GitExecutable, HeadState,
+    History, HistoryPage, Inspection, ObjectId, OperationSafetyClass, ProcessOutput,
+    RepositoryCandidate, RepositoryDiff, RepositoryIdentity, RepositoryInfo, RepositoryStatus,
+    Request, TrustedRepository,
     command::{Builtin, GitCommandSpec},
     history::{commits, object, terminated_lines},
     model::{path_from_bytes, strip_line_end},
@@ -103,6 +106,8 @@ pub enum GitTaskState {
 pub enum TaskValue {
     /// Identified but not authorized candidate.
     Identified(RepositoryCandidate),
+    /// Identity fields read safely or saved to the selected file.
+    Identity(gitrust_core::workspaces::GitIdentity),
     /// Created and validated workspace, still awaiting user authorization.
     Provisioned(RepositoryCandidate),
     /// Repository information.
@@ -338,8 +343,12 @@ impl GitEngine {
         let signal = Arc::new(Signal::default());
         let access = Access {
             identity: match &request {
-                Request::Identify(_) | Request::Create(_) | Request::Clone(_) => None,
-                Request::Inspect(repository, _)
+                Request::Identify(_)
+                | Request::Create(_)
+                | Request::Clone(_)
+                | Request::Identity(None, _) => None,
+                Request::Identity(Some(repository), _)
+                | Request::Inspect(repository, _)
                 | Request::Mutate(repository, _)
                 | Request::Remote(repository, _) => {
                     Some(repository.repository().identity().clone())
@@ -589,6 +598,9 @@ impl Runner<'_> {
             Request::Identify(path) => {
                 RepositoryCandidate::discover(path, self.control).map(TaskValue::Identified)
             }
+            Request::Identity(repository, edit) => self
+                .identity_settings(repository.as_ref(), edit.as_deref())
+                .map(TaskValue::Identity),
             Request::Inspect(repository, operation) => self.inspect(repository, operation),
             Request::Mutate(repository, operation) => self.mutate(repository, operation),
             Request::Remote(repository, operation) => {
@@ -597,7 +609,19 @@ impl Runner<'_> {
                 result
             }
             Request::Create(request) => {
-                self.provision(&request.path, provision::Operation::Init(request))
+                if request.branch.is_empty() {
+                    let global = self.global_identity();
+                    let branch = if global.branch.is_empty() {
+                        "main".to_owned()
+                    } else {
+                        global.branch
+                    };
+                    let request = CreateRepository::new(request.path.clone(), branch)?
+                        .with_templates(request.templates.clone());
+                    self.provision(&request.path, provision::Operation::Init(&request))
+                } else {
+                    self.provision(&request.path, provision::Operation::Init(request))
+                }
             }
             Request::Clone(request) => {
                 self.provision(&request.path, provision::Operation::Clone(request))

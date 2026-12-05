@@ -181,6 +181,11 @@ pub enum Inspection {
 pub enum Request {
     /// Locate candidate metadata without launching Git or granting trust.
     Identify(PathBuf),
+    /// Read or edit allowlisted identity fields without loading ambient Git configuration.
+    Identity(
+        Option<TrustedRepository>,
+        Option<Box<gitrust_core::workspaces::IdentityEdit>>,
+    ),
     /// Run an allowlisted operation on an explicitly trusted candidate.
     Inspect(TrustedRepository, Inspection),
     /// Initialize a newly requested workspace with no custom templates.
@@ -201,6 +206,13 @@ impl Request {
             Self::Identify(_) | Self::Inspect(..) => OperationSafetyClass::ReadOnly,
             Self::Create(_) | Self::Clone(_) | Self::Remote(..) => {
                 OperationSafetyClass::SerializedWrite
+            }
+            Self::Identity(_, edit) => {
+                if edit.is_some() {
+                    OperationSafetyClass::SerializedWrite
+                } else {
+                    OperationSafetyClass::ReadOnly
+                }
             }
             Self::Mutate(_, operation) => operation.safety_class(),
         }

@@ -209,6 +209,7 @@ pub struct Desktop {
     text_focus: Option<Id>,
     initial_compose_focus: Option<Id>,
     managed: Option<ManagerUi>,
+    settings_identity: dialogs::IdentityForm,
 }
 
 impl Desktop {
@@ -235,6 +236,7 @@ impl Desktop {
             text_focus: None,
             initial_compose_focus: None,
             managed: None,
+            settings_identity: dialogs::IdentityForm::default(),
         };
         match options.diagnostics {
             Some(DiagnosticView::Gallery) => view.screen = Screen::Gallery,

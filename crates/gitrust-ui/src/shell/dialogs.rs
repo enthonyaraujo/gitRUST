@@ -1,41 +1,134 @@
 use egui::{Button, Id, RichText, ScrollArea, ThemePreference, Ui};
-use gitrust_core::AppState;
+use gitrust_core::{
+    AppState,
+    workspaces::{
+        Activity, GitIdentity, IdentityEdit, IdentityResult, IdentityScope, RepositoryAction,
+    },
+};
 
 use super::{BRANCHES, Demo, Desktop, Dialog, Screen, UiOptions};
 use crate::components as c;
 use crate::i18n::{Language, Text};
 use crate::theme::{Palette, size, weight};
 
+#[derive(Debug, Default)]
+pub(super) struct IdentityForm {
+    visible: bool,
+    local: bool,
+    requested: Option<IdentityScope>,
+    response: Option<IdentityResult>,
+    draft: GitIdentity,
+}
+
+impl IdentityForm {
+    fn show(&mut self, ui: &mut Ui, managed: &mut super::repositories::ManagerUi, l: Language) {
+        let ready = managed.view.activity == Activity::Idle;
+        ui.add_enabled_ui(ready, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.local, false, l.local("Global", "Global"));
+                ui.add_enabled_ui(managed.view.active.is_some(), |ui| {
+                    ui.selectable_value(
+                        &mut self.local,
+                        true,
+                        l.local("Repository", "Repositório"),
+                    );
+                });
+            });
+        });
+        let scope = if self.local {
+            managed
+                .view
+                .active
+                .as_ref()
+                .map_or(IdentityScope::Global, |repo| {
+                    IdentityScope::Repository(repo.path.clone())
+                })
+        } else {
+            IdentityScope::Global
+        };
+        if self.requested.as_ref() != Some(&scope) && ready {
+            self.requested = Some(scope.clone());
+            self.response = None;
+            managed.send(RepositoryAction::GitIdentity(scope, None));
+            return;
+        }
+        if !ready {
+            ui.label(l.local("Reading Git configuration…", "Lendo configuração do Git…"));
+            return;
+        }
+        let result = managed
+            .view
+            .identity
+            .as_ref()
+            .filter(|result| result.scope == scope);
+        if self.response.as_ref() != result {
+            self.response = result.cloned();
+            if let Some(value) = result.and_then(|result| result.value.as_ref()) {
+                self.draft.clone_from(value);
+            }
+        }
+        if let Some(result) = result
+            && let Some(expected) = &result.value
+        {
+            identity_field(ui, "name", l.local("Name", "Nome"), &mut self.draft.name);
+            identity_field(
+                ui,
+                "email",
+                l.local("Email", "E-mail"),
+                &mut self.draft.email,
+            );
+            if scope == IdentityScope::Global {
+                identity_field(
+                    ui,
+                    "branch",
+                    l.local("Default branch", "Branch padrão"),
+                    &mut self.draft.branch,
+                );
+            }
+            let saved = result.saved;
+            if ui
+                .add_enabled(
+                    self.draft != *expected,
+                    Button::new(l.local("Save Git identity", "Salvar identidade Git")),
+                )
+                .clicked()
+            {
+                managed.send(RepositoryAction::GitIdentity(
+                    scope,
+                    Some(Box::new(IdentityEdit {
+                        expected: expected.clone(),
+                        value: self.draft.clone(),
+                    })),
+                ));
+            }
+            if saved {
+                ui.label(l.local("Git configuration saved.", "Configuração do Git salva."));
+            }
+        } else {
+            ui.label(l.local(
+                "Git configuration could not be read or saved.",
+                "Não foi possível ler ou salvar a configuração do Git.",
+            ));
+            if ui
+                .button(l.local("Reload Git configuration", "Recarregar configuração do Git"))
+                .clicked()
+            {
+                self.requested = None;
+            }
+        }
+    }
+}
+
+fn identity_field(ui: &mut Ui, id: &'static str, label: &str, value: &mut String) {
+    let label_id = ui.label(label).id;
+    c::text_field(ui, Id::unique(("git-identity", id)), label, value).labelled_by(label_id);
+}
+
 impl Desktop {
     pub(super) fn dialogs(&mut self, ui: &mut Ui, state: &AppState, p: Palette, l: Language) {
         match self.dialog {
             Dialog::None => {}
-            Dialog::Settings => {
-                let r = c::modal(ui, "settings", p, l.text(Text::Settings), |ui| {
-                    let max_height = (ui.ctx().content_rect().height() - 100.0).max(size::CONTROL);
-                    ScrollArea::vertical()
-                        .max_height(max_height)
-                        .show(ui, |ui| preferences(ui, &mut self.options));
-                    ui.separator();
-                    ui.horizontal_wrapped(|ui| {
-                        let accounts = self.managed.is_some()
-                            && ui
-                                .button(l.local("GitHub Accounts", "Contas do GitHub"))
-                                .clicked();
-                        (ui.button(l.text(Text::Close)).clicked(), accounts)
-                    })
-                    .inner
-                });
-                if r.inner.1 {
-                    if let Some(managed) = &mut self.managed {
-                        managed.github.accounts();
-                    }
-                    self.screen = Screen::Github;
-                }
-                if r.inner.0 || r.inner.1 || r.should_close() {
-                    self.dialog = Dialog::None;
-                }
-            }
+            Dialog::Settings => self.settings_dialog(ui, l, p),
             Dialog::Shortcuts => self.shortcuts_dialog(ui, l, p),
             Dialog::About => {
                 let r = c::modal(ui, "about", p, l.text(Text::About), |ui| {
@@ -104,6 +197,54 @@ impl Desktop {
             }
         }
     }
+    fn settings_dialog(&mut self, ui: &mut Ui, l: Language, p: Palette) {
+        let r = c::modal(ui, "settings", p, l.text(Text::Settings), |ui| {
+            let max_height = (ui.ctx().content_rect().height() - 100.0).max(size::CONTROL);
+            ScrollArea::vertical()
+                .max_height(max_height)
+                .show(ui, |ui| {
+                    if let Some(managed) = &mut self.managed {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(
+                                &mut self.settings_identity.visible,
+                                false,
+                                l.local("Appearance", "Aparência"),
+                            );
+                            ui.selectable_value(
+                                &mut self.settings_identity.visible,
+                                true,
+                                l.local("Git identity", "Identidade Git"),
+                            );
+                        });
+                        if self.settings_identity.visible {
+                            self.settings_identity.show(ui, managed, l);
+                            return;
+                        }
+                    }
+                    preferences(ui, &mut self.options);
+                });
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                let accounts = self.managed.is_some()
+                    && ui
+                        .button(l.local("GitHub Accounts", "Contas do GitHub"))
+                        .clicked();
+                (ui.button(l.text(Text::Close)).clicked(), accounts)
+            })
+            .inner
+        });
+        if r.inner.1 {
+            if let Some(managed) = &mut self.managed {
+                managed.github.accounts();
+            }
+            self.screen = Screen::Github;
+        }
+        if r.inner.0 || r.inner.1 || r.should_close() {
+            self.settings_identity.requested = None;
+            self.dialog = Dialog::None;
+        }
+    }
+
     fn shortcuts_dialog(&mut self, ui: &Ui, l: Language, p: Palette) {
         let dialog = c::modal(
             ui,

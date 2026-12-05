@@ -133,7 +133,7 @@ fn read_ignore(path: &Path) -> Result<(Vec<u8>, Option<Metadata>), GitError> {
 }
 
 #[cfg(unix)]
-fn no_follow(path: &Path) -> io::Result<File> {
+pub(super) fn no_follow(path: &Path) -> io::Result<File> {
     use rustix::fs::{Mode, OFlags, open};
     open(
         path,
@@ -145,7 +145,7 @@ fn no_follow(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-fn no_follow(path: &Path) -> io::Result<File> {
+pub(super) fn no_follow(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt as _;
     fs::OpenOptions::new()
         .read(true)
@@ -154,7 +154,7 @@ fn no_follow(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn no_follow(_path: &Path) -> io::Result<File> {
+pub(super) fn no_follow(_path: &Path) -> io::Result<File> {
     Err(io::ErrorKind::Unsupported.into())
 }
 

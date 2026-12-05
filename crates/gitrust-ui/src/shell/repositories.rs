@@ -61,7 +61,7 @@ impl Form {
             chosen: None,
             name: String::new(),
             suggested: String::new(),
-            branch: "main".to_owned(),
+            branch: String::new(),
             url: String::new(),
             auth: super::remotes::AuthFields::default(),
             templates: gitrust_core::workspaces::RepositoryTemplates::default(),
@@ -88,7 +88,7 @@ impl Form {
                 }
                 let destination = path.join(name);
                 if self.kind == FormKind::Create {
-                    (!self.branch.is_empty()).then(|| RepositoryAction::Create {
+                    Some(RepositoryAction::Create {
                         destination,
                         branch: self.branch.clone(),
                         templates: self.templates.clone(),

@@ -28,7 +28,9 @@ impl CreateRepository {
         {
             return Err(GitError::InvalidArgument("initial branch"));
         }
-        ReferenceName::new(format!("refs/heads/{branch}"))?;
+        if !branch.is_empty() {
+            ReferenceName::new(format!("refs/heads/{branch}"))?;
+        }
         Ok(Self {
             path,
             branch,
