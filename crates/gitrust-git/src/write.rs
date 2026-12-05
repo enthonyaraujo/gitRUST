@@ -1659,7 +1659,7 @@ fn platform_signer_fallbacks() -> Vec<PathBuf> {
             dirs.push(PathBuf::from(root).join("System32").join("OpenSSH"));
         }
         if let Some(pf) = std::env::var_os("ProgramFiles").filter(|v| Path::new(v).is_absolute()) {
-            dirs.push(PathBuf::from(pf).join("GnuPG").join("bin"));
+            dirs.push(Path::new(&pf).join("GnuPG").join("bin"));
             dirs.push(PathBuf::from(pf).join("Git").join("usr").join("bin"));
         }
         dirs
