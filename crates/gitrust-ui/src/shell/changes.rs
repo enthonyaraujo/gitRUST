@@ -11,7 +11,7 @@ use gitrust_core::{
     changes::{
         ChangeKey, ChangeSide, ChangedPath, ChangesCommand, ChangesIntent, ChangesNotice,
         ChangesView, CommitDraft, CommitSigning, ConflictInfo, ConflictKind, ConflictResolution,
-        DiscardMode, DiscardReview, LastCommitSummary, PartialActions, PatchSelection,
+        DiscardMode, DiscardReview, PartialActions, PatchSelection,
     },
     workspaces::{Checkout, Workspace},
 };
@@ -69,7 +69,6 @@ pub(super) struct ChangesUi {
     author_dialog: bool,
     coauthor: Option<composer::Coauthor>,
     amend_confirmation: Option<u64>,
-    undo_confirmation: Option<(u64, LastCommitSummary)>,
     partial_confirmation: Option<(u64, ChangeKey, Vec<PatchSelection>)>,
     submitted: bool,
     large_commit: bool,
@@ -135,17 +134,9 @@ impl ChangesUi {
             layout.sidebar_width = Some(c::repository_sidebar(ui, p, layout.delta, |ui| {
                 layout.tabs(ui, l, p);
                 let height = ui.available_height();
-                let max = (height * 0.5).clamp(105.0, 290.0);
-                let has_undo = view
-                    .last_commit
-                    .as_ref()
-                    .is_some_and(|commit| commit.can_undo);
-                let min_composer = if has_undo { 132.0 } else { 98.0 };
-                let default_composer = if has_undo {
-                    (height * 0.36).clamp(138.0, 218.0).min(max)
-                } else {
-                    (height * 0.32).clamp(105.0, 184.0).min(max)
-                };
+                let max = (height * 0.62).clamp(105.0, 350.0);
+                let min_composer = 136.0_f32.min(max);
+                let default_composer = (height * 0.56).clamp(310.0, 330.0).min(max);
                 Panel::bottom("changes-composer")
                     .default_size(default_composer)
                     .resizable(true)
@@ -258,15 +249,6 @@ impl ChangesUi {
                 self.partial_confirmation = None;
             }
         }
-        if self
-            .undo_confirmation
-            .as_ref()
-            .is_some_and(|(version, _)| *version == view.version)
-        {
-            command = self
-                .confirm_undo(ui, !view.rows.is_empty(), enabled, l, p)
-                .or(command);
-        }
         command
     }
 
@@ -372,7 +354,6 @@ impl ChangesUi {
         if !view.busy && self.seen_version != Some(view.version) {
             self.seen_version = Some(view.version);
             self.amend_confirmation = None;
-            self.undo_confirmation = None;
             self.partial_confirmation = None;
             self.partial.clear();
             if self.submitted && view.notice == Some(ChangesNotice::Committed) {
@@ -1258,52 +1239,6 @@ impl ChangesUi {
             self.amend_confirmation = None;
         }
         modal.inner.0.then(|| self.commit_command())
-    }
-
-    fn confirm_undo(
-        &mut self,
-        ui: &Ui,
-        dirty: bool,
-        enabled: bool,
-        l: Language,
-        p: Palette,
-    ) -> Option<ChangesCommand> {
-        let (_, summary) = self.undo_confirmation.clone()?;
-        let modal = c::destructive_dialog(
-            ui,
-            "undo-last-commit-confirm",
-            p,
-            l.local("Confirm undo commit", "Confirmar desfazer commit"),
-            (
-                l.text(Text::Cancel),
-                l.local("Undo commit", "Desfazer commit"),
-            ),
-            enabled,
-            |ui| {
-                ui.strong(&summary.subject);
-                if summary.pushed {
-                    ui.colored_label(
-                        p.warning,
-                        l.local(
-                            "This commit has already been pushed to the remote branch. Undoing it rewrites local history and will require a force push.",
-                            "Este commit já foi enviado para a branch remota. Desfazê-lo reescreve o histórico local e exigirá force push.",
-                        ),
-                    );
-                }
-                if dirty {
-                    ui.label(l.local(
-                        "You have uncommitted changes. The undone commit's changes will be combined into the staging area alongside your current edits.",
-                        "Você tem alterações não commitadas. As alterações do commit desfeito serão combinadas no index junto às suas edições atuais.",
-                    ));
-                }
-            },
-        );
-        if modal.inner.0 || modal.inner.1 || modal.should_close() {
-            self.undo_confirmation = None;
-        }
-        modal.inner.0.then_some(ChangesCommand::UndoCommit {
-            expected_head: summary.id,
-        })
     }
 }
 

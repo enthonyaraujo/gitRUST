@@ -93,48 +93,14 @@ impl ChangesUi {
             && workspace
                 .changes
                 .is_none_or(|counts| counts.conflicted == 0);
-        let mut undo_clicked = None;
-        if let Some(last) = view.last_commit.as_ref().filter(|commit| commit.can_undo) {
-            Panel::bottom("undo-last-commit")
-                .exact_size(30.0)
-                .frame(c::panel(p.surface, 1))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let undo_label = l.local("Undo", "Desfazer");
-                        let button_w = 72.0;
-                        let label_w = (ui.available_width() - button_w - 8.0).max(24.0);
-                        ui.allocate_ui_with_layout(
-                            vec2(label_w, 22.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(format!(
-                                            "{}: {}",
-                                            l.local("Committed", "Commitado"),
-                                            last.subject
-                                        ))
-                                        .small()
-                                        .color(p.muted),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(&last.subject);
-                            },
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.add_enabled(enabled, Button::new(undo_label)).clicked() {
-                                undo_clicked = Some(last.clone());
-                            }
-                        });
-                    });
-                });
-        }
+        let large_object = view.notice == Some(gitrust_core::changes::ChangesNotice::LargeObject);
         let commit = Panel::bottom("commit-submission")
-            .exact_size(33.0)
-            .frame(c::panel(p.surface, 1))
+            .default_size(0.0)
+            .min_size(0.0)
+            .frame(c::panel(p.surface, 8))
             .show(ui, |ui| {
-                if view.notice == Some(gitrust_core::changes::ChangesNotice::LargeObject) {
+                ui.spacing_mut().item_spacing = vec2(10.0, 7.0);
+                if large_object {
                     ui.checkbox(
                         &mut self.large_commit,
                         l.local(
@@ -149,17 +115,11 @@ impl ChangesUi {
         ScrollArea::vertical()
             .id_salt("commit-fields")
             .show(ui, |ui| {
-                ui.add_enabled_ui(enabled, |ui| self.composer_fields(ui, l, p));
+                Frame::new().inner_margin(8).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 7.0);
+                    ui.add_enabled_ui(enabled, |ui| self.composer_fields(ui, l, p));
+                });
             });
-        if let Some(last) = undo_clicked {
-            if last.pushed || !view.rows.is_empty() {
-                self.undo_confirmation = Some((view.version, last));
-                return None;
-            }
-            return Some(ChangesCommand::UndoCommit {
-                expected_head: last.id,
-            });
-        }
         if commit && self.draft.amend {
             self.amend_confirmation = self.seen_version;
             return None;
@@ -191,7 +151,7 @@ impl ChangesUi {
                 "Tamanho do resumo: 50 recomendado, máximo recomendado de 72",
             ));
         let description = l.local("Description", "Descrição");
-        let height = (ui.available_height() - 88.0).clamp(34.0, 132.0);
+        let height = (ui.available_height() - 66.0).max(34.0);
         Frame::new()
             .fill(p.background)
             .stroke(Stroke::new(1.0, p.border))
@@ -220,26 +180,6 @@ impl ChangesUi {
                     self.coauthor = Some(Coauthor::default());
                 }
             });
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(
-                &mut self.draft.options.signoff,
-                l.local("Sign off", "Adicionar sign-off"),
-            );
-            if !self.draft.amend {
-                ui.checkbox(
-                    &mut self.draft.options.allow_empty,
-                    l.local("Allow empty commit", "Permitir commit vazio"),
-                );
-                ui.checkbox(
-                    &mut self.draft.options.push_after,
-                    l.local("Push after commit", "Enviar após commit"),
-                )
-                .on_hover_text(l.local(
-                    "Push to the configured upstream",
-                    "Enviar ao upstream configurado",
-                ));
-            }
-        });
     }
 
     pub(super) fn show_coauthor(&mut self, ui: &Ui, l: Language, p: Palette) {

@@ -1564,10 +1564,9 @@ fn stash_dialog_dispatches_apply_pop_and_confirmed_drop() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)] // Exercise pushed-commit confirmation modal and message restoration.
-fn undo_last_commit_warns_when_pushed_and_restores_message_into_composer() {
+fn commit_composer_hides_undo_and_restores_supplied_draft() {
     use gitrust_core::{
-        changes::{ChangesCommand, ChangesNotice, ChangesView, LastCommitSummary},
+        changes::{ChangesNotice, ChangesView, LastCommitSummary},
         workspaces::{
             Activity, ChangeCounts, Checkout, RepositorySafety, RepositoryView, Workspace,
         },
@@ -1602,72 +1601,16 @@ fn undo_last_commit_warns_when_pushed_and_restores_message_into_composer() {
     };
     shell.set_repository_view(view.clone());
 
-    let click_label = |shell: &mut Desktop, label: &str, time: f64| {
-        let _ = render(&ctx, shell, input(time));
-        ctx.disable_accesskit();
-        ctx.enable_accesskit();
-        let tree = render(&ctx, shell, input(time + 0.01))
-            .platform_output
-            .accesskit_update
-            .expect("accessibility tree");
-        let bounds = tree
-            .nodes
-            .iter()
-            .find_map(|(_, node)| {
-                (node.label() == Some(label))
-                    .then(|| node.bounds())
-                    .flatten()
-            })
-            .unwrap_or_else(|| panic!("missing control {label}"));
-        #[allow(clippy::cast_possible_truncation)]
-        let pos = Pos2::new(
-            f64::midpoint(bounds.x0, bounds.x1) as f32,
-            f64::midpoint(bounds.y0, bounds.y1) as f32,
-        );
-        let _ = render(
-            &ctx,
-            shell,
-            RawInput {
-                events: vec![Event::PointerMoved(pos)],
-                ..input(time + 0.02)
-            },
-        );
-        for (pressed, dt) in [(true, 0.03), (false, 0.04)] {
-            let _ = render(
-                &ctx,
-                shell,
-                RawInput {
-                    events: vec![Event::PointerButton {
-                        pos,
-                        pressed,
-                        button: egui::PointerButton::Primary,
-                        modifiers: Modifiers::NONE,
-                    }],
-                    ..input(time + dt)
-                },
-            );
-        }
-    };
-
-    // Initial load emits LoadAuthor; drain it first.
     let _ = render(&ctx, &mut shell, input(0.0));
-    let _ = shell.take_repository_action();
-
-    click_label(&mut shell, "Undo", 0.1);
-    assert!(
-        shell.take_repository_action().is_none(),
-        "undoing a pushed commit must require confirmation"
-    );
-    click_label(&mut shell, "Undo commit", 0.3);
-    assert!(matches!(
-        shell.take_repository_action(),
-        Some(RepositoryAction::Changes(intent))
-            if intent.version == 4
-                && matches!(
-                    intent.command,
-                    ChangesCommand::UndoCommit { ref expected_head } if expected_head == &head
-                )
-    ));
+    ctx.enable_accesskit();
+    let tree = render(&ctx, &mut shell, input(0.1))
+        .platform_output
+        .accesskit_update
+        .expect("accessibility tree");
+    assert!(!tree.nodes.iter().any(|(_, node)| matches!(
+        node.label(),
+        Some("Undo" | "Sign off" | "Allow empty commit" | "Push after commit")
+    )));
 
     // Restored message populates the composer fields after refresh.
     let changes = view.changes.as_mut().expect("changes");

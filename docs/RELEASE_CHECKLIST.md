@@ -13,7 +13,7 @@
   - [x] `P0-01`: Rebase and `Pull(Rebase)` succeed in repositories containing ignored files (`target/`, `node_modules/`, etc.). *(Wave 1: `92f6862`)*
   - [x] `P0-02`: `.git/config` allowlist safely opens real-world repositories (benign keys allowed, arbitrary execution blocked with exact key diagnostic) and fails closed to prevent corruption on unsupported features. *(Wave 1: `498f55a`)*
   - [x] `P0-03`: Complete Stash lifecycle (`push` with custom message, `list`/diff, `apply`, `pop`, confirmed `drop`). *(Wave 1: `c92167d`)*
-  - [x] `P0-04`: `Undo Last Commit` (`reset --soft HEAD~1`, root-commit safe, OID CAS, message restored). *(Wave 1: `5ff9130`)*
+  - `P0-04`: The commit composer no longer exposes Undo, per maintainer direction. The engine transaction and its Wave 1 tests remain in the codebase (`5ff9130`).
   - [x] `P0-05`: Safe Discard to OS Trash (with explicit permanent fallback), Windows untracked discard, atomic worktree/index handling. *(Wave 1: `22a8d98`)*
   - [x] `P0-06`: OID-pinned `Push --force-with-lease` + toolbar promotion for `Pull (↓ N)` and diverged states. *(Wave 1: `955a67e`)*
   - [x] `P0-07`: Guided conflict resolution (`Use Ours` / `Use Theirs` incl. modify/delete, marker counts, `Open in Editor`, progress). *(Wave 1: `1759fa9`)*
