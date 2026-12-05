@@ -692,17 +692,28 @@ fn push_keeps_signed_object_bytes_and_rebase_refuses_to_replace_them() {
         .output()
         .expect("create ephemeral signing key");
     assert!(output.status.success());
-    fixture.git([
-        "-c",
-        "gpg.format=ssh",
-        "-c",
-        &format!("user.signingkey={}", key.display()),
-        "commit",
-        "--allow-empty",
-        "-S",
-        "-m",
-        "signed local work",
-    ]);
+    let output = fixture_command(fixture.path())
+        .env("TMPDIR", keys.path())
+        .args([
+            "-c",
+            "gpg.format=ssh",
+            "-c",
+            &format!("gpg.ssh.program={}", keygen.display()),
+            "-c",
+            &format!("user.signingkey={}", key.display()),
+            "commit",
+            "--allow-empty",
+            "-S",
+            "-m",
+            "signed local work",
+        ])
+        .output()
+        .expect("sign isolated fixture commit");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let signed = fixture.oid("HEAD");
     assert_ne!(signed, local);
     assert_eq!(
@@ -982,7 +993,7 @@ fn rebase_batch_signature_check_handles_many_commits() {
 
 #[cfg(unix)]
 #[test]
-fn remote_snapshot_and_push_preserve_non_utf8_branch_names() {
+fn remote_snapshot_and_push_preserve_native_branch_names() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
 
@@ -990,7 +1001,11 @@ fn remote_snapshot_and_push_preserve_non_utf8_branch_names() {
     let Some(server) = Server::start() else {
         return;
     };
-    let raw_branch = b"feature-\xff";
+    let raw_branch = if cfg!(target_os = "macos") {
+        "feature-🦀".as_bytes()
+    } else {
+        b"feature-\xff"
+    };
     let branch_os = OsStr::from_bytes(raw_branch);
     let output = fixture_command(fixture.path())
         .arg("switch")
@@ -1002,7 +1017,7 @@ fn remote_snapshot_and_push_preserve_non_utf8_branch_names() {
 
     add(&engine, &repo, "origin", server.url("public"));
     let snap = snapshot(&engine, &repo);
-    assert_eq!(snap.current_bytes.as_deref(), Some(raw_branch.as_slice()));
+    assert_eq!(snap.current_bytes.as_deref(), Some(raw_branch));
     assert!(snap.current.is_some());
 
     assert_eq!(

@@ -14,7 +14,7 @@ use std::{
 use gitrust_core::workspaces::{TransferPhase, TransferProgress};
 use process_wrap::std::{ChildWrapper, CommandWrap};
 
-use crate::{GitError, OutputStream, ProcessOutput};
+use crate::{GitError, OutputStream, ProcessOutput, engine::git_path};
 
 const POLL: Duration = Duration::from_millis(8);
 
@@ -105,7 +105,7 @@ fn command(
         .env("LC_ALL", "C");
     let signing_env = match policy {
         Policy::Index(index, identity, signing) => {
-            cmd.env("GIT_INDEX_FILE", index);
+            cmd.env("GIT_INDEX_FILE", git_path(index));
             for (key, value) in identity {
                 cmd.env(key, value);
             }
@@ -118,7 +118,7 @@ fn command(
             signing
         }
         Policy::PreviewObjects(objects, alternate) => {
-            cmd.env("GIT_OBJECT_DIRECTORY", objects);
+            cmd.env("GIT_OBJECT_DIRECTORY", git_path(objects));
             cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate);
             SigningEnv::None
         }
@@ -328,7 +328,24 @@ pub(crate) fn run_with_policy(
 ) -> Result<ProcessOutput, GitError> {
     control.check()?;
     let start = Instant::now();
-    let mut wrapped = CommandWrap::from(command(executable, cwd, args, input, policy));
+    let command = command(executable, cwd, args, input, policy);
+    #[cfg(windows)]
+    let (command, _signing_scratch) = {
+        let mut command = command;
+        let signing_scratch = if matches!(
+            policy,
+            Policy::Author(_, SigningEnv::Ssh) | Policy::Index(_, _, SigningEnv::Ssh)
+        ) {
+            // Git for Windows falls back to /tmp even when that directory is absent.
+            let scratch = tempfile::tempdir().map_err(GitError::io)?;
+            command.env("TMPDIR", git_path(scratch.path()));
+            Some(scratch)
+        } else {
+            None
+        };
+        (command, signing_scratch)
+    };
+    let mut wrapped = CommandWrap::from(command);
     #[cfg(unix)]
     wrapped.wrap(process_wrap::std::ProcessGroup::leader());
     #[cfg(windows)]

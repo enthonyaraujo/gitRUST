@@ -134,6 +134,7 @@ fn trust(engine: &GitEngine, path: &Path) -> TrustedRepository {
     identify(engine, path).authorize_local_metadata()
 }
 
+#[track_caller]
 fn inspect(engine: &GitEngine, repo: &TrustedRepository, operation: Inspection) -> TaskValue {
     submit(engine, Request::Inspect(repo.clone(), operation))
         .result
@@ -1617,7 +1618,7 @@ mod writes {
     }
 
     #[test]
-    fn binary_rename_and_non_utf8_paths_are_whole_file_changes() {
+    fn binary_rename_and_native_paths_are_whole_file_changes() {
         let f = Fixture::new(&[]);
         let e = engine(EngineOptions::default());
         f.write("old", b"old\0binary\n");
@@ -1640,7 +1641,13 @@ mod writes {
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
-            let raw = PathBuf::from(OsStr::from_bytes(b"name\xff [literal]"));
+            // APFS requires valid UTF-8 filenames.
+            let bytes = if cfg!(target_os = "macos") {
+                "name-🦀 [literal]".as_bytes()
+            } else {
+                b"name\xff [literal]"
+            };
+            let raw = PathBuf::from(OsStr::from_bytes(bytes));
             f.write(&raw, b"native");
             let native = super::writes::key(ChangeSide::Untracked, &raw);
             write(&e, &r, MutationAction::Stage(vec![native])).expect("native bytes");
@@ -2924,10 +2931,8 @@ fn fixture_persistent_git_identity() {
         email: "author@example.invalid".into(),
         branch: "trunk".into(),
     };
-    assert!(matches!(
-        save(None, global.clone(), replacement.clone()),
-        Ok(TaskValue::Identity(_))
-    ));
+    let saved = save(None, global.clone(), replacement.clone()).expect("save global identity");
+    assert!(matches!(saved, TaskValue::Identity(_)));
     assert_eq!(read(None), replacement);
     assert!(matches!(
         save(None, global, GitIdentity::default()),

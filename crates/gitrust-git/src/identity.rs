@@ -58,6 +58,8 @@ impl Runner<'_> {
             .ok_or(GitError::InvalidArgument("identity configuration path"))?;
         let mut scratch = tempfile::NamedTempFile::new_in(parent).map_err(GitError::io)?;
         scratch.write_all(&bytes).map_err(GitError::io)?;
+        // Close the original handle before Git replaces the file on Windows.
+        let scratch = scratch.into_temp_path();
         let before = values(&current);
         let after = values(&edit.value);
         for ((key, previous), replacement) in KEYS.into_iter().zip(before).zip(after) {
@@ -66,7 +68,7 @@ impl Runner<'_> {
             }
             let spec = GitCommandSpec::new(Builtin::Config)
                 .args(["--no-includes", "--file"])
-                .arg(git_path(scratch.path()));
+                .arg(git_path(&scratch));
             let spec = if replacement.is_empty() {
                 spec.args(["--unset-all", "--", key])
             } else {
@@ -76,12 +78,14 @@ impl Runner<'_> {
         }
         // Git replaces the scratch inode when updating a key. Reopen it to sync
         // the actual replacement rather than the original temporary handle.
-        let next = crate::repository::open_leaf(scratch.path()).map_err(GitError::io)?;
+        let next =
+            crate::repository::open_leaf_with_access(&scratch, true).map_err(GitError::io)?;
         if let Some(metadata) = &metadata {
             next.set_permissions(metadata.permissions())
                 .map_err(GitError::io)?;
         }
         next.sync_all().map_err(GitError::io)?;
+        drop(next);
         self.control.check()?;
         let (live, stamp) = read(path)?;
         if live != bytes || !super::ignore::same_file(metadata.as_ref(), stamp.as_ref()) {

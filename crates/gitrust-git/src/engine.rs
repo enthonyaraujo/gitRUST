@@ -1376,12 +1376,12 @@ fn checked(output: ProcessOutput, diff: bool) -> Result<ProcessOutput, GitError>
 }
 
 #[cfg(not(windows))]
-fn git_path(path: &Path) -> OsString {
+pub(crate) fn git_path(path: &Path) -> OsString {
     path.as_os_str().into()
 }
 
 #[cfg(windows)]
-fn git_path(path: &Path) -> OsString {
+pub(crate) fn git_path(path: &Path) -> OsString {
     use std::{
         os::windows::ffi::{OsStrExt, OsStringExt},
         path::{Component, Prefix},

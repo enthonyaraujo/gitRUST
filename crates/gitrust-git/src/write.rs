@@ -140,12 +140,18 @@ impl Runner<'_> {
             spec
         };
         let output = checked(self.run(Some(cwd), spec, &[], self.limits)?, true)?;
-        let mut files = RepositoryDiff::parse(&output.stdout)?.files;
-        let raw = output
-            .stdout
+        // Some Git builds emit raw records for changes suppressed in the
+        // whitespace-filtered patch. The diff exit code reflects its content.
+        let bytes = if options.ignore_whitespace && output.status.success() {
+            &[][..]
+        } else {
+            &output.stdout
+        };
+        let mut files = RepositoryDiff::parse(bytes)?.files;
+        let raw = bytes
             .windows(2)
             .position(|window| window == [0, 0])
-            .map_or(&[][..], |boundary| &output.stdout[boundary + 2..]);
+            .map_or(&[][..], |boundary| &bytes[boundary + 2..]);
         let file_index = files
             .iter()
             .position(|file| file.path.to_path_buf().is_ok_and(|path| path == key.path));
@@ -1587,7 +1593,7 @@ pub(super) fn signing_options(
                 } else {
                     &["ssh-keygen"]
                 },
-                path.as_os_str().to_owned(),
+                git_path(path),
             )
         }
         _ => return Err(GitError::SigningFailed),
@@ -1596,7 +1602,7 @@ pub(super) fn signing_options(
     let mut flag = OsString::from("--gpg-sign=");
     flag.push(key);
     let mut program_cfg = OsString::from(format!("{program_key}="));
-    program_cfg.push(program.as_os_str());
+    program_cfg.push(git_path(&program));
     Ok((
         flag,
         vec![
@@ -1791,13 +1797,18 @@ mod signer_tests {
 
     #[test]
     fn default_signing_reads_only_valid_local_gpg_and_ssh_defaults() {
+        let absolute = if cfg!(windows) {
+            r"C:\Users\fixture\.ssh\id_ed25519.pub"
+        } else {
+            "/home/user/.ssh/id_ed25519.pub"
+        };
         assert_eq!(
             default_signing(false, Some("ssh"), Some("/key")),
             CommitSigning::None
         );
         assert_eq!(
-            default_signing(true, Some("ssh"), Some("/home/user/.ssh/id_ed25519.pub")),
-            CommitSigning::Ssh(PathBuf::from("/home/user/.ssh/id_ed25519.pub"))
+            default_signing(true, Some("ssh"), Some(absolute)),
+            CommitSigning::Ssh(PathBuf::from(absolute))
         );
         assert_eq!(
             default_signing(true, Some("ssh"), Some("relative/key")),

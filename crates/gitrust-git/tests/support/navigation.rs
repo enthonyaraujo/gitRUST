@@ -1098,7 +1098,7 @@ fn on_disk_recovery_handles_external_merge_cherry_pick_revert_and_rejects_symlin
 }
 
 #[test]
-fn tag_mutations_keep_byte_exact_names_and_require_the_reviewed_object() {
+fn tag_mutations_require_the_reviewed_object() {
     let fixture = Fixture::new(&[]);
     fixture.write("tracked", "base");
     let commit = fixture.commit("base");
@@ -1173,30 +1173,43 @@ fn tag_mutations_keep_byte_exact_names_and_require_the_reviewed_object() {
         inspect(&service, &repo, Inspection::Navigation),
         TaskValue::Navigation(view) if view.tags.len() == 1 && view.tags[0].id == commit
     ));
+}
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt as _;
-        let name = std::ffi::OsStr::from_bytes(b"raw-\xfe");
-        fixture.git([std::ffi::OsStr::new("tag"), name]);
-        fixture.git(["pack-refs", "--all"]);
-        let full = ReferenceName::new(b"refs/tags/raw-\xfe").expect("raw name");
-        assert!(matches!(
-            inspect(&service, &repo, Inspection::Navigation),
-            TaskValue::Navigation(view) if view.tags.iter().any(|tag| tag.name == full)
-        ));
-        outcome(
-            run(
-                &service,
-                &repo,
-                RefMutation::DeleteTag(RefTip {
-                    name: full,
-                    id: commit,
-                }),
-            ),
-            NavigationOutcome::TagsUpdated,
-        );
-    }
+#[cfg(unix)]
+#[test]
+fn tag_mutations_preserve_native_names() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let fixture = Fixture::new(&[]);
+    let commit = fixture.commit("base");
+    let service = engine(EngineOptions::default());
+    let repo = trust(&service, fixture.path());
+    let raw = if cfg!(target_os = "macos") {
+        "raw-🦀".as_bytes()
+    } else {
+        b"raw-\xfe"
+    };
+    fixture.git([
+        std::ffi::OsStr::new("tag"),
+        std::ffi::OsStr::from_bytes(raw),
+    ]);
+    fixture.git(["pack-refs", "--all"]);
+    let full = ReferenceName::new([b"refs/tags/".as_slice(), raw].concat()).expect("raw name");
+    assert!(matches!(
+        inspect(&service, &repo, Inspection::Navigation),
+        TaskValue::Navigation(view) if view.tags.iter().any(|tag| tag.name == full)
+    ));
+    outcome(
+        run(
+            &service,
+            &repo,
+            RefMutation::DeleteTag(RefTip {
+                name: full,
+                id: commit,
+            }),
+        ),
+        NavigationOutcome::TagsUpdated,
+    );
 }
 
 #[test]

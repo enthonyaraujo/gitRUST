@@ -1568,7 +1568,7 @@ fn navigation_operation_allowed(merge: &MergeState, operation: &RefMutation) -> 
 fn quote_alternate(path: &Path) -> String {
     // Git accepts a C-quoted entry in GIT_ALTERNATE_OBJECT_DIRECTORIES.
     let mut quoted = String::from("\"");
-    for &byte in path.as_os_str().as_encoded_bytes() {
+    for &byte in git_path(path).as_encoded_bytes() {
         match byte {
             b' '..=b'~' if !matches!(byte, b'\\' | b'\"') => quoted.push(char::from(byte)),
             _ => write!(quoted, "\\{byte:03o}").expect("writing to a string cannot fail"),

@@ -543,12 +543,21 @@ fn directory(path: &Path) -> Result<bool, GitError> {
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn open_leaf(path: &Path) -> io::Result<fs::File> {
+    open_leaf_with_access(path, false)
+}
+
+#[cfg(unix)]
+pub(crate) fn open_leaf_with_access(path: &Path, writable: bool) -> io::Result<fs::File> {
     use rustix::fs::{Mode, OFlags, open};
+    let access = if writable {
+        OFlags::RDWR
+    } else {
+        OFlags::RDONLY
+    };
     open(
         path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        access | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map(fs::File::from)
@@ -556,16 +565,17 @@ pub(crate) fn open_leaf(path: &Path) -> io::Result<fs::File> {
 }
 
 #[cfg(windows)]
-pub(crate) fn open_leaf(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn open_leaf_with_access(path: &Path, writable: bool) -> io::Result<fs::File> {
     use std::os::windows::fs::OpenOptionsExt as _;
     fs::OpenOptions::new()
         .read(true)
+        .write(writable)
         .custom_flags(0x0020_0000)
         .open(path)
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn open_leaf(_path: &Path) -> io::Result<fs::File> {
+pub(crate) fn open_leaf_with_access(_path: &Path, _writable: bool) -> io::Result<fs::File> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
