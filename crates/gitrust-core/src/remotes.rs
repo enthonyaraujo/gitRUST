@@ -120,6 +120,8 @@ pub enum RemoteNotice {
     Dirty,
     SignedRebase,
     Authentication,
+    Reconnect,
+    SsoRequired,
     Agent,
     HostKey,
     ChangedHostKey,

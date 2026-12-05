@@ -750,6 +750,10 @@ impl ManagerUi {
             self.navigation.tab = Tab::History;
         }
         self.workspace_operations(ui, p, l);
+        if let Some(account) = self.remotes.reconnect.take() {
+            self.github.reconnect(&self.view.github, account);
+            *command = Some(Command::GithubWorkspace);
+        }
         let Some(workspace) = self.view.active.as_ref() else {
             return false;
         };
@@ -940,8 +944,14 @@ impl ManagerUi {
                             self.action = Some(RepositoryAction::Navigate(action));
                         }
                         if let Some(view) = remotes.filter(|_| show_remote_status)
-                            && let Some(action) =
-                                self.remotes.status(ui, view, self.view.progress, l, p)
+                            && let Some(action) = self.remotes.status(
+                                ui,
+                                view,
+                                self.view.progress,
+                                &self.view.github,
+                                l,
+                                p,
+                            )
                         {
                             self.action = Some(action);
                         }
@@ -1320,13 +1330,72 @@ impl ManagerUi {
         true
     }
 
+    fn ownership_dialog(&mut self, ui: &Ui, p: Palette, l: Language) -> bool {
+        let Some(path) = self.view.ownership_path.as_ref() else {
+            return false;
+        };
+        let dialog = c::modal(
+            ui,
+            "git-ownership",
+            p,
+            l.local(
+                "Review repository ownership",
+                "Revisar propriedade do repositório",
+            ),
+            |ui| {
+                ui.add(egui::Label::new(path.to_string_lossy()).wrap());
+                ui.label(l.local(
+                "Git reports dubious ownership. Continue only if you control this exact directory and trust its contents.",
+                "O Git detectou propriedade duvidosa. Continue apenas se você controla este diretório e confia no seu conteúdo.",
+            ));
+                ui.label(l.local(
+                    "Approval applies to this gitRUST session and this directory.",
+                    "A autorização vale para este diretório durante a sessão do gitRUST.",
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    let cancel = ui.button(l.text(Text::Cancel));
+                    if ui.memory(|memory| memory.focused().is_none()) {
+                        cancel.request_focus();
+                    }
+                    if cancel.clicked() {
+                        Some(false)
+                    } else if c::primary(
+                        ui,
+                        l.local("Trust this directory", "Confiar neste diretório"),
+                        p,
+                    )
+                    .clicked()
+                    {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                })
+                .inner
+            },
+        );
+        if let Some(accepted) = dialog
+            .inner
+            .or_else(|| dialog.should_close().then_some(false))
+        {
+            self.send(RepositoryAction::AuthorizeOwnership {
+                path: path.clone(),
+                accepted,
+            });
+        }
+        true
+    }
+
     pub(super) fn dialogs(&mut self, ui: &Ui, p: Palette, l: Language) {
         self.github
             .confirm_external_check(ui, &self.view.github, l, p);
         if let Some(action) = self.github.take_action() {
             self.send(action);
         }
-        if self.ssh_prompt_dialog(ui, p, l) || self.forget_dialog(ui, p, l) {
+        if self.ssh_prompt_dialog(ui, p, l)
+            || self.ownership_dialog(ui, p, l)
+            || self.forget_dialog(ui, p, l)
+        {
             return;
         }
         if let Some(candidate) = self.view.candidate.clone() {
@@ -1664,6 +1733,7 @@ fn issue_text(l: Language, issue: WorkspaceIssue) -> &'static str {
         WorkspaceIssue::Unavailable => l.local("The directory is missing. Reopen it at its current location.", "O diretório não existe. Abra-o no local atual."),
         WorkspaceIssue::NotRepository => l.local("The directory is outside a Git repository or its metadata is incomplete.", "O diretório está fora de um repositório Git ou os metadados estão incompletos."),
         WorkspaceIssue::PermissionDenied => l.local("The system denied access to this directory.", "O sistema negou acesso a este diretório."),
+        WorkspaceIssue::DubiousOwnership => l.local("Git refused the repository because ownership could not be verified.", "O Git recusou o repositório porque não conseguiu verificar a propriedade."),
         WorkspaceIssue::Security => l.local("The repository was declined or its metadata is outside the supported trust policy.", "O repositório foi recusado ou seus metadados não atendem à política de confiança."),
         WorkspaceIssue::InvalidInput => l.local("Check the directory name, initial branch or HTTPS/SSH URL.", "Confira o nome do diretório, a branch inicial ou a URL HTTPS/SSH."),
         WorkspaceIssue::NestedRepository => l.local("The destination is inside another Git repository. Choose a directory outside it.", "O destino está dentro de outro repositório Git. Escolha um diretório fora dele."),
@@ -1801,6 +1871,7 @@ impl Desktop {
         }
         self.options.reduce_motion |= saved.reduce_motion;
         self.options.underline_links = saved.underline_links;
+        self.options.auto_fetch_minutes = saved.auto_fetch_minutes;
         if !zoom {
             self.options.zoom = f32::from(saved.scale_percent) / 100.0;
             ctx.set_zoom_factor(self.options.zoom);
@@ -1826,6 +1897,7 @@ impl UiOptions {
             scale_percent: (self.zoom * 100.0).round().clamp(100.0, 200.0) as u16,
             reduce_motion: self.reduce_motion,
             underline_links: self.underline_links,
+            auto_fetch_minutes: self.auto_fetch_minutes,
         }
     }
 }

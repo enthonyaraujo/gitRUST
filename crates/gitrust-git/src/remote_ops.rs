@@ -24,6 +24,8 @@ use super::{
     write,
 };
 
+const REMOTE_STDERR_MIN: usize = 1024 * 1024;
+
 /// Observed local remote configuration and tracking state.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RemoteSnapshot {
@@ -685,7 +687,10 @@ impl Runner<'_> {
             Some(cwd),
             command,
             &[],
-            self.limits,
+            process::ProcessLimits {
+                stderr: self.limits.stderr.max(REMOTE_STDERR_MIN),
+                ..self.limits
+            },
             process::Policy::Network(&network, request.progress.as_ref()),
             &network.options,
         );

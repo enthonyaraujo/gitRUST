@@ -556,6 +556,7 @@ fn worker_loop(scheduler: &Scheduler, executable: &GitExecutable, options: Engin
                 stderr: options.stderr_limit,
             },
             outputs: Vec::new(),
+            ownership_path: request_ownership_path(&job.request),
         };
         let result = runner.execute(&job.request).and_then(|value| {
             if !matches!(
@@ -583,12 +584,23 @@ pub(super) struct PreparedRepository {
     pub safety: gitrust_core::workspaces::RepositorySafety,
 }
 
+fn request_ownership_path(request: &Request) -> Option<&Path> {
+    match request {
+        Request::Identity(Some(repo), _)
+        | Request::Inspect(repo, _)
+        | Request::Mutate(repo, _)
+        | Request::Remote(repo, _) => repo.confirmed_ownership_path(),
+        _ => None,
+    }
+}
+
 struct Runner<'a> {
     large_object_limit: u64,
     executable: &'a GitExecutable,
     control: Control<'a>,
     limits: ProcessLimits,
     outputs: Vec<ProcessOutput>,
+    ownership_path: Option<&'a Path>,
 }
 
 impl Runner<'_> {
@@ -1302,6 +1314,9 @@ impl Runner<'_> {
             .parent()
             .ok_or(GitError::InvalidExecutable)?;
         if let Some(path) = location {
+            if let Some(options) = ownership_options(self.ownership_path, path) {
+                args.extend(options);
+            }
             args.push("-C".into());
             args.push(git_path(path));
         }
@@ -1317,6 +1332,15 @@ impl Runner<'_> {
             policy,
         )
     }
+}
+
+fn ownership_options(approved: Option<&Path>, location: &Path) -> Option<[OsString; 2]> {
+    if approved != Some(location) {
+        return None;
+    }
+    let mut setting = OsString::from("safe.directory=");
+    setting.push(git_path(location));
+    Some(["-c".into(), setting])
 }
 
 fn status_spec(include_ignored: bool) -> GitCommandSpec {
@@ -1396,6 +1420,61 @@ mod tests {
         .expect("fixture identity")
         .identity()
         .clone()
+    }
+
+    #[test]
+    fn git_reports_dubious_ownership_and_accepts_only_the_confirmed_path() {
+        use std::process::Command;
+
+        let git = GitExecutable::discover().expect("native Git");
+        let fixture = tempfile::tempdir().expect("disposable repositories");
+        let path = fixture.path().join("confirmed path");
+        let other = fixture.path().join("different path");
+        for path in [&path, &other] {
+            let status = Command::new(git.path())
+                .env_clear()
+                .env("GIT_CONFIG_GLOBAL", process::NULL_PATH)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["init", "--quiet", "--"])
+                .arg(path)
+                .status()
+                .expect("create fixture");
+            assert!(status.success());
+        }
+        let inspect = |path: &Path, approved| {
+            let output = Command::new(git.path())
+                .env_clear()
+                .env("LC_ALL", "C")
+                .env("GIT_CONFIG_GLOBAL", process::NULL_PATH)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+                .args(ownership_options(approved, path).into_iter().flatten())
+                .arg("-C")
+                .arg(git_path(path))
+                .args(["rev-parse", "--is-inside-work-tree"])
+                .output()
+                .expect("fixture ownership check");
+            checked(
+                ProcessOutput {
+                    status: output.status,
+                    duration: Duration::ZERO,
+                    stdout: output.stdout,
+                    stderr: output.stderr,
+                },
+                false,
+            )
+        };
+        let path = path.canonicalize().expect("canonical fixture");
+        let other = other.canonicalize().expect("canonical fixture");
+        assert!(matches!(
+            inspect(&path, None),
+            Err(GitError::RepositoryNotTrusted)
+        ));
+        assert!(inspect(&path, Some(&path)).is_ok());
+        assert!(matches!(
+            inspect(&other, Some(&path)),
+            Err(GitError::RepositoryNotTrusted)
+        ));
     }
 
     fn scheduled(

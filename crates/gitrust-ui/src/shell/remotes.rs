@@ -204,6 +204,7 @@ pub(super) struct RemoteUi {
     large_push: bool,
     strategy: Integration,
     auth: AuthFields,
+    pub(super) reconnect: Option<gitrust_core::github::AccountId>,
 }
 
 impl fmt::Debug for RemoteUi {
@@ -476,6 +477,7 @@ impl RemoteUi {
         ui: &mut Ui,
         view: &RemotesView,
         progress: Option<TransferProgress>,
+        github: &gitrust_core::github::View,
         l: Language,
         p: Palette,
     ) -> Option<RepositoryAction> {
@@ -506,32 +508,10 @@ impl RemoteUi {
                 .clicked()
                 .then_some(RepositoryAction::Cancel);
         }
-        if let Some(notice) = view.notice.filter(|notice| actionable_notice(*notice)) {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(p.muted, notice_text(notice, l));
-                if notice == RemoteNotice::NonFastForward
-                    && !view.rebase.in_progress()
-                    && view.current.is_some()
-                    && let Some((remote_name, upstream_branch)) = &view.upstream
-                    && let Some(expected_oid) = &view.upstream_oid
-                    && let Some(remote) = view
-                        .entries
-                        .iter()
-                        .find(|entry| &entry.name == remote_name && entry.push.is_some())
-                    && ui
-                        .small_button(l.local("Force push with lease…", "Force push seguro…"))
-                        .clicked()
-                {
-                    self.open(
-                        view,
-                        Dialog::ForcePush {
-                            remote: remote.clone(),
-                            branch: upstream_branch.clone(),
-                            expected_oid: expected_oid.clone(),
-                        },
-                    );
-                }
-            });
+        if let Some(notice) = view.notice.filter(|notice| actionable_notice(*notice))
+            && let Some(action) = self.recovery(ui, view, notice, github, l, p)
+        {
+            return Some(action);
         }
         if view.rebase.in_progress() {
             ui.colored_label(
@@ -578,6 +558,80 @@ impl RemoteUi {
                 .inner;
         }
         None
+    }
+
+    fn recovery(
+        &mut self,
+        ui: &mut Ui,
+        view: &RemotesView,
+        notice: RemoteNotice,
+        github: &gitrust_core::github::View,
+        l: Language,
+        p: Palette,
+    ) -> Option<RepositoryAction> {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(p.muted, notice_text(notice, l));
+            if notice == RemoteNotice::SsoRequired
+                && let Some(repo) = &github.workspace_repo
+                && ui
+                    .small_button(l.local("Authorize SAML SSO", "Autorizar SAML SSO"))
+                    .clicked()
+            {
+                return Some(RepositoryAction::Github(
+                    gitrust_core::github::Action::Open(format!(
+                        "https://github.com/orgs/{}/sso",
+                        repo.owner()
+                    )),
+                ));
+            }
+            if matches!(
+                notice,
+                RemoteNotice::Authentication | RemoteNotice::Reconnect
+            ) && let Some(account) = github.workspace_account.or(github.active)
+                && ui
+                    .add_enabled(
+                        !github.busy,
+                        Button::new(l.local("Reconnect", "Reconectar")).small(),
+                    )
+                    .clicked()
+            {
+                self.reconnect = Some(account);
+            }
+            if matches!(
+                notice,
+                RemoteNotice::NonFastForward | RemoteNotice::Stale | RemoteNotice::Diverged
+            ) && !view.rebase.in_progress()
+                && view.current.is_some()
+                && let Some((name, branch)) = &view.upstream
+                && let Some(remote) = view.entries.iter().find(|remote| &remote.name == name)
+            {
+                if remote.fetch.is_some()
+                    && ui
+                        .small_button(l.local("Pull first…", "Fazer pull primeiro…"))
+                        .clicked()
+                {
+                    self.open(view, Dialog::Pull(remote.clone()));
+                }
+                if notice == RemoteNotice::NonFastForward
+                    && let Some(expected_oid) = &view.upstream_oid
+                    && remote.push.is_some()
+                    && ui
+                        .small_button(l.local("Force push with lease…", "Force push seguro…"))
+                        .clicked()
+                {
+                    self.open(
+                        view,
+                        Dialog::ForcePush {
+                            remote: remote.clone(),
+                            branch: branch.clone(),
+                            expected_oid: expected_oid.clone(),
+                        },
+                    );
+                }
+            }
+            None
+        })
+        .inner
     }
 
     pub(super) fn open(&mut self, view: &RemotesView, dialog: Dialog) {
@@ -1192,6 +1246,14 @@ pub(super) fn notice_text(notice: RemoteNotice, l: Language) -> &'static str {
         N::Authentication => l.local(
             "Authentication required. Check credentials or permissions.",
             "Autenticação necessária. Confira credenciais ou permissões.",
+        ),
+        N::Reconnect => l.local(
+            "Reconnect the linked GitHub account before retrying.",
+            "Reconecte a conta GitHub vinculada antes de tentar novamente.",
+        ),
+        N::SsoRequired => l.local(
+            "This organization requires SAML single sign-on. Authorize your credential on GitHub and retry.",
+            "Esta organização exige autenticação única SAML. Autorize sua credencial no GitHub e tente novamente.",
         ),
         N::Agent => l.local(
             "SSH key rejected. Check the SSH agent or identity.",

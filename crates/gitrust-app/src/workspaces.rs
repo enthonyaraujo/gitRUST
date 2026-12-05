@@ -249,6 +249,27 @@ impl Debounce {
     }
 }
 
+#[derive(Default)]
+struct AutoFetch {
+    minutes: u16,
+    focused: bool,
+    next: Option<Instant>,
+    running: bool,
+}
+
+impl AutoFetch {
+    fn schedule(&mut self, now: Instant) {
+        self.next = (self.focused && self.minutes != 0)
+            .then(|| now + Duration::from_secs(60 * u64::from(self.minutes)));
+    }
+
+    fn timer(&self, ready: bool) -> Receiver<Instant> {
+        self.next.filter(|_| ready).map_or_else(never, |next| {
+            after(next.saturating_duration_since(Instant::now()))
+        })
+    }
+}
+
 type SshAnswer = mpsc::SyncSender<Option<gitrust_core::secrets::SecretString>>;
 
 struct Coordinator {
@@ -256,6 +277,7 @@ struct Coordinator {
     store: Option<Store>,
     view: TrackedView,
     candidate: Option<RepositoryCandidate>,
+    ownership_candidate: Option<TrustedRepository>,
     changes: changes::ChangesState,
     navigation: navigation::State,
     remotes: remotes::State,
@@ -269,6 +291,7 @@ struct Coordinator {
     watch_epoch: u64,
     watch_events: Sender<(u64, bool)>,
     debounce: Debounce,
+    auto_fetch: AutoFetch,
     operation_epoch: u64,
     ssh_answer: Option<SshAnswer>,
     ssh_sequence: Arc<AtomicU64>,
@@ -292,6 +315,7 @@ impl Coordinator {
             store,
             view: TrackedView::default(),
             candidate: None,
+            ownership_candidate: None,
             changes: changes::ChangesState::default(),
             navigation: navigation::State::default(),
             remotes: remotes::State::default(),
@@ -305,6 +329,7 @@ impl Coordinator {
             watch_epoch: 0,
             watch_events,
             debounce: Debounce::default(),
+            auto_fetch: AutoFetch::default(),
             operation_epoch: 0,
             ssh_answer: None,
             ssh_sequence: Arc::new(AtomicU64::new(0)),
@@ -327,6 +352,7 @@ impl Coordinator {
         let (complete, completions) = bounded(1);
         let mut service = Self::new(store, mailbox, wake, events, watch_events, complete);
         let preferences = service.load_profile();
+        service.auto_fetch.minutes = preferences.auto_fetch_minutes;
         let integrations = service
             .store
             .as_ref()
@@ -347,8 +373,16 @@ impl Coordinator {
         }
         service.publish(Some(preferences), None);
         loop {
-            let ready = service.pending.is_none() && service.candidate.is_none();
+            let ready = service.pending.is_none()
+                && service.candidate.is_none()
+                && service.ownership_candidate.is_none();
             let timer = service.debounce.timer(ready);
+            let fetch = service.auto_fetch.timer(
+                ready
+                    && service.view.activity == Activity::Idle
+                    && service.view.active.is_some()
+                    && !service.view.github.busy,
+            );
             let directory = select! {
                 recv(commands) -> action => {
                     let Ok(action) = action else { break; };
@@ -359,7 +393,17 @@ impl Coordinator {
                 recv(completions) -> _ => { service.complete(); None }
                 recv(changes) -> event => { if let Ok(event) = event { service.on_watch(event); } None }
                 recv(timer) -> _ => { service.debounce.0 = None; service.refresh(); None }
+                recv(fetch) -> _ => { service.background_fetch(); None }
             };
+            if service.auto_fetch.running
+                && !service.view.github.busy
+                && !matches!(
+                    service.pending.as_ref().map(|job| &job.operation),
+                    Some(Operation::RemoteWrite(_))
+                )
+            {
+                service.auto_fetch.running = false;
+            }
             if service.view.dirty || directory.is_some() {
                 service.publish(None, directory);
             }
@@ -432,6 +476,8 @@ impl Coordinator {
 
     fn invalidate(&mut self) {
         self.clear_ssh_prompt();
+        self.ownership_candidate = None;
+        self.view.ownership_path = None;
         self.operation_epoch = self.operation_epoch.wrapping_add(1);
         if let Some(pending) = self.pending.take() {
             pending.task.cancel();
@@ -500,13 +546,27 @@ impl Coordinator {
     }
 
     fn refresh(&mut self) {
-        if self.pending.is_some() || self.candidate.is_some() {
+        if self.pending.is_some() || self.candidate.is_some() || self.ownership_candidate.is_some()
+        {
             return;
         }
         if let Some(active) = &self.view.active
             && let Some(trust) = self.trusted.get(&active.path).cloned()
         {
             self.inspect(trust, true);
+        }
+    }
+
+    fn cancel_auto_fetch(&mut self) {
+        if self.auto_fetch.running {
+            self.cancel_github();
+            if let Some(job) = self
+                .pending
+                .as_ref()
+                .filter(|job| matches!(job.operation, Operation::RemoteWrite(_)))
+            {
+                job.task.cancel();
+            }
         }
     }
 
@@ -522,6 +582,7 @@ impl Coordinator {
             action,
             RepositoryAction::Cancel
                 | RepositoryAction::AnswerSsh(..)
+                | RepositoryAction::Focus(_)
                 | RepositoryAction::SavePreferences(_)
                 | RepositoryAction::DismissWelcome
         ) {
@@ -545,16 +606,15 @@ impl Coordinator {
             RepositoryAction::RetryGit => {}
             RepositoryAction::Open(path) => self.open(path),
             RepositoryAction::Authorize { path, accepted } => self.authorize(&path, accepted),
+            RepositoryAction::AuthorizeOwnership { path, accepted } => {
+                self.authorize_ownership(&path, accepted);
+            }
             RepositoryAction::Forget(path) => self.forget(&path),
             RepositoryAction::Reveal(_)
             | RepositoryAction::OpenDesktopTool { .. }
             | RepositoryAction::ShowRuntimeLog(_) => self.desktop_action(action),
             RepositoryAction::Refresh => self.refresh(),
-            RepositoryAction::Focus => {
-                if self.view.active.is_some() {
-                    self.debounce.record(Instant::now());
-                }
-            }
+            RepositoryAction::Focus(focused) => self.focus_changed(focused),
             RepositoryAction::Create {
                 destination,
                 branch,
@@ -594,15 +654,38 @@ impl Coordinator {
                     self.view.activity = Activity::Cancelling;
                 }
             }
-            RepositoryAction::SavePreferences(prefs) => {
-                if self
-                    .store
-                    .as_ref()
-                    .is_none_or(|store| store.save_preferences(prefs).is_err())
-                {
-                    self.view.storage_issue = true;
-                }
+            RepositoryAction::SavePreferences(prefs) => self.save_preferences(prefs),
+        }
+    }
+
+    fn focus_changed(&mut self, focused: bool) {
+        if self.auto_fetch.focused != focused {
+            self.auto_fetch.focused = focused;
+            self.auto_fetch.schedule(Instant::now());
+        }
+        if focused {
+            if self.view.active.is_some() {
+                self.debounce.record(Instant::now());
             }
+        } else {
+            self.cancel_auto_fetch();
+        }
+    }
+
+    fn save_preferences(&mut self, prefs: Preferences) {
+        if self.auto_fetch.minutes != prefs.auto_fetch_minutes {
+            self.auto_fetch.minutes = prefs.auto_fetch_minutes.min(Preferences::MAX_AUTO_FETCH);
+            self.auto_fetch.schedule(Instant::now());
+            if self.auto_fetch.minutes == 0 {
+                self.cancel_auto_fetch();
+            }
+        }
+        if self
+            .store
+            .as_ref()
+            .is_none_or(|store| store.save_preferences(prefs).is_err())
+        {
+            self.view.storage_issue = true;
         }
     }
 
@@ -1030,6 +1113,19 @@ impl Coordinator {
         }
     }
 
+    fn authorize_ownership(&mut self, path: &Path, accepted: bool) {
+        if self.view.ownership_path.as_deref() != Some(path) {
+            return;
+        }
+        self.view.ownership_path = None;
+        if let Some(repo) = self.ownership_candidate.take().filter(|_| accepted) {
+            match repo.with_confirmed_ownership() {
+                Ok(trust) => self.inspect(trust, false),
+                Err(error) => self.issue_with_detail(issue(&error), issue_detail(&error)),
+            }
+        }
+    }
+
     fn opened(
         &mut self,
         info: RepositoryInfo,
@@ -1082,6 +1178,12 @@ impl Coordinator {
             self.cancel_commit_push();
         }
         tracing::debug!(%error, "workspace inspection ended with an error");
+        if matches!(error, GitError::RepositoryNotTrusted)
+            && let Operation::Inspect { trust, .. } = &operation
+        {
+            self.view.ownership_path = Some(repo_path(trust.repository()).to_owned());
+            self.ownership_candidate = Some(trust.clone());
+        }
         let problem = issue(error);
         let path = match operation {
             Operation::Identify(path) => Some(path),
@@ -1244,9 +1346,10 @@ fn issue(error: &GitError) -> WorkspaceIssue {
             WorkspaceIssue::Unavailable
         }
         GitError::PermissionDenied => WorkspaceIssue::PermissionDenied,
-        GitError::SecurityPolicyViolation(_)
-        | GitError::RepositoryNotTrusted
-        | GitError::UnsupportedRepositoryFeature(_) => WorkspaceIssue::Security,
+        GitError::SecurityPolicyViolation(_) | GitError::UnsupportedRepositoryFeature(_) => {
+            WorkspaceIssue::Security
+        }
+        GitError::RepositoryNotTrusted => WorkspaceIssue::DubiousOwnership,
         GitError::InvalidArgument(_) | GitError::InvalidReference => WorkspaceIssue::InvalidInput,
         GitError::NestedRepository => WorkspaceIssue::NestedRepository,
         GitError::DestinationExists => WorkspaceIssue::DestinationExists,
@@ -1384,6 +1487,35 @@ mod tests {
             std::os::unix::fs::symlink(&outside, root.join("link")).expect("symlink");
             assert!(workspace_file(&root, Path::new("link")).is_none());
         }
+    }
+
+    #[test]
+    fn automatic_fetch_is_opt_in_and_reschedules_after_focus_loss() {
+        let now = Instant::now();
+        let mut fetch = AutoFetch {
+            focused: true,
+            ..AutoFetch::default()
+        };
+        assert_eq!(Preferences::default().auto_fetch_minutes, 0);
+        fetch.schedule(now);
+        assert_eq!(fetch.next, None);
+        fetch.minutes = 5;
+        fetch.schedule(now);
+        assert_eq!(fetch.next, Some(now + Duration::from_secs(300)));
+        fetch.focused = false;
+        fetch.schedule(now + Duration::from_secs(180));
+        assert_eq!(fetch.next, None);
+        fetch.focused = true;
+        fetch.schedule(now + Duration::from_secs(240));
+        assert_eq!(fetch.next, Some(now + Duration::from_secs(540)));
+        fetch.next = Some(now);
+        assert!(fetch.timer(false).try_recv().is_err());
+        assert!(
+            fetch
+                .timer(true)
+                .recv_timeout(Duration::from_millis(100))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1616,7 +1748,7 @@ mod integration_tests {
         std::fs::write(first.join("external"), b"real change")
             .expect("external working tree event");
         if !view.watching {
-            service.send(RepositoryAction::Focus);
+            service.send(RepositoryAction::Focus(true));
         }
         until(&service, |view| {
             view.active

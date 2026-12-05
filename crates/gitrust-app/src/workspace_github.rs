@@ -549,6 +549,8 @@ impl Coordinator {
                 Notice::Timeout => RemoteNotice::Timeout,
                 Notice::Offline => RemoteNotice::Offline,
                 Notice::LocalGitFailed => RemoteNotice::Stale,
+                Notice::Reconnect | Notice::Expired | Notice::SignedOut => RemoteNotice::Reconnect,
+                Notice::SsoRequired => RemoteNotice::SsoRequired,
                 _ => RemoteNotice::Authentication,
             });
         }

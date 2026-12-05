@@ -87,6 +87,13 @@ pub struct Preferences {
     pub reduce_motion: bool,
     /// Underline links even when they are not hovered.
     pub underline_links: bool,
+    /// Minutes between focused-window background fetches. Zero disables them.
+    pub auto_fetch_minutes: u16,
+}
+
+impl Preferences {
+    /// Maximum supported background fetch interval in minutes.
+    pub const MAX_AUTO_FETCH: u16 = 120;
 }
 
 impl Default for Preferences {
@@ -97,6 +104,7 @@ impl Default for Preferences {
             scale_percent: 100,
             reduce_motion: false,
             underline_links: false,
+            auto_fetch_minutes: 0,
         }
     }
 }
@@ -291,6 +299,8 @@ pub enum WorkspaceIssue {
     PermissionDenied,
     /// Policy rejection or denied authorization.
     Security,
+    /// Git rejected this repository as being owned by another user.
+    DubiousOwnership,
     /// Invalid path, project name, branch or URL.
     InvalidInput,
     /// A creation destination is occupied.
@@ -365,6 +375,8 @@ pub struct RepositoryView {
     pub progress: Option<TransferProgress>,
     /// Active OpenSSH host or private key prompt.
     pub ssh_prompt: Option<crate::remotes::SshPrompt>,
+    /// Canonical directory awaiting explicit Git ownership approval.
+    pub ownership_path: Option<PathBuf>,
 }
 
 /// Per-user external tool overrides. An unset path selects automatic discovery.
@@ -432,6 +444,8 @@ pub enum RepositoryAction {
     Open(PathBuf),
     /// Accept or decline the candidate currently shown.
     Authorize { path: PathBuf, accepted: bool },
+    /// Approve Git ownership for the exact offered canonical repository for this session.
+    AuthorizeOwnership { path: PathBuf, accepted: bool },
     /// Remove a path from the catalog.
     Forget(PathBuf),
     /// Reveal an existing folder.
@@ -442,8 +456,8 @@ pub enum RepositoryAction {
     Refresh,
     /// Persist the current runtime diagnostics and open their folder.
     ShowRuntimeLog(String),
-    /// The native window regained focus.
-    Focus,
+    /// The native window gained or lost focus.
+    Focus(bool),
     /// Initialize a repository in a new directory.
     Create {
         destination: PathBuf,
@@ -480,12 +494,13 @@ impl std::fmt::Debug for RepositoryAction {
             Self::BrowseDestination => "BrowseDestination",
             Self::Open(_) => "Open",
             Self::Authorize { .. } => "Authorize",
+            Self::AuthorizeOwnership { .. } => "AuthorizeOwnership",
             Self::Forget(_) => "Forget",
             Self::Reveal(_) => "Reveal",
             Self::OpenDesktopTool { .. } => "OpenDesktopTool",
             Self::Refresh => "Refresh",
             Self::ShowRuntimeLog(_) => "ShowRuntimeLog",
-            Self::Focus => "Focus",
+            Self::Focus(_) => "Focus",
             Self::Create { .. } => "Create",
             Self::Clone { .. } | Self::CloneRemote { .. } => "Clone",
             Self::Remote(_) => "Remote",

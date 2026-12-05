@@ -658,6 +658,11 @@ pub(crate) fn network_notice(bytes: &[u8], writing: bool) -> RemoteNotice {
     } else if text.contains("host key verification failed") || text.contains("no host key is known")
     {
         RemoteNotice::HostKey
+    } else if text.contains("saml")
+        || text.contains("single sign-on")
+        || text.contains("x-github-sso: required")
+    {
+        RemoteNotice::SsoRequired
     } else if text.contains("certificate") || text.contains("ssl peer") {
         RemoteNotice::Certificate
     } else if text.contains("permission denied (publickey") {
@@ -666,6 +671,10 @@ pub(crate) fn network_notice(bytes: &[u8], writing: bool) -> RemoteNotice {
         } else {
             RemoteNotice::Authentication
         }
+    } else if text.contains("stale info") {
+        RemoteNotice::Stale
+    } else if text.contains("non-fast-forward") || text.contains("fetch first") {
+        RemoteNotice::NonFastForward
     } else if writing && (text.contains("returned error: 403") || text.contains("http 403")) {
         RemoteNotice::Rejected
     } else if [
@@ -681,10 +690,6 @@ pub(crate) fn network_notice(bytes: &[u8], writing: bool) -> RemoteNotice {
     .any(|cause| text.contains(cause))
     {
         RemoteNotice::Authentication
-    } else if text.contains("stale info") {
-        RemoteNotice::Stale
-    } else if text.contains("non-fast-forward") || text.contains("fetch first") {
-        RemoteNotice::NonFastForward
     } else if text.contains("[remote rejected]") || text.contains("pre-receive hook declined") {
         RemoteNotice::Rejected
     } else if [
@@ -708,6 +713,45 @@ pub(crate) fn network_notice(bytes: &[u8], writing: bool) -> RemoteNotice {
 #[cfg(test)]
 mod scoped_token_tests {
     use super::*;
+
+    #[test]
+    fn transport_errors_have_actionable_precedence() {
+        for (writing, stderr, notice) in [
+            (
+                true,
+                "remote: SAML SSO required; HTTP 403",
+                RemoteNotice::SsoRequired,
+            ),
+            (
+                true,
+                "non-fast-forward; HTTP 403",
+                RemoteNotice::NonFastForward,
+            ),
+            (true, "stale info", RemoteNotice::Stale),
+            (true, "HTTP 403", RemoteNotice::Rejected),
+            (false, "HTTP 403", RemoteNotice::Authentication),
+            (false, "authentication failed", RemoteNotice::Authentication),
+            (false, "host key verification failed", RemoteNotice::HostKey),
+            (
+                false,
+                "REMOTE HOST IDENTIFICATION HAS CHANGED",
+                RemoteNotice::ChangedHostKey,
+            ),
+            (false, "SSL certificate problem", RemoteNotice::Certificate),
+            (false, "could not resolve host", RemoteNotice::Offline),
+            (
+                true,
+                "unexpected transfer termination",
+                RemoteNotice::Uncertain,
+            ),
+        ] {
+            assert_eq!(
+                network_notice(stderr.as_bytes(), writing),
+                notice,
+                "{stderr}"
+            );
+        }
+    }
 
     #[test]
     fn browser_oauth_uses_token_as_basic_user_for_approved_git_endpoint() {

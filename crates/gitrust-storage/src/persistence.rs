@@ -180,9 +180,12 @@ impl Store {
         let [appearance, language, first, second, flags @ ..] = body(&bytes, b'P')? else {
             return Err(StorageError::Invalid);
         };
-        let (reduce_motion, underline_links) = match flags {
-            [] => (false, false),
-            [motion @ (0 | 1), links @ (0 | 1)] => (*motion == 1, *links == 1),
+        let (reduce_motion, underline_links, auto_fetch_minutes) = match flags {
+            [] => (false, false, 0),
+            [motion @ (0 | 1), links @ (0 | 1)] => (*motion == 1, *links == 1, 0),
+            [motion @ (0 | 1), links @ (0 | 1), lo, hi] => {
+                (*motion == 1, *links == 1, u16::from_le_bytes([*lo, *hi]))
+            }
             _ => return Err(StorageError::Invalid),
         };
         let appearance = match appearance {
@@ -197,7 +200,8 @@ impl Store {
             _ => return Err(StorageError::Invalid),
         };
         let scale_percent = u16::from_le_bytes([*first, *second]);
-        if !(100..=200).contains(&scale_percent) {
+        if !(100..=200).contains(&scale_percent) || auto_fetch_minutes > Preferences::MAX_AUTO_FETCH
+        {
             return Err(StorageError::Invalid);
         }
         Ok(Preferences {
@@ -206,6 +210,7 @@ impl Store {
             scale_percent,
             reduce_motion,
             underline_links,
+            auto_fetch_minutes,
         })
     }
 
@@ -214,7 +219,9 @@ impl Store {
     /// # Errors
     /// Rejects invalid preferences or an unsupported existing format.
     pub fn save_preferences(&self, value: Preferences) -> Result<(), StorageError> {
-        if !(100..=200).contains(&value.scale_percent) {
+        if !(100..=200).contains(&value.scale_percent)
+            || value.auto_fetch_minutes > Preferences::MAX_AUTO_FETCH
+        {
             return Err(StorageError::Invalid);
         }
         let mut bytes = header(b'P');
@@ -232,6 +239,7 @@ impl Store {
             u8::from(value.reduce_motion),
             u8::from(value.underline_links),
         ]);
+        bytes.extend(value.auto_fetch_minutes.to_le_bytes());
         write_atomic(&self.preferences, &bytes)
     }
 
@@ -939,6 +947,7 @@ mod tests {
             scale_percent: 150,
             reduce_motion: true,
             underline_links: true,
+            auto_fetch_minutes: 10,
         };
         let mut recent = RecentRepositories::default();
         for path in ["one", "two", "one"] {

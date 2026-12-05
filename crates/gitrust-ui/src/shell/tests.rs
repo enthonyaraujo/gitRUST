@@ -1886,6 +1886,11 @@ fn toolbar_promotes_pull_diverged_and_force_push_with_lease_confirmation() {
         "missing force-push recovery button: {seen:?}"
     );
 
+    assert!(
+        seen.iter().any(|label| label == "Pull first…"),
+        "missing pull recovery: {seen:?}"
+    );
+
     // Click "Force push with lease…" -> opens confirmation modal, then confirm dispatches OID-pinned ForcePushWithLease.
     let click = |shell: &mut Desktop, target: &str, time: f64| {
         let _ = render(&ctx, shell, input(time));

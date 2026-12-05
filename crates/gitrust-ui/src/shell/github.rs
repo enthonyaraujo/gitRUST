@@ -370,6 +370,7 @@ impl GithubUi {
                 egui::CollapsingHeader::new(
                     l.local("Advanced settings", "Configurações avançadas"),
                 )
+                .open(self.pat_reconnect.is_some().then_some(true))
                 .show(ui, |ui| self.advanced_accounts(ui, view, l, p));
             });
     }
@@ -478,6 +479,20 @@ impl GithubUi {
         }
     }
 
+    pub(super) fn reconnect(&mut self, view: &View, account: AccountId) {
+        self.accounts();
+        match account.method {
+            AuthMethod::Device => self.send(Action::SignIn {
+                client_id: view.client_id.clone(),
+                reconnect: Some(account),
+            }),
+            AuthMethod::Browser => self.send(Action::BrowserSignIn {
+                reconnect: Some(account),
+            }),
+            AuthMethod::Pat => self.pat_reconnect = Some(account),
+        }
+    }
+
     fn account_line(&mut self, ui: &mut Ui, view: &View, account: &Account, l: Language) {
         let profile = &account.profile;
         let active = view.active == Some(account.id);
@@ -526,21 +541,7 @@ impl GithubUi {
                     AuthMethod::Pat => l.local("Personal access token", "Token de acesso pessoal"),
                 });
                 if ui.button(l.local("Reconnect", "Reconectar")).clicked() {
-                    if account.id.method == AuthMethod::Pat {
-                        self.pat_reconnect = Some(account.id);
-                        ui.close();
-                        return;
-                    }
-                    self.send(match account.id.method {
-                        AuthMethod::Device => Action::SignIn {
-                            client_id: view.client_id.clone(),
-                            reconnect: Some(account.id),
-                        },
-                        AuthMethod::Browser => Action::BrowserSignIn {
-                            reconnect: Some(account.id),
-                        },
-                        AuthMethod::Pat => unreachable!(),
-                    });
+                    self.reconnect(view, account.id);
                     ui.close();
                 }
                 if ui

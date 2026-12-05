@@ -51,12 +51,13 @@ pub struct RepositoryCandidate {
 #[derive(Clone, Debug)]
 pub struct TrustedRepository(
     RepositoryCandidate,
+    bool,
     #[cfg(target_os = "linux")] std::sync::Arc<std::sync::Mutex<Option<cache::CachedRead>>>,
 );
 
 impl PartialEq for TrustedRepository {
     fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
+        self.0 == other.0 && self.1 == other.1
     }
 }
 
@@ -155,6 +156,7 @@ impl RepositoryCandidate {
     pub fn authorize_local_metadata(self) -> TrustedRepository {
         TrustedRepository(
             self,
+            false,
             #[cfg(target_os = "linux")]
             std::sync::Arc::default(),
         )
@@ -264,11 +266,29 @@ impl TrustedRepository {
         &self.0
     }
 
+    /// Permit Git to inspect this exact repository for the current session after
+    /// the user reviews its ownership. All repository preflight checks still apply.
+    ///
+    /// # Errors
+    /// Rejects paths that Git could interpret as a wildcard.
+    pub fn with_confirmed_ownership(mut self) -> Result<Self, GitError> {
+        let path = self.0.location().as_os_str().as_encoded_bytes();
+        if path.contains(&b'*') || path.contains(&0) {
+            return Err(GitError::InvalidArgument("safe.directory path"));
+        }
+        self.1 = true;
+        Ok(self)
+    }
+
+    pub(crate) fn confirmed_ownership_path(&self) -> Option<&Path> {
+        self.1.then(|| self.0.location())
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn read_cache(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, Option<cache::CachedRead>>, GitError> {
-        self.1
+        self.2
             .lock()
             .map_err(|_| GitError::security("repository validation cache unavailable"))
     }

@@ -1,3 +1,4 @@
+use std::time::Instant;
 use std::{
     collections::BTreeMap,
     sync::{Arc, mpsc},
@@ -86,6 +87,54 @@ impl Coordinator {
         self.view.remotes = Some(view);
     }
 
+    pub(super) fn background_fetch(&mut self) {
+        self.auto_fetch.schedule(Instant::now());
+        let Some(view) = &self.view.remotes else {
+            return;
+        };
+        if view.rebase.in_progress() {
+            return;
+        }
+        let remote = view
+            .upstream
+            .as_ref()
+            .and_then(|(name, _)| {
+                view.entries
+                    .iter()
+                    .find(|remote| &remote.name == name && remote.fetch.is_some())
+            })
+            .or_else(|| {
+                view.entries
+                    .iter()
+                    .find(|remote| remote.name == "origin" && remote.fetch.is_some())
+            })
+            .or_else(|| view.entries.iter().find(|remote| remote.fetch.is_some()));
+        let Some(remote) = remote else { return };
+        let key = remote
+            .fetch
+            .as_deref()
+            .and_then(gitrust_core::github::RepositoryKey::from_https);
+        let linked = self.view.github.workspace_account.is_some()
+            && key.is_some()
+            && key == self.view.github.workspace_repo;
+        let intent = RemoteIntent {
+            version: view.version,
+            action: RemoteAction::Fetch(
+                vec![remote.name.clone()],
+                gitrust_core::remotes::Auth {
+                    credential: if linked {
+                        Credential::LinkedAccount
+                    } else {
+                        Credential::Anonymous
+                    },
+                    ..gitrust_core::remotes::Auth::default()
+                },
+            ),
+        };
+        self.auto_fetch.running = true;
+        self.on_remote(intent);
+    }
+
     pub(super) fn on_remote(&mut self, mut intent: RemoteIntent) {
         if self.pending.is_some()
             || self.view.activity != Activity::Idle
@@ -157,7 +206,9 @@ impl Coordinator {
             }
             return;
         }
-        if let Some(auth) = intent.action.auth_mut() {
+        if !self.auto_fetch.running
+            && let Some(auth) = intent.action.auth_mut()
+        {
             auth.ssh_interaction = Some(self.ssh_interaction());
         }
         let (send, receive) = mpsc::sync_channel(2);

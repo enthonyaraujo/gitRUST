@@ -184,6 +184,10 @@ Fixtures report missing prerequisites on standard error. To validate the Git 2.4
 
 SSH uses OpenSSH installed in a trusted system location. Choose a key file or use an SSH agent. Compare a first connection's SHA-256 fingerprint with a trusted source before approving it. OpenSSH writes the approved key to its default `known_hosts` or the file selected in the authentication dialog. Changed keys stop the operation. A protected explicit identity can request its passphrase through a masked dialog for the current transfer. The Linux loopback fixture exercises first-use approval, rejection, key changes, and encrypted identities. Native Windows and macOS validation is tracked in the release checklist.
 
+The **Auto-fetch** preference is off by default. An enabled interval targets the active repository's upstream remote, then its origin or first eligible remote. The timer pauses when the window loses focus and restarts when focus returns. Background transfers do not request SSH approvals or private-key passphrases.
+
+If Git reports dubious ownership, inspect the canonical path in the approval dialog before proceeding. The approval applies to that directory in the current gitRUST session. It is passed to the necessary Git operations as an exact `safe.directory` value. User and system Git configuration files need no edits.
+
 ## Stage 07 GitHub fixtures
 
 Run `cargo test --locked -p gitrust-providers` for deterministic HTTPS policy and REST contract tests using controlled loopback responses. The Linux vault integration test is opt-in and requires an isolated Secret Service session. A live Device Flow requires the owner's [GitHub App](GITHUB_APP_SETUP.md).

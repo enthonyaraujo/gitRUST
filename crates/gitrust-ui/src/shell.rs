@@ -75,6 +75,8 @@ pub struct UiOptions {
     pub reduce_motion: bool,
     /// Underline links at rest.
     pub underline_links: bool,
+    /// Focused background fetch interval. Zero disables network scheduling.
+    pub auto_fetch_minutes: u16,
     /// Optional opt-in diagnostics screen.
     pub diagnostics: Option<DiagnosticView>,
 }
@@ -87,6 +89,7 @@ impl Default for UiOptions {
             zoom: 1.0,
             reduce_motion: false,
             underline_links: false,
+            auto_fetch_minutes: 0,
             diagnostics: None,
         }
     }

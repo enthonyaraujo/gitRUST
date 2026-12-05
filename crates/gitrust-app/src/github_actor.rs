@@ -426,7 +426,8 @@ impl Worker {
                     | RemoteAction::PushTags(_, current)
                     | RemoteAction::Pull(_, _, current)
                     | RemoteAction::DeleteRemoteBranch { auth: current, .. }
-                    | RemoteAction::Push { auth: current, .. } => {
+                    | RemoteAction::Push { auth: current, .. }
+                    | RemoteAction::ForcePushWithLease { auth: current, .. } => {
                         let reviewed = current.allow_large_objects;
                         *current = auth;
                         current.allow_large_objects = reviewed;

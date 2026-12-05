@@ -533,8 +533,8 @@ impl eframe::App for GitRustApp {
                 }
             }
             let focused = ctx.input(|input| input.viewport().focused.unwrap_or(self.focus));
-            if focused && !self.focus {
-                workspaces.send(gitrust_core::workspaces::RepositoryAction::Focus);
+            if focused != self.focus {
+                workspaces.send(gitrust_core::workspaces::RepositoryAction::Focus(focused));
             }
             self.focus = focused;
         }

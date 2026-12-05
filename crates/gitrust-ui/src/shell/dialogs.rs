@@ -466,6 +466,29 @@ pub(crate) fn preferences(ui: &mut Ui, options: &mut UiOptions) {
             )
             .labelled_by(label.id);
             ui.end_row();
+            let label =
+                ui.label(RichText::new(l.local("Auto-fetch", "Fetch automático")).family(weight()));
+            ui.horizontal_wrapped(|ui| {
+                c::dropdown(
+                    ui,
+                    "auto-fetch-minutes",
+                    &mut options.auto_fetch_minutes,
+                    &[
+                        (0, l.local("Off", "Desligado")),
+                        (1, l.local("Every minute", "A cada minuto")),
+                        (5, l.local("Every 5 minutes", "A cada 5 minutos")),
+                        (15, l.local("Every 15 minutes", "A cada 15 minutos")),
+                        (30, l.local("Every 30 minutes", "A cada 30 minutos")),
+                        (60, l.local("Every hour", "A cada hora")),
+                    ],
+                )
+                .labelled_by(label.id);
+                ui.label(l.local(
+                    "While this window is focused",
+                    "Enquanto esta janela estiver em foco",
+                ));
+            });
+            ui.end_row();
         });
     if previous.theme != options.theme {
         ui.ctx().set_theme(options.theme);

@@ -149,7 +149,7 @@ impl Runner<'_> {
             .arg(git_path(working));
         let limits = ProcessLimits {
             stdout: self.limits.stdout,
-            stderr: self.limits.stderr.max(512 * 1024),
+            stderr: self.limits.stderr.max(1024 * 1024),
         };
         let output = self.run_policy(
             None,
