@@ -613,7 +613,12 @@ impl Coordinator {
             RepositoryAction::Reveal(_)
             | RepositoryAction::OpenDesktopTool { .. }
             | RepositoryAction::ShowRuntimeLog(_) => self.desktop_action(action),
-            RepositoryAction::Refresh => self.refresh(),
+            RepositoryAction::Refresh => {
+                // Preserve an explicit refresh if the previous inspection is still
+                // reading the workspace's navigation or remote state.
+                let now = Instant::now();
+                self.debounce.0 = Some((now, now));
+            }
             RepositoryAction::Focus(focused) => self.focus_changed(focused),
             RepositoryAction::Create {
                 destination,
@@ -1402,7 +1407,9 @@ fn workspace_file(worktree: &Path, relative: &Path) -> Option<PathBuf> {
 fn reveal(path: &Path, cancel: &Receiver<()>) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     let path = std::fs::canonicalize(path)?;
-    let mut argument = path.clone().into_os_string();
+    let argument = path.clone().into_os_string();
+    #[cfg(any(target_os = "linux", windows))]
+    let mut argument = argument;
     if !path.is_dir() && !path.is_file() {
         return Err(std::io::ErrorKind::NotFound.into());
     }
@@ -1648,6 +1655,7 @@ mod integration_tests {
 
     use super::*;
 
+    #[track_caller]
     fn until(service: &Workspaces, check: impl Fn(&RepositoryView) -> bool) -> RepositoryView {
         let end = Instant::now() + Duration::from_secs(10);
         loop {

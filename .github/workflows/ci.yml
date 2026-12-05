@@ -164,7 +164,7 @@ jobs:
       - name: Run workspace unit and integration tests
         env:
           GITRUST_REQUIRE_HTTPS_FIXTURE: "1"
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --no-fail-fast
 
       - name: Build workspace release binary
         run: cargo build --locked --workspace --release
