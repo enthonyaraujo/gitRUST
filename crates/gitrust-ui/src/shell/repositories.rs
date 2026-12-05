@@ -916,13 +916,14 @@ impl ManagerUi {
                                 name
                             };
                             ui.add_enabled_ui(enabled, |ui| {
-                                if c::menu_choice(ui, &label, selected, p)
-                                    .on_hover_text(full.as_ref())
-                                    .clicked()
-                                {
+                                let response = c::menu_choice(ui, &label, selected, p)
+                                    .on_hover_text(full.as_ref());
+                                if response.clicked() {
                                     clicked = Some(RepositoryAction::Open(path.clone()));
                                     ui.close_kind(egui::UiKind::Menu);
                                 }
+                                clicked =
+                                    recent_context_menu(&response, path, l).or(clicked.take());
                             });
                             ui.add(
                                 egui::Label::new(
@@ -1227,6 +1228,40 @@ impl ManagerUi {
             }
         });
     }
+}
+
+fn recent_context_menu(
+    response: &egui::Response,
+    path: &Path,
+    l: Language,
+) -> Option<RepositoryAction> {
+    let mut action = None;
+    response.context_menu(|ui| {
+        for (label, command) in [
+            (
+                l.local("Open repository", "Abrir repositório"),
+                RepositoryAction::Open as fn(PathBuf) -> RepositoryAction,
+            ),
+            (
+                l.local("Show in file manager", "Mostrar no gerenciador de arquivos"),
+                RepositoryAction::Reveal,
+            ),
+            (
+                l.local("Remove from list", "Remover da lista"),
+                RepositoryAction::Forget,
+            ),
+        ] {
+            if ui.button(label).clicked() {
+                action = Some(command(path.to_owned()));
+                ui.close();
+            }
+        }
+        if ui.button(l.local("Copy path", "Copiar caminho")).clicked() {
+            ui.ctx().copy_text(path.to_string_lossy().into_owned());
+            ui.close();
+        }
+    });
+    action
 }
 
 fn field(ui: &mut Ui, id: &'static str, label: &str, value: &mut String) -> egui::Response {

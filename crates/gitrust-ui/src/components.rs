@@ -855,7 +855,7 @@ pub(crate) struct ListSelection {
     focused: Option<(Id, usize)>,
 }
 
-fn keyboard_target(current: usize, count: usize, key: Key) -> usize {
+pub(crate) fn keyboard_target(current: usize, count: usize, key: Key) -> usize {
     match key {
         Key::ArrowUp => current.saturating_sub(1),
         Key::ArrowDown => (current + 1).min(count - 1),
@@ -863,6 +863,64 @@ fn keyboard_target(current: usize, count: usize, key: Key) -> usize {
         Key::End => count - 1,
         _ => current,
     }
+}
+
+pub(crate) fn list_key(ui: &Ui, focus: Id) -> Option<Key> {
+    if !ui.memory(|memory| memory.has_focus(focus)) {
+        return None;
+    }
+    let key = [
+        Key::ArrowUp,
+        Key::ArrowDown,
+        Key::Home,
+        Key::End,
+        Key::Space,
+        Key::Enter,
+    ]
+    .into_iter()
+    .find(|key| ui.input_mut(|input| input.consume_key(Modifiers::NONE, *key)))?;
+    // egui derives directional focus from raw input before widgets consume it.
+    ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    Some(key)
+}
+
+pub(crate) fn list_focus(response: &Response, request: bool) -> bool {
+    if request || response.clicked_by(egui::PointerButton::Primary) {
+        response.request_focus();
+    }
+    if request || response.has_focus() {
+        response.ctx.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    vertical_arrows: true,
+                    horizontal_arrows: false,
+                    ..egui::EventFilter::default()
+                },
+            );
+        });
+        return true;
+    }
+    request
+}
+
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn reveal_list_index(
+    ui: &Ui,
+    scroll: ScrollArea,
+    id: impl egui::AsIdSalt,
+    index: usize,
+    row_height: f32,
+) -> ScrollArea {
+    let offset = index as f32 * (row_height + ui.spacing().item_spacing.y);
+    let previous =
+        egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new(id)))
+            .map_or(0.0, |state| state.clamped_offset().y);
+    scroll.vertical_scroll_offset(
+        previous
+            .min(offset)
+            .max(offset + row_height - ui.available_height().max(row_height)),
+    )
 }
 
 impl ListSelection {

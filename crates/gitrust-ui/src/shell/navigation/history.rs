@@ -235,31 +235,92 @@ impl NavigationUi {
                 ),
             );
         }
+        self.revision_list(ui, view, rows, writable, l, p)
+            .or(action)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn revision_list(
+        &mut self,
+        ui: &mut Ui,
+        view: &NavigationView,
+        rows: &[HistoryRow],
+        writable: bool,
+        l: Language,
+        p: Palette,
+    ) -> Option<Command> {
+        let mut action = None;
+        let mut target = None;
+        if !view.busy
+            && let Some((focus, key)) = self.list_focus.as_ref()
+            && let Some(pressed) = c::list_key(ui, *focus)
+            && let Some(old) = rows.iter().position(|row| row.revision.id == *key)
+        {
+            let index = c::keyboard_target(old, rows.len(), pressed);
+            let id = rows[index].revision.id.clone();
+            self.selected = Some(id.clone());
+            if pressed == egui::Key::Enter {
+                self.pane = Pane::Details;
+            }
+            action = Some(Command::Details(id, None));
+            target = Some(index);
+        }
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            ScrollArea::vertical()
+            let mut scroll = ScrollArea::vertical()
                 .id_salt("real-history-rows")
-                .auto_shrink([false; 2])
-                .show_rows(ui, HISTORY_ROW_HEIGHT, rows.len(), |ui, range| {
-                    for index in range {
-                        let entry = &rows[index];
-                        ui.push_id(&entry.revision.id, |ui| {
-                            let row = self.revision_row(ui, view, entry, index, l, p);
-                            if row.clicked() && !view.busy {
+                .auto_shrink([false; 2]);
+            if let Some(index) = target {
+                scroll = c::reveal_list_index(
+                    ui,
+                    scroll,
+                    "real-history-rows",
+                    index,
+                    HISTORY_ROW_HEIGHT,
+                );
+            }
+            scroll.show_rows(ui, HISTORY_ROW_HEIGHT, rows.len(), |ui, range| {
+                for index in range {
+                    let entry = &rows[index];
+                    ui.push_id(&entry.revision.id, |ui| {
+                        let previous = index.checked_sub(1).and_then(|previous| rows.get(previous));
+                        let row = self.revision_row(ui, view, entry, previous, l, p);
+                        if c::list_focus(&row, target == Some(index)) {
+                            self.list_focus = Some((row.id, entry.revision.id.clone()));
+                        }
+                        if row.clicked() && !view.busy {
+                            action = Some(Command::Details(entry.revision.id.clone(), None));
+                            self.pane = Pane::Details;
+                        }
+                        row.context_menu(|ui| {
+                            if ui
+                                .button(l.local("Copy commit SHA", "Copiar SHA do commit"))
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(entry.revision.id.clone());
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !view.busy,
+                                    Button::new(
+                                        l.local("Open commit details", "Abrir detalhes do commit"),
+                                    ),
+                                )
+                                .clicked()
+                            {
                                 action = Some(Command::Details(entry.revision.id.clone(), None));
                                 self.pane = Pane::Details;
+                                ui.close();
                             }
-                            row.context_menu(|ui| {
-                                if let Some(selected) =
-                                    revision_actions(ui, view, entry, writable, l)
-                                {
-                                    action = Some(selected);
-                                }
-                                self.commit_actions(ui, view, entry, writable, l);
-                            });
+                            if let Some(selected) = revision_actions(ui, view, entry, writable, l) {
+                                action = Some(selected);
+                            }
+                            self.commit_actions(ui, view, entry, writable, l);
                         });
-                    }
-                });
+                    });
+                }
+            });
         });
         action
     }
@@ -426,7 +487,7 @@ impl NavigationUi {
         ui: &mut Ui,
         view: &NavigationView,
         entry: &HistoryRow,
-        index: usize,
+        previous: Option<&HistoryRow>,
         l: Language,
         p: Palette,
     ) -> egui::Response {
@@ -467,11 +528,11 @@ impl NavigationUi {
             rect.bottom() - 0.5,
             Stroke::new(1.0, p.divider),
         );
-        let unfiltered = self.query.trim().is_empty();
+        let unfiltered = view.search_results.is_none();
         draw_graph(
             ui,
             egui::Rect::from_min_size(rect.min, vec2(self.graph_width, rect.height())),
-            (unfiltered && index > 0).then(|| &view.history[index - 1]),
+            previous.filter(|_| unfiltered),
             entry,
             unfiltered,
             p,

@@ -58,6 +58,7 @@ pub(super) struct ChangesUi {
     reveal_filter: bool,
     selected: HashSet<ChangeKey>,
     current: Option<ChangeKey>,
+    list_focus: Option<(Id, ChangeKey)>,
     diff_mode: DiffMode,
     diff: DiffView,
     partial: BTreeSet<PatchSelection>,
@@ -457,15 +458,76 @@ impl ChangesUi {
         dialog.inner.0
     }
 
-    fn ignore_menu(
+    fn file_menu(
+        &self,
         response: &egui::Response,
         row: &ChangedPath,
         l: Language,
     ) -> Option<ChangesCommand> {
         use gitrust_core::changes::{IgnoreEdit, IgnoreKind};
         let mut action = None;
-        if row.key.side == ChangeSide::Untracked {
-            response.context_menu(|ui| {
+        response.context_menu(|ui| {
+            let keys = if self.selected.contains(&row.key) {
+                self.rows
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|candidate| self.selected.contains(&candidate.key))
+                    .map(|candidate| candidate.key.clone())
+                    .collect::<Vec<_>>()
+            } else {
+                vec![row.key.clone()]
+            };
+            let staged = keys
+                .iter()
+                .filter(|key| key.side == ChangeSide::Staged)
+                .cloned()
+                .collect::<Vec<_>>();
+            let other = keys
+                .iter()
+                .filter(|key| key.side != ChangeSide::Staged)
+                .cloned()
+                .collect::<Vec<_>>();
+            let discard = keys
+                .into_iter()
+                .filter(|key| key.side != ChangeSide::Conflict)
+                .collect::<Vec<_>>();
+            for (label, keys, command) in [
+                (
+                    l.local("Stage selected", "Preparar seleção"),
+                    other,
+                    ChangesCommand::Stage as fn(Vec<ChangeKey>) -> ChangesCommand,
+                ),
+                (
+                    l.local("Unstage selected", "Retirar seleção"),
+                    staged,
+                    ChangesCommand::Unstage,
+                ),
+                (
+                    l.local("Review discard…", "Revisar descarte…"),
+                    discard,
+                    ChangesCommand::ReviewDiscard,
+                ),
+            ] {
+                if ui
+                    .add_enabled(!keys.is_empty(), egui::Button::new(label))
+                    .clicked()
+                {
+                    action = Some(command(keys));
+                    ui.close();
+                }
+            }
+            if row.key.side != ChangeSide::Staged
+                && row.status != 'D'
+                && ui
+                    .button(l.local("Open in editor", "Abrir no editor"))
+                    .clicked()
+            {
+                action = Some(ChangesCommand::OpenInEditor(row.key.path.clone()));
+                ui.close();
+            }
+            if row.key.side == ChangeSide::Untracked {
+                ui.separator();
                 for (kind, available, label) in [
                     (
                         IgnoreKind::File,
@@ -494,8 +556,8 @@ impl ChangesUi {
                         ui.close();
                     }
                 }
-            });
-        }
+            }
+        });
         action
     }
 
@@ -600,19 +662,57 @@ impl ChangesUi {
                 .color(p.muted),
             );
         }
-        ScrollArea::vertical()
-            .id_salt("changed-paths")
-            .auto_shrink([false, false])
-            .show_rows(ui, 24.0, self.filtered.len(), |ui, visible| {
-                for index in visible {
-                    let row = &view.rows[self.filtered[index]];
-                    ui.push_id(&row.key, |ui| {
-                        if let Some(command) = self.file_row(ui, row, l, p) {
-                            action = Some(command);
-                        }
-                    });
+        self.file_list(ui, view, l, p).or(action)
+    }
+
+    fn file_list(
+        &mut self,
+        ui: &mut Ui,
+        view: &ChangesView,
+        l: Language,
+        p: Palette,
+    ) -> Option<ChangesCommand> {
+        let mut action = None;
+        let mut target = None;
+        if ui.is_enabled()
+            && let Some((focus, key)) = self.list_focus.as_ref()
+            && let Some(pressed) = c::list_key(ui, *focus)
+            && let Some(old) = self
+                .filtered
+                .iter()
+                .position(|&index| view.rows[index].key == *key)
+        {
+            let index = c::keyboard_target(old, self.filtered.len(), pressed);
+            let key = view.rows[self.filtered[index]].key.clone();
+            if pressed == egui::Key::Space {
+                self.select_file(&key, egui::Modifiers::COMMAND);
+            } else {
+                self.select_file(&key, egui::Modifiers::NONE);
+                self.current = Some(key.clone());
+                self.partial.clear();
+                if pressed == egui::Key::Enter {
+                    self.pane = Pane::Diff;
                 }
-            });
+                action = Some(ChangesCommand::Preview(key));
+            }
+            target = Some(index);
+        }
+        let mut scroll = ScrollArea::vertical()
+            .id_salt("changed-paths")
+            .auto_shrink([false, false]);
+        if let Some(index) = target {
+            scroll = c::reveal_list_index(ui, scroll, "changed-paths", index, 24.0);
+        }
+        scroll.show_rows(ui, 24.0, self.filtered.len(), |ui, visible| {
+            for index in visible {
+                let row = &view.rows[self.filtered[index]];
+                ui.push_id(&row.key, |ui| {
+                    if let Some(command) = self.file_row(ui, row, target == Some(index), l, p) {
+                        action = Some(command);
+                    }
+                });
+            }
+        });
         action
     }
 
@@ -729,6 +829,7 @@ impl ChangesUi {
         &mut self,
         ui: &mut Ui,
         row: &ChangedPath,
+        focus: bool,
         l: Language,
         p: Palette,
     ) -> Option<ChangesCommand> {
@@ -773,7 +874,10 @@ impl ChangesUi {
                 } else {
                     caption
                 });
-            if let Some(action) = Self::ignore_menu(&response, row, l) {
+            if c::list_focus(&response, focus) {
+                self.list_focus = Some((response.id, row.key.clone()));
+            }
+            if let Some(action) = self.file_menu(&response, row, l) {
                 return Some(action);
             }
             if response.clicked() {

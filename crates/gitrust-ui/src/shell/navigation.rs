@@ -98,6 +98,7 @@ pub(super) struct NavigationUi {
     rows: Option<Arc<Vec<HistoryRow>>>,
     graph_width: f32,
     selected: Option<String>,
+    list_focus: Option<(Id, String)>,
     diff: DiffView,
     mode: DiffMode,
     anchor: Option<(u64, String, bool)>,

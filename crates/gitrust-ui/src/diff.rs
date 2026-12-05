@@ -641,6 +641,25 @@ impl DiffView {
                     if self.search.as_ref().is_some_and(|search| search.rows.binary_search(&index).is_ok()) {
                         row_ui.painter().rect_stroke(row, 0.0, egui::Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
                     }
+                    let left = row.left() + GUTTER;
+                    let text_rect = Rect::from_min_max(egui::pos2(left.min(row.right()), row.top()), row.max);
+                    let text_response = row_ui.interact(text_rect, row_ui.scope_id().with("diff-context"), Sense::click());
+                    text_response.context_menu(|ui| {
+                        if ui.button(l.local("Copy line", "Copiar linha")).clicked() {
+                            let text = cells.iter().filter(|cell| cell.tone != Tone::Missing)
+                                .map(|cell| cell.text).collect::<Vec<_>>().join("\n");
+                            ui.ctx().copy_text(text);
+                            ui.close();
+                        }
+                        if ui.button(l.text(Text::CopyFullDiff)).clicked() {
+                            ui.ctx().copy_text(copy_diff(source));
+                            ui.close();
+                        }
+                        if ui.button(l.local("Find in diff", "Buscar no diff")).clicked() {
+                            self.search.get_or_insert_with(DiffSearch::default).focus = true;
+                            ui.close();
+                        }
+                    });
                     if let Some(selection) = selection.as_deref_mut()
                         && let Diff::Real(preview) = source
                     {
@@ -1575,5 +1594,71 @@ mod patch_selection_tests {
             selected,
             BTreeSet::from([header(0), line(0, 0), line(0, 2)])
         );
+    }
+}
+
+#[cfg(test)]
+mod context_menu_tests {
+    use super::*;
+
+    fn text_position(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(value) if value.galley.job.text.contains(text) => {
+                Some(value.pos + vec2(4.0, 5.0))
+            }
+            egui::Shape::Vec(items) => items.iter().find_map(|item| text_position(item, text)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn diff_line_context_menu_shows_copy_and_find() {
+        let ctx = egui::Context::default();
+        let mut view = DiffView::default();
+        let mut mode = DiffMode::Unified;
+        let mut render = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 400.0))),
+                    ..egui::RawInput::default()
+                },
+                |ui| {
+                    view.show(
+                        ui,
+                        Id::unique("test-diff-menu"),
+                        Diff::Stress(32),
+                        &mut mode,
+                        Language::English,
+                        Palette::for_theme(egui::Theme::Dark),
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let _ = render(Vec::new());
+        let pos = render(Vec::new())
+            .iter()
+            .find_map(|shape| text_position(&shape.shape, "cache.lookup"))
+            .expect("visible diff text");
+        let _ = render(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = render(vec![egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Secondary,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        let shapes = render(Vec::new());
+        for name in ["Copy line", Language::English.text(Text::CopyFullDiff)] {
+            assert!(
+                shapes
+                    .iter()
+                    .any(|shape| text_position(&shape.shape, name).is_some()),
+                "{name}"
+            );
+        }
     }
 }

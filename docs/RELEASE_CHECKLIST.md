@@ -40,6 +40,7 @@
   - [x] `P1-10` through `P1-12`: Reviewed partial worktree discard, synchronized selection, commit composer controls, and repository-wide History search. *(T3.5 disposable Git, coordinator, and headless UI tests)*
   - [x] `P0-10`: Persistent local and global Git identity and a safe default branch for new repositories. *(T4.1 isolated configuration and Git tests)*
   - [x] `P0-11`: Tabbed Settings, native external editor and terminal selection, and clean-workspace controls driven by the resolved applications. *(T4.2)*
+  - [x] `P0-12`: Context actions in Changes, History, Diff and the repository list, with keyboard navigation in the real file and commit lists. *(T4.3)*
   - [ ] `P1-13`..`P1-20`: GitHub `/user/orgs`, Branch PR tab + CI badge, safe URLs, actionable remote error recovery + `safe.directory`, Toasts + single-instance Focus + per-file Reveal, Window/Sidebar/DiffMode persistence + repo grouping, Accessibility (`Reduce motion`, `Underline links`, `--diagnostics` gate, i18n parity), Remaining perf optimizations (`PERF-04`, `PERF-07`..`PERF-10`), Sanitized panic hook + rotating log (`<= 2 MiB`), Opt-in auto-fetch (default OFF).
   - [ ] `P1-21`: Automated test coverage gaps closed across all 6 crates.
   - [x] `P1-22`: Safe detection & read-only status reporting for **Git LFS** and **Submodules** (preventing corruption; full support scheduled for `v1.1`). *(Wave 1: `498f55a`)*

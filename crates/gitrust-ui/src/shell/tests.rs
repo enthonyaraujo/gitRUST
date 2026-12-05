@@ -2605,3 +2605,156 @@ fn blocked_branch_switch_prompts_with_the_same_reviewed_destination() {
             && matches!(&intent.command, NavigationCommand::StashAndSwitch(tip) if tip == &branch)
     ));
 }
+
+#[test]
+fn history_keyboard_moves_between_real_commit_rows() {
+    use gitrust_core::navigation::NavigationCommand;
+    let ctx = Context::default();
+    let first = "2".repeat(40);
+    let last = "5".repeat(40);
+    let mut shell = setup_history_menu_fixture(&ctx, &first);
+    let managed = shell.managed.as_mut().expect("managed");
+    let history = &mut managed
+        .view
+        .navigation
+        .as_mut()
+        .expect("navigation")
+        .history;
+    let mut second = history[0].clone();
+    second.revision.id.clone_from(&last);
+    second.revision.subject = "Older commit".into();
+    std::sync::Arc::make_mut(history).push(second);
+    let row = history_widget(&ctx, &mut shell, 0.1, "Merge · Join topic");
+    history_click(&ctx, &mut shell, row, egui::PointerButton::Primary, 0.2);
+    let _ = shell.take_repository_action();
+    for (input_key, expected, time) in [
+        (Key::End, &last, 0.3),
+        (Key::ArrowUp, &first, 0.4),
+        (Key::ArrowDown, &last, 0.5),
+        (Key::Home, &first, 0.6),
+        (Key::Space, &first, 0.7),
+        (Key::Enter, &first, 0.8),
+    ] {
+        let _ = render(
+            &ctx,
+            &mut shell,
+            RawInput {
+                events: vec![key(input_key, Modifiers::NONE)],
+                ..input(time)
+            },
+        );
+        let actual = shell.take_repository_action();
+        let actual = match actual {
+            Some(RepositoryAction::Navigate(intent)) => Some(intent.command),
+            _ => None,
+        };
+        assert!(
+            matches!(
+                actual, Some(NavigationCommand::Details(ref id, None)) if id == expected
+            ),
+            "{input_key:?} got {actual:?} focus {:?}",
+            ctx.memory(egui::Memory::focused)
+        );
+    }
+}
+
+#[test]
+fn changes_context_menu_and_keyboard_operate_on_real_files() {
+    use gitrust_core::changes::{ChangeKey, ChangeSide, ChangedPath, ChangesCommand, ChangesView};
+    use gitrust_core::workspaces::{
+        Activity, ChangeCounts, Checkout, RepositorySafety, RepositoryView, Workspace,
+    };
+    let ctx = Context::default();
+    let mut shell = Desktop::new(&ctx, UiOptions::default());
+    shell.enable_repository_management();
+    let rows = ["alpha", "beta"]
+        .map(|path| ChangedPath {
+            key: ChangeKey {
+                path: path.into(),
+                side: ChangeSide::Unstaged,
+            },
+            status: 'M',
+            from: None,
+            mode_changed: false,
+            conflict: None,
+        })
+        .into();
+    shell.set_repository_view(RepositoryView {
+        activity: Activity::Idle,
+        git_available: true,
+        active: Some(Workspace {
+            path: "/fixture".into(),
+            checkout: Checkout::Branch("main".into()),
+            has_remote: false,
+            changes: Some(ChangeCounts {
+                unstaged: 2,
+                ..ChangeCounts::default()
+            }),
+            safety: RepositorySafety::default(),
+        }),
+        changes: Some(ChangesView {
+            rows,
+            ..ChangesView::default()
+        }),
+        ..RepositoryView::default()
+    });
+    let alpha = history_widget(&ctx, &mut shell, 0.1, "Unstaged · alpha");
+    let _ = shell.take_repository_action();
+    history_click(&ctx, &mut shell, alpha, egui::PointerButton::Secondary, 0.2);
+    let _ = history_widget(&ctx, &mut shell, 0.3, "Stage selected");
+    let _ = render(
+        &ctx,
+        &mut shell,
+        RawInput {
+            events: vec![key(Key::Escape, Modifiers::NONE)],
+            ..input(0.4)
+        },
+    );
+    history_click(&ctx, &mut shell, alpha, egui::PointerButton::Primary, 0.5);
+    let _ = shell.take_repository_action();
+    for (input_key, expected, time) in [
+        (Key::End, "beta", 0.6),
+        (Key::ArrowUp, "alpha", 0.7),
+        (Key::ArrowDown, "beta", 0.8),
+        (Key::Home, "alpha", 0.9),
+        (Key::Enter, "alpha", 1.0),
+    ] {
+        let _ = render(
+            &ctx,
+            &mut shell,
+            RawInput {
+                events: vec![key(input_key, Modifiers::NONE)],
+                ..input(time)
+            },
+        );
+        assert!(
+            matches!(
+                shell.take_repository_action(),
+                Some(RepositoryAction::Changes(intent))
+                    if matches!(intent.command, ChangesCommand::Preview(ref k) if k.path == std::path::Path::new(expected))
+            ),
+            "{input_key:?}"
+        );
+    }
+}
+
+#[test]
+fn recent_repository_context_menu_exposes_folder_actions() {
+    use gitrust_core::workspaces::{Activity, RecentRepositories, RepositoryView};
+    let ctx = Context::default();
+    let mut shell = Desktop::new(&ctx, UiOptions::default());
+    shell.enable_repository_management();
+    shell.set_repository_view(RepositoryView {
+        activity: Activity::Idle,
+        git_available: true,
+        recent: RecentRepositories {
+            paths: vec!["/fixture/sample".into()],
+            last: None,
+        },
+        ..RepositoryView::default()
+    });
+    let _ = render(&ctx, &mut shell, input(0.0));
+    let row = history_widget(&ctx, &mut shell, 0.1, "sample");
+    history_click(&ctx, &mut shell, row, egui::PointerButton::Secondary, 0.2);
+    let _ = history_widget(&ctx, &mut shell, 0.3, "Copy path");
+}
