@@ -167,6 +167,8 @@ pub(super) struct ManagerUi {
     form: Option<Form>,
     forget: Option<PathBuf>,
     action: Option<RepositoryAction>,
+    ssh_passphrase: gitrust_core::secrets::SecretString,
+    ssh_prompt_id: Option<u64>,
 }
 
 impl ManagerUi {
@@ -1035,8 +1037,78 @@ impl ManagerUi {
         ) && ui.button(l.text(Text::Cancel)).clicked()
     }
 
+    fn ssh_prompt_dialog(&mut self, ui: &Ui, p: Palette, l: Language) -> bool {
+        use gitrust_core::remotes::SshPromptKind;
+
+        let prompt_id = self.view.ssh_prompt.as_ref().map(|prompt| prompt.id);
+        if self.ssh_prompt_id != prompt_id {
+            self.ssh_passphrase = gitrust_core::secrets::SecretString::default();
+            self.ssh_prompt_id = prompt_id;
+        }
+        let Some(prompt) = self.view.ssh_prompt.as_ref() else {
+            return false;
+        };
+        let passphrase = matches!(prompt.kind, SshPromptKind::Passphrase);
+        let title = if passphrase {
+            l.local("Unlock SSH key", "Desbloquear chave SSH")
+        } else {
+            l.local("Verify SSH host key", "Verificar chave do servidor SSH")
+        };
+        let dialog = c::modal(ui, "ssh-approval", p, title, |ui| {
+            ui.label(&prompt.host);
+            match &prompt.kind {
+                SshPromptKind::HostKey { fingerprint } => {
+                    ui.monospace(fingerprint);
+                    ui.label(l.local(
+                        "Verify this fingerprint through a trusted source before saving it to known_hosts.",
+                        "Confira esta impressão digital em uma fonte confiável antes de salvá-la em known_hosts.",
+                    ));
+                }
+                SshPromptKind::Passphrase => {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut *self.ssh_passphrase)
+                            .password(true)
+                            .hint_text(l.local("SSH key passphrase", "Frase secreta da chave SSH")),
+                    );
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                let cancel = ui.button(l.text(Text::Cancel));
+                if ui.memory(|memory| memory.focused().is_none()) {
+                    cancel.request_focus();
+                }
+                if cancel.clicked() {
+                    return Some(false);
+                }
+                let label = if passphrase {
+                    l.local("Unlock", "Desbloquear")
+                } else {
+                    l.local("Trust and continue", "Confiar e continuar")
+                };
+                ui.add_enabled(
+                    !passphrase || !self.ssh_passphrase.is_empty(),
+                    Button::new(label),
+                )
+                .clicked()
+                .then_some(true)
+            })
+            .inner
+        });
+        if let Some(accepted) = dialog
+            .inner
+            .or_else(|| dialog.should_close().then_some(false))
+        {
+            let secret = std::mem::take(&mut self.ssh_passphrase);
+            self.send(RepositoryAction::AnswerSsh(
+                prompt.id,
+                accepted.then_some(secret),
+            ));
+        }
+        true
+    }
+
     pub(super) fn dialogs(&mut self, ui: &Ui, p: Palette, l: Language) {
-        if self.forget_dialog(ui, p, l) {
+        if self.ssh_prompt_dialog(ui, p, l) || self.forget_dialog(ui, p, l) {
             return;
         }
         if let Some(candidate) = self.view.candidate.clone() {

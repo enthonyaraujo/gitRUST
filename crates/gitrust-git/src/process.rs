@@ -43,7 +43,10 @@ impl Control<'_> {
     }
 }
 
+#[cfg(not(windows))]
 pub(crate) const NULL_PATH: &str = "/dev/null";
+#[cfg(windows)]
+pub(crate) const NULL_PATH: &str = "NUL";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SigningEnv {
@@ -125,6 +128,7 @@ fn command(
         for (key, value) in &network.env {
             cmd.env(key, value);
         }
+        network.set_local_secrets(&mut cmd);
         if let Some(header) = &network.http_auth {
             cmd.env("GITRUST_HTTP_AUTH", header.as_str());
         }

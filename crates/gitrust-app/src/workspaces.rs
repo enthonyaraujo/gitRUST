@@ -13,7 +13,11 @@ use std::{
     collections::{BTreeMap, VecDeque},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -117,6 +121,7 @@ pub(crate) enum WorkerEvent {
     Folder(std::io::Result<Option<PathBuf>>, bool),
     Reveal(std::io::Result<()>),
     Progress(u64, TransferProgress),
+    SshPrompt(u64, gitrust_core::remotes::SshPrompt, SshAnswer),
 }
 
 enum Operation {
@@ -244,6 +249,8 @@ impl Debounce {
     }
 }
 
+type SshAnswer = mpsc::SyncSender<Option<gitrust_core::secrets::SecretString>>;
+
 struct Coordinator {
     engine: Option<GitEngine>,
     store: Option<Store>,
@@ -263,6 +270,8 @@ struct Coordinator {
     watch_events: Sender<(u64, bool)>,
     debounce: Debounce,
     operation_epoch: u64,
+    ssh_answer: Option<SshAnswer>,
+    ssh_sequence: Arc<AtomicU64>,
     dialog: Option<(Sender<()>, JoinHandle<()>)>,
     reveal_worker: Option<RevealWorker>,
     mailbox: Arc<Mutex<ViewUpdate>>,
@@ -297,6 +306,8 @@ impl Coordinator {
             watch_events,
             debounce: Debounce::default(),
             operation_epoch: 0,
+            ssh_answer: None,
+            ssh_sequence: Arc::new(AtomicU64::new(0)),
             dialog: None,
             reveal_worker: None,
             mailbox,
@@ -420,6 +431,7 @@ impl Coordinator {
     }
 
     fn invalidate(&mut self) {
+        self.clear_ssh_prompt();
         self.operation_epoch = self.operation_epoch.wrapping_add(1);
         if let Some(pending) = self.pending.take() {
             pending.task.cancel();
@@ -509,12 +521,14 @@ impl Coordinator {
         ) && !matches!(
             action,
             RepositoryAction::Cancel
+                | RepositoryAction::AnswerSsh(..)
                 | RepositoryAction::SavePreferences(_)
                 | RepositoryAction::DismissWelcome
         ) {
             return;
         }
         match action {
+            RepositoryAction::AnswerSsh(id, answer) => self.answer_ssh(id, answer),
             RepositoryAction::GitIdentity(scope, edit) => self.edit_identity(scope, edit),
             RepositoryAction::SaveIntegrations(preferences) => self.save_integrations(preferences),
             RepositoryAction::DismissWelcome => {
@@ -574,6 +588,7 @@ impl Coordinator {
             } => self.clone(&destination, &url, auth),
             RepositoryAction::Cancel => {
                 self.cancel_github();
+                self.clear_ssh_prompt();
                 if let Some(job) = &self.pending {
                     job.task.cancel();
                     self.view.activity = Activity::Cancelling;
@@ -779,8 +794,56 @@ impl Coordinator {
         }
     }
 
-    fn clone(&mut self, destination: &Path, url: &str, auth: gitrust_core::remotes::Auth) {
+    fn clear_ssh_prompt(&mut self) {
+        self.ssh_answer = None;
+        self.view.ssh_prompt = None;
+    }
+
+    fn answer_ssh(&mut self, id: u64, answer: Option<gitrust_core::secrets::SecretString>) {
+        if self
+            .view
+            .ssh_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.id == id)
+        {
+            if let Some(send) = self.ssh_answer.take() {
+                let _ = send.try_send(answer);
+            }
+            self.clear_ssh_prompt();
+        }
+    }
+
+    fn ssh_interaction(&self) -> gitrust_core::remotes::SshInteraction {
+        let epoch = self.operation_epoch.wrapping_add(1);
+        let events = self.events.clone();
+        let sequence = self.ssh_sequence.clone();
+        gitrust_core::remotes::SshInteraction::new(move |host, kind, stopped| {
+            let id = sequence.fetch_add(1, Ordering::Relaxed);
+            let (send, receive) = mpsc::sync_channel(1);
+            events
+                .try_send(WorkerEvent::SshPrompt(
+                    epoch,
+                    gitrust_core::remotes::SshPrompt { id, host, kind },
+                    send,
+                ))
+                .ok()?;
+            let deadline = Instant::now() + Duration::from_secs(110);
+            while !stopped.load(Ordering::Acquire) && Instant::now() < deadline {
+                match receive.recv_timeout(Duration::from_millis(40)) {
+                    Ok(answer) => return answer,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                }
+            }
+            None
+        })
+    }
+
+    fn clone(&mut self, destination: &Path, url: &str, mut auth: gitrust_core::remotes::Auth) {
         let request = gitrust_git::RemoteEndpoint::new(url).and_then(|source| {
+            if source.is_ssh() {
+                auth.ssh_interaction = Some(self.ssh_interaction());
+            }
             let path = std::path::absolute(destination).map_err(GitError::Io)?;
             CloneRepository::remote(path, source, auth, std::env::current_exe().ok())
         });
@@ -821,6 +884,15 @@ impl Coordinator {
 
     fn on_reply(&mut self, event: WorkerEvent) -> Option<PathBuf> {
         match event {
+            WorkerEvent::SshPrompt(epoch, prompt, answer) => {
+                if epoch == self.operation_epoch
+                    && self.pending.is_some()
+                    && self.view.activity != Activity::Cancelling
+                {
+                    self.ssh_answer = Some(answer);
+                    self.view.ssh_prompt = Some(prompt);
+                }
+            }
             WorkerEvent::GithubCode(code) => self.github_code(code),
             WorkerEvent::GithubBrowser(state, url) => self.github_browser(state, url),
             WorkerEvent::Github(result) => self.complete_github(*result),
@@ -860,6 +932,7 @@ impl Coordinator {
         let Some(pending) = self.pending.take() else {
             return;
         };
+        self.clear_ssh_prompt();
         self.view.progress = None;
         self.view.destination = None;
         if matches!(

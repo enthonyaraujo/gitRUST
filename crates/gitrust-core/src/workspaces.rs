@@ -363,6 +363,8 @@ pub struct RepositoryView {
     pub watching: bool,
     /// Transfer status of the current clone.
     pub progress: Option<TransferProgress>,
+    /// Active OpenSSH host or private key prompt.
+    pub ssh_prompt: Option<crate::remotes::SshPrompt>,
 }
 
 /// Per-user external tool overrides. An unset path selects automatic discovery.
@@ -408,6 +410,8 @@ pub enum DesktopTool {
 /// Intent sent by the native view to the worker coordinator.
 #[derive(Clone)]
 pub enum RepositoryAction {
+    /// Respond once to the active SSH prompt. An absent answer declines the request.
+    AnswerSsh(u64, Option<crate::secrets::SecretString>),
     /// Dispatch an explicit GitHub action.
     Github(crate::github::Action),
     /// Continue with local Git and remember the first-run choice.
@@ -467,6 +471,7 @@ pub enum RepositoryAction {
 impl std::fmt::Debug for RepositoryAction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let action = match self {
+            Self::AnswerSsh(..) => "AnswerSsh",
             Self::Github(_) => "Github",
             Self::DismissWelcome => "DismissWelcome",
             Self::Browse => "Browse",

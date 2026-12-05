@@ -17,7 +17,10 @@ def ssh_server(root):
     assert sshd and keygen
     for filename in ("host", "identity", "wrong"):
         sp.run([keygen, "-q", "-t", "ed25519", "-N", "", "-f", root / filename], check=True)
-    (root / "authorized_keys").write_bytes((root / "identity.pub").read_bytes())
+    sp.run([keygen, "-q", "-t", "ed25519", "-N", "fixture-passphrase", "-f", root / "encrypted"], check=True)
+    (root / "authorized_keys").write_bytes(
+        (root / "identity.pub").read_bytes() + (root / "encrypted.pub").read_bytes()
+    )
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]

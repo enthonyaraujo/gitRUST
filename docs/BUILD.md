@@ -180,7 +180,9 @@ cargo test --locked -p gitrust-git --test inspection remotes:: -- --nocapture
 cargo test --locked -p gitrust-app --test remote_ssh -- --nocapture
 ```
 
-Fixtures report missing prerequisites on standard error. To validate the Git 2.45.0 floor, prepend an installed Git 2.45.0 with its matching transport helpers to the test command's `PATH`. The OpenSSH and Secret Service integration paths are Linux-first. Stage 08 covers platform trust stores, helper discovery, the SSH client path and native GUI validation on Windows and macOS.
+Fixtures report missing prerequisites on standard error. To validate the Git 2.45.0 floor, prepend an installed Git 2.45.0 with its matching transport helpers to the test command's `PATH`. For HTTPS, system helper selection discovers Linux libsecret, macOS osxkeychain, or Git Credential Manager in a system Git for Windows installation. The Git memory cache is available where the native `credential-cache` helper is installed. The application does not load repository-selected helpers.
+
+SSH uses OpenSSH installed in a trusted system location. Choose a key file or use an SSH agent. Compare a first connection's SHA-256 fingerprint with a trusted source before approving it. OpenSSH writes the approved key to its default `known_hosts` or the file selected in the authentication dialog. Changed keys stop the operation. A protected explicit identity can request its passphrase through a masked dialog for the current transfer. The Linux loopback fixture exercises first-use approval, rejection, key changes, and encrypted identities. Native Windows and macOS validation is tracked in the release checklist.
 
 ## Stage 07 GitHub fixtures
 

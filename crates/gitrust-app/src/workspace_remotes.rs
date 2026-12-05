@@ -86,7 +86,7 @@ impl Coordinator {
         self.view.remotes = Some(view);
     }
 
-    pub(super) fn on_remote(&mut self, intent: RemoteIntent) {
+    pub(super) fn on_remote(&mut self, mut intent: RemoteIntent) {
         if self.pending.is_some()
             || self.view.activity != Activity::Idle
             || self
@@ -156,6 +156,9 @@ impl Coordinator {
                 view.notice = Some(RemoteNotice::Authentication);
             }
             return;
+        }
+        if let Some(auth) = intent.action.auth_mut() {
+            auth.ssh_interaction = Some(self.ssh_interaction());
         }
         let (send, receive) = mpsc::sync_channel(2);
         let request = RemoteRequest {

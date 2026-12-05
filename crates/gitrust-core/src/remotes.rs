@@ -1,7 +1,11 @@
 //! Transport choices and remote workspace state.
 #![allow(missing_docs)]
 
-use std::{fmt, path::PathBuf, sync::Arc};
+use std::{
+    fmt,
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 use crate::secrets::SecretString;
 
@@ -29,12 +33,54 @@ impl fmt::Debug for Credential {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SshPromptKind {
+    HostKey { fingerprint: String },
+    Passphrase,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SshPrompt {
+    pub id: u64,
+    pub host: String,
+    pub kind: SshPromptKind,
+}
+
+type AskSsh = dyn Fn(String, SshPromptKind, &AtomicBool) -> Option<SecretString> + Send + Sync;
+
+#[derive(Clone)]
+pub struct SshInteraction(Arc<AskSsh>);
+
+impl SshInteraction {
+    pub fn new(
+        ask: impl Fn(String, SshPromptKind, &AtomicBool) -> Option<SecretString> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(ask))
+    }
+
+    pub fn ask(
+        &self,
+        host: String,
+        kind: SshPromptKind,
+        stopped: &AtomicBool,
+    ) -> Option<SecretString> {
+        (self.0)(host, kind, stopped)
+    }
+}
+
+impl fmt::Debug for SshInteraction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SshInteraction(<private>)")
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Auth {
     pub credential: Credential,
     pub ca: Option<PathBuf>,
     pub known_hosts: Option<PathBuf>,
     pub identity: Option<PathBuf>,
+    pub ssh_interaction: Option<SshInteraction>,
     /// Explicit approval to push oversized Git blobs.
     pub allow_large_objects: bool,
 }
@@ -172,6 +218,23 @@ pub enum RemoteAction {
     SkipRebase,
     AbortRebase,
     AbortRebaseConfirmed,
+}
+
+impl RemoteAction {
+    pub fn auth_mut(&mut self) -> Option<&mut Auth> {
+        match self {
+            Self::Fetch(_, auth)
+            | Self::FetchTags(_, auth)
+            | Self::PushTags(_, auth)
+            | Self::Pull(_, _, auth)
+            | Self::DeleteRemoteBranch { auth, .. }
+            | Self::Push { auth, .. }
+            | Self::ForcePushWithLease { auth, .. }
+            | Self::Publish { auth, .. }
+            | Self::CheckoutReview { auth, .. } => Some(auth),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Debug for RemoteAction {

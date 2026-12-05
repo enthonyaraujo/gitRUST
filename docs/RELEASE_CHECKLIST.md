@@ -26,6 +26,7 @@
   - [ ] `P0-14`: Secretless **GitHub App Device Flow** (primary) + **PAT** (advanced), native OS vaults (Linux/Windows/macOS), clear local-disconnect vs. expiration vs. guided remote revocation (`SEC-05`), and real disposable-account E2E verification.
   - T5.1 implements primary Device Flow, advanced PAT and native vault adapters. The release gate still requires a live disposable GitHub account and native Windows/macOS vault sessions. See [GitHub App sign-in](GITHUB_APP_SETUP.md).
   - [ ] `P0-15`: Cross-platform HTTPS credential helper & OpenSSH discovery, interactive SSH TOFU host-key confirmation (`known_hosts`), controlled passphrase handling.
+  - T5.2 adds platform helper discovery and bounded native OpenSSH prompts. Linux loopback covers trust, rejection, changed keys and encrypted identities. Verify native Windows and macOS transport and helpers before release.
   - [ ] `P0-16`: Cross-platform portability fixes (`NUL`, portable `core.editor`, cross-OS remote/rebase tests) and automatic 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) green.
   - [x] `P0-17`: Critical performance fixes (`PERF-01`, `PERF-02`, `PERF-03`, `PERF-05`, `PERF-06`, `PERF-11`) and Linux release executable `<= 30 MB`. *(Waves 1–2)*
   - [ ] `P0-18`: Linux Tier 1 branding, packaging (`.desktop`, AppStream, icons, `.deb`, `.rpm`, AppImage/Flatpak), `release.yml` (SHA-256 + SBOM + full license notices).

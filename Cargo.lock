@@ -1402,6 +1402,7 @@ name = "gitrust-git"
 version = "0.1.0-alpha.0"
 dependencies = [
  "crossbeam-channel",
+ "getrandom 0.4.3",
  "gitrust-core",
  "image",
  "process-wrap",

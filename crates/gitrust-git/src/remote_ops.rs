@@ -938,6 +938,7 @@ impl Runner<'_> {
                 Auth {
                     known_hosts: auth.known_hosts.clone(),
                     identity: auth.identity.clone(),
+                    ssh_interaction: auth.ssh_interaction.clone(),
                     ..Auth::default()
                 }
             } else {

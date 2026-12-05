@@ -8,7 +8,7 @@ use std::{
 use gitrust_core::remotes::{Auth, Credential, RemoteNotice};
 use url::Url;
 
-use crate::GitError;
+use crate::{GitError, ssh_prompt};
 
 /// A credential-free Git endpoint with a supported transport.
 #[derive(Clone, Eq, PartialEq)]
@@ -156,8 +156,9 @@ pub(crate) struct Network {
     pub(crate) env: Vec<(&'static str, OsString)>,
     pub(crate) options: Vec<OsString>,
     pub(crate) http_auth: Option<zeroize::Zeroizing<String>>,
-    #[cfg(unix)]
     ssh_launcher: Option<tempfile::TempDir>,
+    ssh_prompt: Option<ssh_prompt::Broker>,
+    ssh_nonce: Option<zeroize::Zeroizing<String>>,
 }
 
 impl Network {
@@ -173,8 +174,9 @@ impl Network {
             env: Vec::new(),
             options: Vec::new(),
             http_auth: None,
-            #[cfg(unix)]
             ssh_launcher: None,
+            ssh_prompt: None,
+            ssh_nonce: None,
         };
         network.option(format!("protocol.{protocol}.allow=always"));
         for setting in [
@@ -210,24 +212,7 @@ impl Network {
         match &auth.credential {
             Credential::Anonymous => {}
             Credential::MemoryCache | Credential::SecretService => {
-                let helper = if matches!(auth.credential, Credential::MemoryCache) {
-                    "cache"
-                } else {
-                    "libsecret"
-                };
-                let path =
-                    helper_path(helper).ok_or(GitError::Remote(RemoteNotice::Authentication))?;
-                self.option(format!("credential.helper={path}"));
-                if let Some(home) =
-                    std::env::var_os("HOME").filter(|home| Path::new(home).is_absolute())
-                {
-                    self.env.push(("HOME", home));
-                }
-                if helper == "libsecret"
-                    && let Some(bus) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
-                {
-                    self.env.push(("DBUS_SESSION_BUS_ADDRESS", bus));
-                }
+                self.credential_helper(matches!(auth.credential, Credential::MemoryCache))?;
             }
             Credential::LinkedAccount => {
                 return Err(GitError::Remote(RemoteNotice::Authentication));
@@ -285,6 +270,48 @@ impl Network {
         Ok(())
     }
 
+    fn credential_helper(&mut self, memory: bool) -> Result<(), GitError> {
+        let (name, executable) =
+            credential_helper(memory).ok_or(GitError::Remote(RemoteNotice::Authentication))?;
+        // Git dispatches this constant subcommand using its executable directory and a
+        // PATH containing only verified system locations. Repository config cannot select it.
+        self.option(format!("credential.helper={name}"));
+        if let Some(directory) = executable.parent() {
+            self.env.push(("PATH", directory.as_os_str().to_owned()));
+        }
+        #[cfg(windows)]
+        self.env.extend([
+            ("NoDefaultCurrentDirectoryInExePath", "1".into()),
+            ("GCM_INTERACTIVE", "Never".into()),
+            ("GCM_CREDENTIAL_STORE", "wincredman".into()),
+        ]);
+        for key in [
+            "HOME",
+            "USERPROFILE",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "XDG_RUNTIME_DIR",
+        ] {
+            if let Some(value) =
+                std::env::var_os(key).filter(|value| Path::new(value).is_absolute())
+            {
+                self.env.push((key, value));
+            }
+        }
+        if name == "libsecret"
+            && let Some(bus) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+        {
+            self.env.push(("DBUS_SESSION_BUS_ADDRESS", bus));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_local_secrets(&self, command: &mut Command) {
+        if let Some(nonce) = &self.ssh_nonce {
+            command.env(ssh_prompt::NONCE, nonce.as_str());
+        }
+    }
+
     fn ssh(
         &mut self,
         endpoint: &RemoteEndpoint,
@@ -299,14 +326,14 @@ impl Network {
         let bridge = regular(bridge.ok_or(GitError::UnsupportedRepositoryFeature(
             "native SSH bridge unavailable",
         ))?)?;
-        if !system_executable(Path::new("/usr/bin/ssh")) {
+        if openssh().is_none() {
             return Err(GitError::UnsupportedRepositoryFeature(
                 "OpenSSH unavailable",
             ));
         }
         let launcher = self.ssh_launcher(&bridge)?;
         self.env.extend([
-            ("GIT_SSH", launcher.into_os_string()),
+            ("GIT_SSH", launcher.as_os_str().to_owned()),
             ("GIT_SSH_VARIANT", "ssh".into()),
             ("GITRUST_SSH_ENDPOINT", endpoint.as_str().into()),
         ]);
@@ -321,44 +348,118 @@ impl Network {
         if let Some(socket) = agent_socket() {
             self.env.push(("SSH_AUTH_SOCK", socket));
         }
+        if let (Some(target), Some(interaction)) = (&endpoint.ssh, &auth.ssh_interaction) {
+            let host = target.port.map_or_else(
+                || target.host.clone(),
+                |port| format!("{} (port {port})", target.host),
+            );
+            let (broker, port, nonce) =
+                ssh_prompt::Broker::start(host, interaction.clone(), auth.identity.is_some())
+                    .map_err(GitError::io)?;
+            let askpass = launcher.with_file_name(SSH_ASKPASS);
+            link_launcher(&bridge, &askpass)?;
+            self.env.extend([
+                ("GITRUST_SSH_ASKPASS", askpass.into_os_string()),
+                (ssh_prompt::PORT, port.to_string().into()),
+            ]);
+            self.ssh_prompt = Some(broker);
+            self.ssh_nonce = Some(nonce);
+        }
         Ok(())
     }
 
-    #[cfg(unix)]
     fn ssh_launcher(&mut self, bridge: &Path) -> Result<PathBuf, GitError> {
-        use std::os::unix::fs::PermissionsExt as _;
-        let directory = tempfile::Builder::new()
-            .prefix("gitrust-ssh-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .map_err(GitError::io)?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("gitrust-ssh-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let directory = builder.tempdir().map_err(GitError::io)?;
         let launcher = directory.path().join(SSH_LAUNCHER);
-        std::os::unix::fs::symlink(bridge, &launcher).map_err(GitError::io)?;
+        link_launcher(bridge, &launcher)?;
         self.ssh_launcher = Some(directory);
         Ok(launcher)
     }
+}
 
+fn link_launcher(bridge: &Path, launcher: &Path) -> Result<(), GitError> {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(bridge, launcher).map_err(GitError::io);
     #[cfg(not(unix))]
-    fn ssh_launcher(&mut self, _bridge: &Path) -> Result<PathBuf, GitError> {
-        Err(GitError::UnsupportedRepositoryFeature(
-            "native SSH launcher unavailable",
-        ))
+    fs::copy(bridge, launcher).map(|_| ()).map_err(GitError::io)
+}
+
+#[cfg(windows)]
+fn windows_system_tools(variable: &str, path: &str) -> Option<PathBuf> {
+    let root = PathBuf::from(std::env::var_os(variable)?);
+    if !root.is_absolute() {
+        return None;
+    }
+    let root = fs::canonicalize(root).ok()?;
+    let executable = fs::canonicalize(root.join(path)).ok()?;
+    (executable.starts_with(root) && executable.is_file()).then_some(executable)
+}
+
+fn openssh() -> Option<PathBuf> {
+    #[cfg(windows)]
+    return windows_system_tools("SystemRoot", "System32/OpenSSH/ssh.exe")
+        .or_else(|| windows_system_tools("ProgramFiles", "Git/usr/bin/ssh.exe"));
+    #[cfg(not(windows))]
+    {
+        let path = PathBuf::from("/usr/bin/ssh");
+        system_executable(&path).then_some(path)
     }
 }
 
-fn helper_path(name: &str) -> Option<String> {
-    ["/usr/libexec/git-core", "/usr/lib/git-core", "/usr/bin"]
+fn credential_helper(memory: bool) -> Option<(&'static str, PathBuf)> {
+    #[cfg(windows)]
+    {
+        if memory {
+            return None;
+        }
+        ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+            .into_iter()
+            .find_map(|root| {
+                windows_system_tools(root, "Git/mingw64/bin/git-credential-manager.exe").or_else(
+                    || windows_system_tools(root, "Git/mingw32/bin/git-credential-manager.exe"),
+                )
+            })
+            .map(|path| ("manager", path))
+    }
+    #[cfg(not(windows))]
+    {
+        let name = if memory {
+            "cache"
+        } else if cfg!(target_os = "macos") {
+            "osxkeychain"
+        } else {
+            "libsecret"
+        };
+        [
+            "/usr/libexec/git-core",
+            "/usr/lib/git-core",
+            "/usr/bin",
+            "/Library/Developer/CommandLineTools/usr/bin",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin",
+            "/usr/local/bin",
+        ]
         .into_iter()
-        .map(|prefix| format!("{prefix}/git-credential-{name}"))
-        .find(|candidate| system_executable(Path::new(candidate)))
+        .map(|prefix| PathBuf::from(format!("{prefix}/git-credential-{name}")))
+        .find(|candidate| system_executable(candidate))
+        .map(|candidate| (name, candidate))
+    }
 }
 
+#[cfg(not(windows))]
 fn system_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
         fs::canonicalize(path).is_ok_and(|resolved| {
             resolved.is_file()
+                && fs::metadata(&resolved).is_ok_and(|meta| meta.mode() & 0o111 != 0)
                 && resolved.ancestors().all(|part| {
                     fs::metadata(part)
                         .is_ok_and(|metadata| metadata.uid() == 0 && metadata.mode() & 0o022 == 0)
@@ -402,22 +503,17 @@ fn regular(path: &Path) -> Result<PathBuf, GitError> {
 pub fn ssh_bridge() -> Option<ExitCode> {
     let mut args = std::env::args_os();
     let program = args.next()?;
-    #[cfg(unix)]
-    if Path::new(&program).file_name() == Some(OsStr::new(SSH_LAUNCHER)) {
-        use std::os::unix::process::CommandExt as _;
-        if let Ok(executable) = std::env::current_exe() {
-            // GIT_SSH accepts only a program path. Re-execute this native
-            // launcher with the internal flag without involving a shell.
-            let _ = Command::new(executable)
-                .arg(SSH_BRIDGE_FLAG)
-                .args(args)
-                .exec();
-        }
-        return Some(ExitCode::FAILURE);
+    let basename = Path::new(&program).file_name();
+    if basename == Some(OsStr::new(SSH_ASKPASS)) {
+        return Some(
+            args.next()
+                .and_then(|value| value.into_string().ok())
+                .map_or(ExitCode::FAILURE, |prompt| ssh_prompt::askpass(&prompt)),
+        );
     }
-    #[cfg(not(unix))]
-    let _ = program;
-    if args.next().as_deref() != Some(OsStr::new(SSH_BRIDGE_FLAG)) {
+    if basename != Some(OsStr::new(SSH_LAUNCHER))
+        && args.next().as_deref() != Some(OsStr::new(SSH_BRIDGE_FLAG))
+    {
         return None;
     }
     let result = std::env::var("GITRUST_SSH_ENDPOINT")
@@ -430,31 +526,62 @@ pub fn ssh_bridge() -> Option<ExitCode> {
 }
 
 const SSH_BRIDGE_FLAG: &str = "--internal-ssh-bridge";
-#[cfg(unix)]
+#[cfg(not(windows))]
 const SSH_LAUNCHER: &str = "gitrust-ssh-launcher";
+#[cfg(windows)]
+const SSH_LAUNCHER: &str = "gitrust-ssh-launcher.exe";
+#[cfg(not(windows))]
+const SSH_ASKPASS: &str = "gitrust-ssh-askpass";
+#[cfg(windows)]
+const SSH_ASKPASS: &str = "gitrust-ssh-askpass.exe";
 
 fn execute_ssh(target: &SshTarget, command: Option<&OsStr>) -> Option<ExitCode> {
     let service = ["git-upload-pack", "git-receive-pack"]
         .into_iter()
         .find(|service| command == Some(OsStr::new(&format!("{service} '{}'", target.path))))?;
-    if !system_executable(Path::new("/usr/bin/ssh")) {
-        return None;
-    }
-    let mut command = Command::new("/usr/bin/ssh");
+    let mut command = Command::new(openssh()?);
     command.env_clear().env("LC_ALL", "C");
+    #[cfg(windows)]
+    for key in [
+        "SystemRoot",
+        "USERPROFILE",
+        "ProgramData",
+        "ProgramFiles",
+        "ComSpec",
+    ] {
+        if let Some(value) = std::env::var_os(key).filter(|value| Path::new(value).is_absolute()) {
+            command.env(key, value);
+        }
+    }
     if let Some(socket) = agent_socket() {
         command.env("SSH_AUTH_SOCK", socket);
     }
     if std::env::var_os("GIT_PROTOCOL").as_deref() == Some(OsStr::new("version=2")) {
         command.env("GIT_PROTOCOL", "version=2");
     }
+    if let Some(askpass) = std::env::var_os("GITRUST_SSH_ASKPASS") {
+        regular(Path::new(&askpass)).ok()?;
+        // Preserve the entrypoint name when the file is a symlink.
+        command.env("SSH_ASKPASS", askpass);
+        command.env("SSH_ASKPASS_REQUIRE", "force");
+        for key in [ssh_prompt::PORT, ssh_prompt::NONCE] {
+            command.env(key, std::env::var_os(key)?);
+        }
+        command.args(["-o", "StrictHostKeyChecking=ask", "-o", "BatchMode=no"]);
+    } else {
+        command.args(["-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes"]);
+    }
     command.args([
         "-F",
-        "/dev/null",
+        "none",
         "-o",
-        "BatchMode=yes",
+        "PasswordAuthentication=no",
         "-o",
-        "StrictHostKeyChecking=yes",
+        "KbdInteractiveAuthentication=no",
+        "-o",
+        "NumberOfPasswordPrompts=1",
+        "-o",
+        "FingerprintHash=sha256",
         "-o",
         "UpdateHostKeys=no",
         "-o",
@@ -470,20 +597,10 @@ fn execute_ssh(target: &SshTarget, command: Option<&OsStr>) -> Option<ExitCode> 
         command.arg("-p").arg(port.to_string());
     }
     if let Some(path) = std::env::var_os("GITRUST_SSH_KNOWN_HOSTS") {
-        let path = regular(Path::new(&path)).ok()?;
-        if path
-            .as_os_str()
-            .as_encoded_bytes()
-            .iter()
-            .any(|&byte| byte <= b' ' || b"%$~\\\"".contains(&byte))
-        {
-            return None;
-        }
-        let mut setting = OsString::from("UserKnownHostsFile=");
-        setting.push(path.as_os_str());
-        command.arg("-o").arg(setting);
+        command.arg("-o").arg(host_file(Path::new(&path))?);
     }
     if let Some(path) = std::env::var_os("GITRUST_SSH_IDENTITY") {
+        command.args(["-o", "IdentitiesOnly=yes"]);
         command.arg("-i").arg(regular(Path::new(&path)).ok()?);
     }
     command
@@ -491,6 +608,24 @@ fn execute_ssh(target: &SshTarget, command: Option<&OsStr>) -> Option<ExitCode> 
         .arg(format!("{service} '{}'", target.path));
     let code = command.status().ok()?.code()?;
     u8::try_from(code).ok().map(ExitCode::from)
+}
+
+fn host_file(path: &Path) -> Option<OsString> {
+    let path = regular(path).ok()?;
+    #[cfg(windows)]
+    let path = PathBuf::from(path.to_str()?.strip_prefix(r"\\?\")?.replace('\\', "/"));
+    if path
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .any(|&b| b < b' ' || b"%$~\\\"".contains(&b))
+    {
+        return None;
+    }
+    let mut option = OsString::from("UserKnownHostsFile=\"");
+    option.push(path);
+    option.push("\"");
+    Some(option)
 }
 
 fn base64(bytes: &[u8]) -> String {

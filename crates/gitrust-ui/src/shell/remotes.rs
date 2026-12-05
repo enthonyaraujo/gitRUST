@@ -45,8 +45,8 @@ impl AuthFields {
     pub(super) fn show(&mut self, ui: &mut Ui, ssh: bool, linked: bool, l: Language) {
         if ssh {
             ui.label(l.local(
-                "OpenSSH verifies the host. Unlock protected keys in your SSH agent.",
-                "O OpenSSH verifica o host. Desbloqueie chaves protegidas no agente SSH.",
+                "OpenSSH verifies the host. Select a private key or use your SSH agent.",
+                "O OpenSSH verifica o host. Selecione uma chave privada ou use o agente SSH.",
             ));
             ui.collapsing(
                 l.local(
@@ -159,9 +159,10 @@ fn credential_label(choice: CredentialChoice, l: Language) -> &'static str {
             "Senha ou token para esta operação",
         ),
         CredentialChoice::Memory => l.local("Git memory cache", "Cache Git em memória"),
-        CredentialChoice::SecretService => {
-            l.local("System Secret Service", "Serviço de segredos do sistema")
-        }
+        CredentialChoice::SecretService => l.local(
+            "System credential helper",
+            "Gerenciador de credenciais do sistema",
+        ),
     }
 }
 

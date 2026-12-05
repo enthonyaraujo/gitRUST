@@ -10,6 +10,7 @@ mod model;
 mod mutation;
 mod process;
 mod repository;
+mod ssh_prompt;
 mod status;
 mod transport;
 
