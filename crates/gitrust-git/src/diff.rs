@@ -76,7 +76,14 @@ impl RepositoryDiff {
     ///
     /// # Errors
     /// Rejects malformed metadata, unsupported combined diffs and truncated hunks.
-    pub fn parse(mut bytes: &[u8]) -> Result<Self, GitError> {
+    pub fn parse(bytes: &[u8]) -> Result<Self, GitError> {
+        Self::parse_with_whitespace_filter(bytes, false)
+    }
+
+    pub(crate) fn parse_with_whitespace_filter(
+        mut bytes: &[u8],
+        ignore_whitespace: bool,
+    ) -> Result<Self, GitError> {
         // Git can still emit the raw/patch separator when whitespace filtering
         // suppresses every change.
         if bytes.is_empty() || bytes == b"\0" {
@@ -102,6 +109,16 @@ impl RepositoryDiff {
                 return Err(malformed());
             }
             files.push(file);
+        }
+        // Older Git versions retain raw modification records even when -w
+        // suppresses the entire patch. A normal diff still requires a patch.
+        if ignore_whitespace
+            && bytes.is_empty()
+            && files
+                .iter()
+                .all(|file| file.change == FileChange::Modified && file.modes[0] == file.modes[1])
+        {
+            return Ok(Self { files: Vec::new() });
         }
         let patch = bytes.strip_suffix(b"\n").ok_or_else(malformed)?;
         let mut lines = patch.split(|&byte| byte == b'\n').peekable();
@@ -337,4 +354,27 @@ fn parse_hunk<'a>(
         new_count += u32::from(on_new);
     }
     Ok(hunk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_whitespace_diff_accepts_metadata_without_a_patch() {
+        let raw = concat!(
+            ":100644 100644 ",
+            "193a380dde623815cdca19a97de7ffff5059995d ",
+            "0000000000000000000000000000000000000000 M\0main.rs\0\0"
+        )
+        .as_bytes();
+        assert!(matches!(
+            RepositoryDiff::parse_with_whitespace_filter(raw, true),
+            Ok(RepositoryDiff { files }) if files.is_empty()
+        ));
+        assert!(matches!(
+            RepositoryDiff::parse(raw),
+            Err(GitError::MalformedOutput("two-way diff"))
+        ));
+    }
 }

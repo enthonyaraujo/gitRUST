@@ -140,18 +140,16 @@ impl Runner<'_> {
             spec
         };
         let output = checked(self.run(Some(cwd), spec, &[], self.limits)?, true)?;
-        // Some Git builds emit raw records for changes suppressed in the
-        // whitespace-filtered patch. The diff exit code reflects its content.
-        let bytes = if options.ignore_whitespace && output.status.success() {
-            &[][..]
-        } else {
-            &output.stdout
-        };
-        let mut files = RepositoryDiff::parse(bytes)?.files;
-        let raw = bytes
+        let mut files = RepositoryDiff::parse_with_whitespace_filter(
+            &output.stdout,
+            options.ignore_whitespace,
+        )?
+        .files;
+        let raw = output
+            .stdout
             .windows(2)
             .position(|window| window == [0, 0])
-            .map_or(&[][..], |boundary| &bytes[boundary + 2..]);
+            .map_or(&[][..], |boundary| &output.stdout[boundary + 2..]);
         let file_index = files
             .iter()
             .position(|file| file.path.to_path_buf().is_ok_and(|path| path == key.path));
