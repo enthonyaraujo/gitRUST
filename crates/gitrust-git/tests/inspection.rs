@@ -1104,6 +1104,10 @@ fn start_clone_waiting_for_tls(
             Err(error) => panic!("accept probe: {error}"),
         }
     };
+    // Winsock may inherit nonblocking mode from the listening socket.
+    stream
+        .set_nonblocking(false)
+        .expect("blocking handshake probe");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("bounded handshake probe");

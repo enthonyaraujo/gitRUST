@@ -104,6 +104,8 @@ fn read_request(
     expected: &str,
     stopped: &AtomicBool,
 ) -> io::Result<Option<SshPromptKind>> {
+    // Honor the per-read deadline on platforms where accept inherits nonblocking mode.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(INTERVAL))?;
     stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
     let deadline = Instant::now() + SOCKET_TIMEOUT;
