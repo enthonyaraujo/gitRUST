@@ -70,6 +70,8 @@ pub(super) struct GithubUi {
     form: Option<Form>,
     client: String,
     configure_client: bool,
+    pat: gitrust_core::secrets::SecretString,
+    pat_reconnect: Option<AccountId>,
     account: Option<AccountId>,
     repository: Option<RepositoryKey>,
     pull: Option<u64>,
@@ -279,6 +281,10 @@ impl GithubUi {
     }
 
     pub(super) fn sign_in_controls(&mut self, ui: &mut Ui, view: &View, l: Language, p: Palette) {
+        self.device_sign_in(ui, view, l, p);
+    }
+
+    fn browser_sign_in(&mut self, ui: &mut Ui, view: &View, l: Language, p: Palette) {
         let label = if view.accounts.is_empty() {
             l.local("Sign in with GitHub", "Entrar com GitHub")
         } else {
@@ -367,14 +373,47 @@ impl GithubUi {
             });
     }
 
+    fn personal_token(&mut self, ui: &mut Ui, view: &View, l: Language) {
+        ui.add_enabled_ui(!view.busy, |ui| {
+            let label = l.local(
+                "GitHub personal access token",
+                "Token de acesso pessoal do GitHub",
+            );
+            ui.add(
+                TextEdit::singleline(&mut *self.pat)
+                    .password(true)
+                    .hint_text(label),
+            )
+            .accessible_name(label);
+            if ui
+                .add_enabled(
+                    !self.pat.is_empty(),
+                    Button::new(l.local("Connect using token", "Conectar com token")),
+                )
+                .clicked()
+            {
+                let token = std::mem::take(&mut self.pat);
+                let reconnect = self.pat_reconnect.take();
+                self.send(Action::PersonalToken { token, reconnect });
+            }
+            if ui
+                .button(l.local("Manage personal access tokens", "Gerenciar tokens pessoais"))
+                .clicked()
+            {
+                self.send(Action::Open(
+                    AuthMethod::Pat.authorization_settings().into(),
+                ));
+            }
+        });
+    }
+
     fn advanced_accounts(&mut self, ui: &mut Ui, view: &View, l: Language, p: Palette) {
-        egui::CollapsingHeader::new(l.local(
-            "GitHub App (Device Flow)",
-            "GitHub App (código de dispositivo)",
-        ))
-        .show(ui, |ui| self.device_sign_in(ui, view, l, p));
+        self.browser_sign_in(ui, view, l, p);
+        egui::CollapsingHeader::new(l.local("Personal access token", "Token de acesso pessoal"))
+            .open(self.pat_reconnect.is_some().then_some(true))
+            .show(ui, |ui| self.personal_token(ui, view, l));
         ui.horizontal_wrapped(|ui| {
-            if (!view.client_id.is_empty() || !view.browser_client_id.is_empty())
+            if (!view.client_id.is_empty() || !view.browser_client_id.is_empty() || view.pat_saved)
                 && ui
                     .button(l.local("Load saved accounts", "Carregar contas salvas"))
                     .clicked()
@@ -382,6 +421,8 @@ impl GithubUi {
                 self.send(Action::Restore {
                     device: String::new(),
                     browser: String::new(),
+                    pat: view.pat_saved,
+                    interactive: true,
                 });
             }
             if ui
@@ -481,8 +522,14 @@ impl GithubUi {
                 ui.label(match account.id.method {
                     AuthMethod::Device => "GitHub App",
                     AuthMethod::Browser => "OAuth App",
+                    AuthMethod::Pat => l.local("Personal access token", "Token de acesso pessoal"),
                 });
                 if ui.button(l.local("Reconnect", "Reconectar")).clicked() {
+                    if account.id.method == AuthMethod::Pat {
+                        self.pat_reconnect = Some(account.id);
+                        ui.close();
+                        return;
+                    }
                     self.send(match account.id.method {
                         AuthMethod::Device => Action::SignIn {
                             client_id: view.client_id.clone(),
@@ -491,7 +538,20 @@ impl GithubUi {
                         AuthMethod::Browser => Action::BrowserSignIn {
                             reconnect: Some(account.id),
                         },
+                        AuthMethod::Pat => unreachable!(),
                     });
+                    ui.close();
+                }
+                if ui
+                    .button(l.local(
+                        "Manage remote authorization",
+                        "Gerenciar autorização remota",
+                    ))
+                    .clicked()
+                {
+                    self.send(Action::Open(
+                        account.id.method.authorization_settings().into(),
+                    ));
                     ui.close();
                 }
                 if ui.button(l.local("Disconnect", "Desconectar")).clicked() {

@@ -81,6 +81,7 @@ pub struct Profile {
 pub enum AuthMethod {
     Device,
     Browser,
+    Pat,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -205,6 +206,7 @@ pub enum Notice {
 pub struct View {
     pub client_id: String,
     pub browser_client_id: String,
+    pub pat_saved: bool,
     pub browser_state: BrowserState,
     pub workspace: Option<PathBuf>,
     pub local_repositories: Arc<[RepositoryKey]>,
@@ -271,6 +273,8 @@ pub enum Action {
     Restore {
         device: String,
         browser: String,
+        pat: bool,
+        interactive: bool,
     },
     BrowserSignIn {
         reconnect: Option<AccountId>,
@@ -278,6 +282,10 @@ pub enum Action {
     ReopenBrowser,
     SignIn {
         client_id: String,
+        reconnect: Option<AccountId>,
+    },
+    PersonalToken {
+        token: crate::secrets::SecretString,
         reconnect: Option<AccountId>,
     },
     Cancel,
@@ -364,4 +372,17 @@ pub fn encode_reference(value: &str) -> String {
         }
     }
     encoded
+}
+
+pub const PAT_NAMESPACE: &str = "PersonalAccessToken";
+
+impl AuthMethod {
+    #[must_use]
+    pub const fn authorization_settings(self) -> &'static str {
+        match self {
+            Self::Device => "https://github.com/settings/apps/authorizations",
+            Self::Browser => "https://github.com/settings/applications",
+            Self::Pat => "https://github.com/settings/tokens",
+        }
+    }
 }

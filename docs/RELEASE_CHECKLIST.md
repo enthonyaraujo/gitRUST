@@ -24,6 +24,7 @@
   - [x] `P0-12`: Native context menus (Changes, History, Diff, Repos) and `Up`/`Down`/`Home`/`End`/`Space` keyboard navigation on real lists.
   - [x] `P0-13`: Standardized destructive modals (Cancel focused, `danger` confirm style) + all Wave 2 security fixes (`SEC-04`, `SEC-06`, `SEC-07`, `SEC-09`, `SEC-10`, `SEC-11`, `SEC-13`, `SEC-14`, `SEC-16`). *(T2.2–T2.4 Linux gates)*
   - [ ] `P0-14`: Secretless **GitHub App Device Flow** (primary) + **PAT** (advanced), native OS vaults (Linux/Windows/macOS), clear local-disconnect vs. expiration vs. guided remote revocation (`SEC-05`), and real disposable-account E2E verification.
+  - T5.1 implements primary Device Flow, advanced PAT and native vault adapters. The release gate still requires a live disposable GitHub account and native Windows/macOS vault sessions. See [GitHub App sign-in](GITHUB_APP_SETUP.md).
   - [ ] `P0-15`: Cross-platform HTTPS credential helper & OpenSSH discovery, interactive SSH TOFU host-key confirmation (`known_hosts`), controlled passphrase handling.
   - [ ] `P0-16`: Cross-platform portability fixes (`NUL`, portable `core.editor`, cross-OS remote/rebase tests) and automatic 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) green.
   - [x] `P0-17`: Critical performance fixes (`PERF-01`, `PERF-02`, `PERF-03`, `PERF-05`, `PERF-06`, `PERF-11`) and Linux release executable `<= 30 MB`. *(Waves 1–2)*

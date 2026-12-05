@@ -241,7 +241,8 @@ impl Network {
                     return Err(GitError::Remote(RemoteNotice::Authentication));
                 }
                 match method {
-                    gitrust_core::github::AuthMethod::Device => {
+                    gitrust_core::github::AuthMethod::Device
+                    | gitrust_core::github::AuthMethod::Pat => {
                         self.basic_auth(endpoint, "x-access-token", secret)?;
                     }
                     gitrust_core::github::AuthMethod::Browser => {

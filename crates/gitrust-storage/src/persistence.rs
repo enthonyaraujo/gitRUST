@@ -335,6 +335,31 @@ impl Store {
         write_atomic(&self.preferences.with_file_name("integrations.bin"), &bytes)
     }
 
+    /// Read whether the profile has a saved PAT account.
+    ///
+    /// # Errors
+    /// Returns a profile error for malformed markers.
+    pub fn pat_saved(&self) -> Result<bool, StorageError> {
+        let Some(raw) = read(&self.recent.with_file_name("pat.bin"))? else {
+            return Ok(false);
+        };
+        match body(&raw, b'T')? {
+            [0] => Ok(false),
+            [1] => Ok(true),
+            _ => Err(StorageError::Invalid),
+        }
+    }
+
+    /// Persist a public restoration marker without writing any secret.
+    ///
+    /// # Errors
+    /// Returns a profile error when the marker cannot be written.
+    pub fn save_pat_marker(&self, saved: bool) -> Result<(), StorageError> {
+        let mut bytes = header(b'T');
+        bytes.push(u8::from(saved));
+        write_atomic(&self.recent.with_file_name("pat.bin"), &bytes)
+    }
+
     /// Read public client identifiers and method-specific workspace associations.
     ///
     /// # Errors
@@ -369,6 +394,7 @@ impl Store {
                 match tag {
                     0 => AuthMethod::Device,
                     1 if !browser.is_empty() => AuthMethod::Browser,
+                    2 => AuthMethod::Pat,
                     _ => return Err(StorageError::Invalid),
                 }
             };
@@ -417,6 +443,7 @@ impl Store {
             bytes.push(match id.method {
                 AuthMethod::Device => 0,
                 AuthMethod::Browser if !browser.is_empty() => 1,
+                AuthMethod::Pat => 2,
                 AuthMethod::Browser => return Err(StorageError::Invalid),
             });
         }

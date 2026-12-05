@@ -3,8 +3,8 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use crossbeam_channel::{Receiver, Sender};
 use gitrust_core::{
     github::{
-        Account, AccountId, Action, AuthMethod, BrowserState, Connection, Notice, RepositoryKey,
-        View,
+        Account, AccountId, Action, AuthMethod, BrowserState, Connection, Notice, PAT_NAMESPACE,
+        RepositoryKey, View,
     },
     remotes::{Auth, Credential, RemoteAction, RemoteIntent},
 };
@@ -90,9 +90,11 @@ pub(crate) fn run(
         let old = worker.view.active;
         let affected = match &job {
             Job::Authorize { account, .. } => Some(*account),
-            Job::Action(Action::SignIn { reconnect, .. } | Action::BrowserSignIn { reconnect }) => {
-                *reconnect
-            }
+            Job::Action(
+                Action::SignIn { reconnect, .. }
+                | Action::BrowserSignIn { reconnect }
+                | Action::PersonalToken { reconnect, .. },
+            ) => *reconnect,
             Job::Action(Action::Disconnect(id) | Action::Select(id)) => Some(*id),
             Job::Action(_) => old,
         };
@@ -171,19 +173,24 @@ impl Worker {
         self.view.avatar = None;
     }
 
-    fn restore(&mut self, client: &str, method: AuthMethod) -> Result<(), Notice> {
+    fn restore(
+        &mut self,
+        client: &str,
+        method: AuthMethod,
+        interactive: bool,
+    ) -> Result<(), Notice> {
         if client.is_empty() {
             return Ok(());
         }
         let id = ClientId::new(client)?;
         let records = self
             .vault
-            .load(client, method)
+            .load_with_prompt(client, method, interactive)
             .map_err(|_| Notice::StorageUnavailable)?;
         self.set_client(&id, method);
         for (number, data) in records {
             let parsed = match method {
-                AuthMethod::Device => Session::from_vault(number, &data),
+                AuthMethod::Device | AuthMethod::Pat => Session::from_vault(number, &data),
                 AuthMethod::Browser => Session::from_browser_vault(number, &id, &data),
             };
             if let Ok(session) = parsed {
@@ -206,6 +213,7 @@ impl Worker {
         let (current, public) = match method {
             AuthMethod::Device => (&mut self.client_id, &mut self.view.client_id),
             AuthMethod::Browser => (&mut self.browser_client, &mut self.view.browser_client_id),
+            AuthMethod::Pat => return,
         };
         if current.as_ref() == Some(id) {
             return;
@@ -243,6 +251,9 @@ impl Worker {
             return Err(Notice::StorageUnavailable);
         }
         self.set_client(client, method);
+        if stored && method == AuthMethod::Pat {
+            self.view.pat_saved = true;
+        }
         let state = if stored {
             Connection::Stored
         } else {
@@ -312,10 +323,12 @@ impl Worker {
             let client = match account.method {
                 AuthMethod::Device => self.client_id.as_ref(),
                 AuthMethod::Browser => self.browser_client.as_ref(),
+                AuthMethod::Pat => return Err(Notice::Reconnect),
             }
             .ok_or(Notice::InvalidClient)?;
             let refreshed = match account.method {
                 AuthMethod::Device => self.client.refresh(client, &saved.session, cancel),
+                AuthMethod::Pat => return Err(Notice::Reconnect),
                 AuthMethod::Browser => {
                     let secret = self
                         .vault
@@ -359,14 +372,15 @@ impl Worker {
     fn disconnect(&mut self, account: AccountId) -> Result<(), Notice> {
         let entry = self.sessions.get(&account).ok_or(Notice::Reconnect)?;
         let client = match account.method {
-            AuthMethod::Device => &self.client_id,
-            AuthMethod::Browser => &self.browser_client,
+            AuthMethod::Device => self.client_id.as_ref().map(ClientId::as_str),
+            AuthMethod::Browser => self.browser_client.as_ref().map(ClientId::as_str),
+            AuthMethod::Pat => Some(PAT_NAMESPACE),
         };
         if entry.has_vault
             && let Some(client) = client
         {
             self.vault
-                .remove(client.as_str(), account.method, account.number)
+                .remove(client, account.method, account.number)
                 .map_err(|_| Notice::StorageUnavailable)?;
         }
         self.sessions.remove(&account);
@@ -424,10 +438,26 @@ impl Worker {
             Job::Action(action) => action,
         };
         match action {
-            Action::Restore { device, browser } => {
-                let browser = self.restore(&browser, AuthMethod::Browser);
-                let device = self.restore(&device, AuthMethod::Device);
-                browser.and(device)?;
+            Action::Restore {
+                device,
+                browser,
+                pat,
+                interactive,
+            } => {
+                let device = self.restore(&device, AuthMethod::Device, interactive);
+                let browser = self.restore(&browser, AuthMethod::Browser, interactive);
+                let personal = if pat {
+                    self.view.pat_saved = true;
+                    self.restore(PAT_NAMESPACE, AuthMethod::Pat, interactive)
+                } else {
+                    Ok(())
+                };
+                device.and(browser).and(personal)?;
+            }
+            Action::PersonalToken { token, reconnect } => {
+                let id = ClientId::new(PAT_NAMESPACE)?;
+                let session = self.client.personal_session(token.as_str(), cancel)?;
+                self.save_session(&id, AuthMethod::Pat, reconnect, session, cancel)?;
             }
             Action::BrowserSignIn { reconnect } => {
                 self.browser_login(reconnect, cancel, events, inbox)?;

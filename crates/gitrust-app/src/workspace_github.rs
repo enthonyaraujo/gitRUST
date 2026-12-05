@@ -46,12 +46,16 @@ impl Coordinator {
                 self.view.github.client_id = device;
                 self.view.github.browser_client_id = browser;
                 self.github.bindings = bindings;
+                self.view.github.pat_saved = store.pat_saved().unwrap_or(false);
                 if !self.view.github.client_id.is_empty()
                     || !self.view.github.browser_client_id.is_empty()
+                    || self.view.github.pat_saved
                 {
                     self.submit_github(Job::Action(Action::Restore {
                         device: self.view.github.client_id.clone(),
                         browser: self.view.github.browser_client_id.clone(),
+                        pat: self.view.github.pat_saved,
+                        interactive: false,
                     }));
                 }
             } else {
@@ -242,6 +246,8 @@ impl Coordinator {
             Action::Restore { .. } => self.submit_github(Job::Action(Action::Restore {
                 device: self.view.github.client_id.clone(),
                 browser: self.view.github.browser_client_id.clone(),
+                pat: self.view.github.pat_saved,
+                interactive: true,
             })),
             Action::Create(plan)
                 if plan.local.as_ref().is_some_and(|local| {
@@ -402,17 +408,10 @@ impl Coordinator {
         }
     }
 
-    pub(super) fn complete_github(&mut self, result: Message) {
-        let cancelled = self
-            .github
-            .cancellation
-            .take()
-            .is_some_and(|flag| flag.check().is_err());
-        let before = self.github.before.take();
-        let authorizing_remote = std::mem::take(&mut self.github.authorizing_remote);
+    fn apply_github_view(&mut self, view: View, cancelled: bool) {
         let previous_client = self.view.github.client_id.clone();
         self.github.browser_url = None;
-        let previous_view = std::mem::replace(&mut self.view.github, result.view);
+        let previous_view = std::mem::replace(&mut self.view.github, view);
         self.view.github.local_repositories = previous_view.local_repositories;
         self.view.github.workspace = previous_view.workspace;
         self.view.github.workspace_repo = previous_view.workspace_repo;
@@ -427,10 +426,31 @@ impl Coordinator {
             self.complete_welcome();
         }
         if self.view.github.active.is_some()
-            && (previous_client != self.view.github.client_id || previous_view.active.is_none())
+            && (previous_client != self.view.github.client_id
+                || previous_view.active.is_none()
+                || previous_view.pat_saved != self.view.github.pat_saved)
         {
             self.save_github();
         }
+        if previous_view.pat_saved != self.view.github.pat_saved
+            && self
+                .store
+                .as_ref()
+                .is_none_or(|store| store.save_pat_marker(self.view.github.pat_saved).is_err())
+        {
+            self.view.github.notice = Some(Notice::StorageUnavailable);
+        }
+    }
+
+    pub(super) fn complete_github(&mut self, result: Message) {
+        let cancelled = self
+            .github
+            .cancellation
+            .take()
+            .is_some_and(|flag| flag.check().is_err());
+        let before = self.github.before.take();
+        let authorizing_remote = std::mem::take(&mut self.github.authorizing_remote);
+        self.apply_github_view(result.view, cancelled);
         match result.effect {
             Effect::None => {}
             Effect::Open(url) => open_browser(&url),

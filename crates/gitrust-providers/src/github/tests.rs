@@ -606,3 +606,42 @@ fn interrupted_exchange_and_required_sso_are_reported() {
     );
     worker.join().expect("fixture requests");
 }
+
+#[test]
+fn personal_token_validates_the_profile_without_entering_diagnostics() {
+    let (client, requests, worker) = server(vec![
+        reply("GET", "/user", 200, profile(13, "fixture")),
+        reply("GET", "/user", 401, json!({})),
+    ]);
+    let stop = Cancellation::default();
+    let value = "ghp_example_only";
+    let session = client
+        .personal_session(value, &stop)
+        .expect("personal session");
+    assert_eq!(session.profile().id, 13);
+    assert!(!session.needs_refresh());
+    assert!(!format!("{session:?}").contains(value));
+    let encoded = session.for_vault().expect("encode vault record");
+    assert_eq!(
+        Session::from_vault(13, &encoded).expect("restore").access(),
+        value
+    );
+    assert!(matches!(
+        client.personal_session(value, &stop),
+        Err(Notice::Reconnect)
+    ));
+    assert!(matches!(
+        client.personal_session("unsupported", &stop),
+        Err(Notice::InvalidInput)
+    ));
+    worker.join().expect("server");
+    assert_eq!(requests.try_iter().count(), 2);
+}
+
+#[test]
+fn authorization_settings_are_fixed_github_destinations() {
+    use gitrust_core::github::AuthMethod;
+    for method in [AuthMethod::Device, AuthMethod::Browser, AuthMethod::Pat] {
+        assert!(browser_url_allowed(method.authorization_settings()));
+    }
+}

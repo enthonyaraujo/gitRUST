@@ -380,6 +380,24 @@ impl Client {
         Ok(session)
     }
 
+    pub fn personal_session(&self, token: &str, stop: &Cancellation) -> Result<Session, Notice> {
+        if !(token.starts_with("github_pat_") || token.starts_with("ghp_")) || !valid_token(token) {
+            return Err(Notice::InvalidInput);
+        }
+        let profile = self.profile(token, stop)?;
+        Ok(Session {
+            account: profile.id,
+            login: profile.login,
+            name: profile.name,
+            access: Zeroizing::new(token.to_owned()),
+            refresh: None,
+            expires: None,
+            refresh_expires: None,
+            browser_client: None,
+            scopes: Vec::new(),
+        })
+    }
+
     pub fn refresh_browser(
         &self,
         client: &ClientId,
@@ -432,7 +450,13 @@ impl Client {
             .oauth_request::<TokenReply>("/login/oauth/access_token", &params, stop)?
             .body;
         if let Some(error) = reply.error.as_deref() {
-            return Err(oauth_error(Some(error)));
+            return Err(
+                if secret.is_none() && error == "incorrect_client_credentials" {
+                    Notice::Reconnect
+                } else {
+                    oauth_error(Some(error))
+                },
+            );
         }
         // The previous refresh token has already rotated. Return the replacement
         // pair for immediate vault persistence before making another network call.
