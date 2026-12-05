@@ -3,7 +3,7 @@ mod landing;
 use std::path::{Component, Path, PathBuf};
 
 use egui::{Button, Id, RichText, ScrollArea, ThemePreference, Ui};
-use gitrust_core::github::RepositoryKey;
+use gitrust_core::github::{self, RepositoryKey};
 use gitrust_core::remotes::{Auth, Credential, Remote, RemoteAction, RemoteIntent};
 use gitrust_core::workspaces::{
     Activity, Appearance, Checkout, DesktopTool, Locale, Preferences, ProvisionKind,
@@ -151,6 +151,171 @@ pub(super) fn single_pane(ui: &Ui) -> bool {
     ui.available_width() < 500.0 || ui.available_height() < 223.0
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum BranchTab {
+    #[default]
+    Branches,
+    PullRequests,
+}
+
+#[derive(Default)]
+struct BranchPulls {
+    context: Option<(github::AccountId, RepositoryKey)>,
+    check_scope: Option<(RepositoryKey, String)>,
+}
+
+impl std::fmt::Debug for BranchPulls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BranchPulls")
+    }
+}
+
+impl BranchPulls {
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        view: &github::View,
+        l: Language,
+        p: Palette,
+    ) -> Option<github::Action> {
+        let (account, repo) = view.active.zip(view.workspace_repo.as_ref())?;
+        let context = Some((account, repo.clone()));
+        let scoped = view.pull_repository.as_ref() == Some(repo)
+            && view.pull_filter == github::PullFilter::Open;
+        if self.context != context && !view.busy {
+            self.context = context;
+            self.check_scope = None;
+            if !scoped {
+                return Some(github::Action::Pulls {
+                    repository: repo.clone(),
+                    state: github::PullFilter::Open,
+                    page: 1,
+                });
+            }
+        }
+        let mut action = None;
+        ui.horizontal_wrapped(|ui| {
+            let load = |page| github::Action::Pulls {
+                repository: repo.clone(),
+                state: github::PullFilter::Open,
+                page,
+            };
+            if ui
+                .add_enabled(!view.busy, Button::new(l.local("Refresh", "Atualizar")))
+                .clicked()
+            {
+                action = Some(load(1));
+            }
+            if let Some(page) = view.pull_page.filter(|_| scoped)
+                && ui
+                    .add_enabled(
+                        !view.busy,
+                        Button::new(l.local("Next page", "Próxima página")),
+                    )
+                    .clicked()
+            {
+                action = Some(load(page));
+            }
+        });
+        if view.busy {
+            c::loading(ui, l.local("Loading GitHub…", "Carregando GitHub…"), None);
+        } else if scoped {
+            if view.pulls.is_empty() {
+                ui.label(l.local("No open pull requests.", "Nenhum pull request aberto."));
+            }
+            action = self.rows(ui, view, repo, l, p).or(action);
+        } else if let Some(notice) = view.notice {
+            ui.label(super::github::notice(notice, l));
+        }
+        action
+    }
+
+    fn rows(
+        &mut self,
+        ui: &mut Ui,
+        view: &github::View,
+        repo: &RepositoryKey,
+        l: Language,
+        p: Palette,
+    ) -> Option<github::Action> {
+        let mut action = None;
+        ScrollArea::vertical()
+            .id_salt("branch-pull-requests")
+            .max_height(185.0)
+            .show_rows(ui, 28.0, view.pulls.len(), |ui, rows| {
+                for index in rows {
+                    let pull = &view.pulls[index];
+                    ui.push_id(pull.number, |ui| {
+                        ui.horizontal(|ui| {
+                            let repository =
+                                pull.head_repository.clone().unwrap_or_else(|| repo.clone());
+                            let current = view.check_scope.as_ref().is_some_and(|(key, sha)| {
+                                key == &repository && sha == &pull.revision
+                            });
+                            let (label, color) = view
+                                .checks
+                                .as_deref()
+                                .filter(|_| current)
+                                .map_or(("CI", p.text), |checks| ci_status(checks, l, p));
+                            if ui
+                                .button(RichText::new(label).color(color))
+                                .on_hover_text(l.local("Load CI checks", "Consultar checks de CI"))
+                                .clicked()
+                            {
+                                self.check_scope =
+                                    Some((repository.clone(), pull.revision.clone()));
+                                action = Some(github::Action::Checks {
+                                    repository,
+                                    revision: pull.revision.clone(),
+                                });
+                            }
+                            if c::link(ui, l.local("Open on GitHub", "Abrir no GitHub")).clicked() {
+                                action = Some(github::Action::Open(repo.pull_browser(pull.number)));
+                                ui.close();
+                            }
+                            ui.add(
+                                egui::Label::new(format!("#{} {}", pull.number, pull.title))
+                                    .truncate(),
+                            );
+                        });
+                    });
+                }
+            });
+        action
+    }
+
+    fn checks<'a>(&self, view: &'a github::View) -> Option<&'a [github::Check]> {
+        view.checks.as_deref().filter(|_| {
+            view.check_scope.is_some() && view.check_scope == self.check_scope && !view.workflows
+        })
+    }
+}
+
+fn ci_status(checks: &[github::Check], l: Language, p: Palette) -> (&'static str, egui::Color32) {
+    if checks.is_empty() {
+        (l.local("No CI checks", "Sem checks de CI"), p.muted)
+    } else if checks.iter().any(|check| {
+        matches!(
+            check.conclusion.as_deref(),
+            Some(
+                "failure"
+                    | "error"
+                    | "cancelled"
+                    | "timed_out"
+                    | "action_required"
+                    | "startup_failure"
+                    | "stale"
+            )
+        )
+    }) {
+        (l.local("CI failed", "CI falhou"), p.warning)
+    } else if checks.iter().any(|check| check.conclusion.is_none()) {
+        (l.local("CI pending", "CI pendente"), p.muted)
+    } else {
+        (l.local("CI passed", "CI passou"), p.success)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ManagerUi {
     pub(super) view: RepositoryView,
@@ -164,6 +329,8 @@ pub(super) struct ManagerUi {
     pub(super) navigation: super::navigation::NavigationUi,
     pub(super) remotes: super::remotes::RemoteUi,
     pub(super) github: super::github::GithubUi,
+    branch_tab: BranchTab,
+    branch_pulls: BranchPulls,
     form: Option<Form>,
     forget: Option<PathBuf>,
     action: Option<RepositoryAction>,
@@ -495,7 +662,34 @@ impl ManagerUi {
         }
     }
 
-    pub(super) fn branch_popup(&mut self, ui: &mut Ui, l: Language, p: Palette) -> bool {
+    pub(super) fn branch_popup(&mut self, ui: &mut Ui, l: Language, p: Palette) {
+        ui.set_width((ui.ctx().content_rect().width() - 24.0).clamp(175.0, 410.0));
+        let github = &self.view.github;
+        if github.workspace_repo.is_some() && github.active.is_some() {
+            c::tabs(
+                ui,
+                &mut self.branch_tab,
+                &[
+                    (BranchTab::Branches, l.local("Branches", "Branches")),
+                    (
+                        BranchTab::PullRequests,
+                        l.local("Pull Requests", "Pull requests"),
+                    ),
+                ],
+                p,
+            );
+            if self.branch_tab == BranchTab::PullRequests {
+                let request = self.branch_pulls.show(ui, github, l, p);
+                if let Some(checks) = self.branch_pulls.checks(github) {
+                    self.github.check_rows(ui, checks, l);
+                }
+                self.action = request
+                    .map(RepositoryAction::Github)
+                    .or_else(|| self.github.take_action())
+                    .or(self.action.take());
+                return;
+            }
+        }
         if let Some(view) = self.view.navigation.as_ref() {
             if let Some(action) = self.navigation.branch_picker(
                 ui,
@@ -521,20 +715,18 @@ impl ManagerUi {
                 super::remotes::Dialog::DeleteBranch(remote.clone(), branch),
             );
         }
-        let github = &self.view.github;
-        if github.workspace_repo.is_some()
-            && ui
-                .add_enabled(
-                    github.active.is_some() && !github.busy,
-                    Button::new(l.local("View pull requests", "Ver pull requests")),
-                )
-                .clicked()
+        if let Some(url) = self
+            .view
+            .github
+            .workspace_repo
+            .as_ref()
+            .zip(self.view.github.workspace_branch.as_deref())
+            .and_then(|(repo, branch)| repo.branch_browser(branch))
+            && c::link(ui, l.local("View branch on GitHub", "Ver branch no GitHub")).clicked()
         {
-            self.github.workspace_pulls(github);
+            self.send(RepositoryAction::Github(github::Action::Open(url)));
             ui.close();
-            return true;
         }
-        false
     }
 
     #[allow(clippy::too_many_lines)] // Keep workspace action priority and tab rendering together.
@@ -591,6 +783,16 @@ impl ManagerUi {
             }
             Tab::History => {
                 if let Some(view) = navigation {
+                    if let Some(url) = view
+                        .details
+                        .as_ref()
+                        .zip(github.workspace_repo.as_ref())
+                        .and_then(|(details, repo)| repo.commit_browser(&details.revision.id))
+                        && c::link(ui, l.local("View commit on GitHub", "Ver commit no GitHub"))
+                            .clicked()
+                    {
+                        self.action = Some(RepositoryAction::Github(github::Action::Open(url)));
+                    }
                     if let Some(action) =
                         self.navigation
                             .history(ui, view, changes.is_some(), l, p, &mut layout)
@@ -877,6 +1079,17 @@ impl ManagerUi {
             {
                 self.send(RepositoryAction::Reveal(workspace.path.clone()));
             }
+            if let Some(repo) = &self.view.github.workspace_repo
+                && c::link(
+                    ui,
+                    l.local("View repository on GitHub", "Ver repositório no GitHub"),
+                )
+                .clicked()
+            {
+                self.send(RepositoryAction::Github(github::Action::Open(
+                    repo.browser(),
+                )));
+            }
         });
         if !self.view.watching {
             ui.label(
@@ -1108,6 +1321,11 @@ impl ManagerUi {
     }
 
     pub(super) fn dialogs(&mut self, ui: &Ui, p: Palette, l: Language) {
+        self.github
+            .confirm_external_check(ui, &self.view.github, l, p);
+        if let Some(action) = self.github.take_action() {
+            self.send(action);
+        }
         if self.ssh_prompt_dialog(ui, p, l) || self.forget_dialog(ui, p, l) {
             return;
         }
@@ -1609,5 +1827,42 @@ impl UiOptions {
             reduce_motion: self.reduce_motion,
             underline_links: self.underline_links,
         }
+    }
+}
+
+#[cfg(test)]
+mod branch_pull_tests {
+    use super::*;
+
+    #[test]
+    fn branch_tab_requests_current_repository_and_matches_ci_scope() {
+        let Some(repo) = RepositoryKey::new("fixture", "project") else {
+            unreachable!()
+        };
+        let mut managed = ManagerUi {
+            branch_tab: BranchTab::PullRequests,
+            ..ManagerUi::default()
+        };
+        managed.view.github.workspace_repo = Some(repo.clone());
+        managed.view.github.active = Some(github::AccountId {
+            method: github::AuthMethod::Device,
+            number: 1,
+        });
+        let ctx = egui::Context::default();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            managed.branch_popup(ui, Language::English, Palette::for_theme(ui.ctx().theme()));
+        });
+        frame.textures_delta.clear();
+        assert!(matches!(
+            managed.action,
+            Some(RepositoryAction::Github(github::Action::Pulls { repository, page: 1, state: github::PullFilter::Open })) if repository == repo
+        ));
+
+        let sha = "a".repeat(64);
+        managed.view.github.check_scope = Some((repo.clone(), sha.clone()));
+        managed.view.github.checks = Some(Vec::new().into());
+        assert!(managed.branch_pulls.checks(&managed.view.github).is_none());
+        managed.branch_pulls.check_scope = Some((repo, sha));
+        assert!(managed.branch_pulls.checks(&managed.view.github).is_some());
     }
 }

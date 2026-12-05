@@ -1429,6 +1429,7 @@ dependencies = [
  "sha2",
  "subtle",
  "ureq",
+ "url",
  "zeroize",
 ]
 

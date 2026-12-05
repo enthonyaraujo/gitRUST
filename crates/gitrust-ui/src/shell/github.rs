@@ -76,7 +76,8 @@ pub(super) struct GithubUi {
     repository: Option<RepositoryKey>,
     pull: Option<u64>,
     pull_repo: Option<RepositoryKey>,
-    installation: Option<u64>,
+    organization: Option<String>,
+    external_check: Option<String>,
     filter: String,
     repository_rows: Option<ListProjection<Repository, (String, Visibility, Sort)>>,
     pull_rows: Option<ListProjection<PullRequest, (String, RepositoryKey)>>,
@@ -153,7 +154,7 @@ impl GithubUi {
             self.repository = None;
             self.pull = None;
             self.pull_repo = None;
-            self.installation = None;
+            self.organization = None;
             self.page = 1;
             self.pull_page = 1;
             if self.form.is_some() && self.account.is_some() && self.tab == Tab::Pulls {
@@ -468,7 +469,7 @@ impl GithubUi {
         }
         if !view.organizations.is_empty() {
             ui.separator();
-            ui.strong(l.local("Authorized installations", "Instalações autorizadas"));
+            ui.strong(l.local("Organizations", "Organizações"));
             for org in view.organizations.iter() {
                 if c::link(ui, &org.login).clicked() {
                     self.send(Action::Open(format!("https://github.com/{}", org.login)));
@@ -574,6 +575,24 @@ impl GithubUi {
             .map_or("", |account| &account.profile.login)
     }
 
+    fn fetch_organization(&mut self, view: &View, page: u32) {
+        let selected = self
+            .organization
+            .as_ref()
+            .and_then(|name| view.organizations.iter().find(|org| org.login == *name));
+        let action = match selected {
+            Some(org) if org.installation.is_none() => Action::OrganizationRepositories {
+                login: org.login.clone(),
+                page,
+            },
+            org => Action::Repositories {
+                installation: org.and_then(|org| org.installation),
+                page,
+            },
+        };
+        self.send(action);
+    }
+
     #[allow(clippy::too_many_lines)]
     fn repository_panel(&mut self, ui: &mut Ui, view: &View, l: Language) {
         if view.active.is_none() {
@@ -590,11 +609,8 @@ impl GithubUi {
                 .clicked()
             {
                 self.page = 1;
-                if self.installation.is_some() {
-                    self.send(Action::Repositories {
-                        installation: self.installation,
-                        page: 1,
-                    });
+                if self.organization.is_some() {
+                    self.fetch_organization(view, 1);
                 } else {
                     self.send(Action::Refresh);
                 }
@@ -614,15 +630,11 @@ impl GithubUi {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            if !Self::is_browser(view) {
-                let mut selected = self.installation;
-                let summary = view
-                    .organizations
-                    .iter()
-                    .find(|org| Some(org.installation) == selected)
-                    .map_or(l.local("All available", "Todos disponíveis"), |org| {
-                        &org.login
-                    });
+            if !view.organizations.is_empty() {
+                let mut selected = self.organization.clone();
+                let summary = selected
+                    .as_deref()
+                    .unwrap_or(l.local("All available", "Todos disponíveis"));
                 ComboBox::from_label(l.local("Organization", "Organização"))
                     .selected_text(summary)
                     .show_ui(ui, |ui| {
@@ -632,16 +644,13 @@ impl GithubUi {
                             l.local("All available", "Todos disponíveis"),
                         );
                         for org in view.organizations.iter() {
-                            ui.selectable_value(&mut selected, Some(org.installation), &org.login);
+                            ui.selectable_value(&mut selected, Some(org.login.clone()), &org.login);
                         }
                     });
-                if selected != self.installation {
-                    self.installation = selected;
+                if selected != self.organization {
+                    self.organization = selected;
                     self.page = 1;
-                    self.send(Action::Repositories {
-                        installation: selected,
-                        page: 1,
-                    });
+                    self.fetch_organization(view, 1);
                 }
             }
             ComboBox::from_label(l.local("Visibility", "Visibilidade"))
@@ -750,19 +759,13 @@ impl GithubUi {
                 .clicked()
             {
                 self.page = prev;
-                self.send(Action::Repositories {
-                    installation: self.installation,
-                    page: prev,
-                });
+                self.fetch_organization(view, prev);
             }
             if let Some(next) = view.repository_page
                 && ui.button(l.local("Next page", "Próxima página")).clicked()
             {
                 self.page = next;
-                self.send(Action::Repositories {
-                    installation: self.installation,
-                    page: next,
-                });
+                self.fetch_organization(view, next);
             }
             if ui
                 .button(l.local("Grant repository access", "Conceder acesso a repositórios"))
@@ -1195,12 +1198,62 @@ impl GithubUi {
                         if let Some(url) = &check.details
                             && c::link(ui, l.local("Details", "Detalhes")).clicked()
                         {
-                            self.send(Action::Open(url.clone()));
+                            if url.starts_with("https://github.com/") {
+                                self.send(Action::Open(url.clone()));
+                            } else {
+                                self.external_check = Some(url.clone());
+                            }
                         }
                     });
                 }
             },
         );
+    }
+
+    pub(super) fn confirm_external_check(&mut self, ui: &Ui, view: &View, l: Language, p: Palette) {
+        let Some(url) = self.external_check.as_ref() else {
+            return;
+        };
+        if view.checks.as_ref().is_none_or(|checks| {
+            !checks
+                .iter()
+                .any(|check| check.details.as_ref() == Some(url))
+        }) {
+            self.external_check = None;
+            return;
+        }
+        let dialog = c::modal(
+            ui,
+            "github-external-check",
+            p,
+            l.local("Open external CI link?", "Abrir link externo de CI?"),
+            |ui| {
+                ui.add(egui::Label::new(url).wrap());
+                ui.horizontal_wrapped(|ui| {
+                    let cancel = ui.button(l.text(Text::Cancel));
+                    if ui.memory(|memory| memory.focused().is_none()) {
+                        cancel.request_focus();
+                    }
+                    if cancel.clicked() {
+                        Some(false)
+                    } else if c::primary(ui, l.local("Open in browser", "Abrir no navegador"), p)
+                        .clicked()
+                    {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                })
+                .inner
+            },
+        );
+        if let Some(accepted) = dialog
+            .inner
+            .or_else(|| dialog.should_close().then_some(false))
+            && let Some(url) = self.external_check.take().filter(|_| accepted)
+        {
+            self.send(Action::OpenCheck(url));
+        }
     }
 
     pub(super) fn publish_workspace(&mut self, view: &View) {
@@ -1213,14 +1266,6 @@ impl GithubUi {
             self.tab = Tab::Pulls;
             self.pull_repo = Some(repo.clone());
             self.open_pull(view, repo);
-        }
-    }
-
-    pub(super) fn workspace_pulls(&mut self, view: &View) {
-        if let Some(repo) = view.workspace_repo.clone() {
-            self.tab = Tab::Pulls;
-            self.pull_repo = Some(repo.clone());
-            self.refresh_pulls(repo, 1);
         }
     }
 
@@ -1571,7 +1616,7 @@ fn pull_filter(value: PullFilter, l: Language) -> &'static str {
 }
 
 #[allow(clippy::too_many_lines)]
-fn notice(notice: Notice, l: Language) -> String {
+pub(super) fn notice(notice: Notice, l: Language) -> String {
     use Notice as N;
     if let N::RateLimited(seconds) = notice {
         return format!(

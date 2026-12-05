@@ -187,7 +187,11 @@ impl Client {
             .headers()
             .get("link")
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|links| links.split(',').any(|link| link.ends_with("rel=\"next\"")));
+            .is_some_and(|links| {
+                links
+                    .split(',')
+                    .any(|link| link.trim().ends_with("rel=\"next\""))
+            });
         let bytes = response
             .body_mut()
             .with_config()
@@ -248,11 +252,47 @@ impl Client {
                 let profile = installation.account.model()?;
                 Ok(Organization {
                     login: profile.login,
-                    installation: installation.id,
+                    installation: Some(installation.id),
                 })
             })
             .collect::<Result<_, Notice>>()?;
         Ok(Page { items, next })
+    }
+
+    pub fn organizations(
+        &self,
+        token: &str,
+        page: u32,
+        stop: &Cancellation,
+    ) -> Result<Page<Organization>, Notice> {
+        let response =
+            self.rest::<Vec<wire::Profile>>(&paged("/user/orgs", page), None, token, stop)?;
+        let next = response.next(page);
+        let items = response
+            .body
+            .into_iter()
+            .map(|org| {
+                Ok(Organization {
+                    login: org.model()?.login,
+                    installation: None,
+                })
+            })
+            .collect::<Result<_, Notice>>()?;
+        Ok(Page { items, next })
+    }
+
+    pub fn organization_repositories(
+        &self,
+        token: &str,
+        login: &str,
+        page: u32,
+        stop: &Cancellation,
+    ) -> Result<Page<Repository>, Notice> {
+        RepositoryKey::new(login, "repo").ok_or(Notice::InvalidInput)?;
+        let path = paged(&format!("/orgs/{login}/repos"), page);
+        let Response { body, more } =
+            self.rest::<Vec<wire::Repository>>(&path, None, token, stop)?;
+        models(body, more, page)
     }
 
     pub fn repositories(
@@ -515,18 +555,71 @@ impl Client {
 
 pub const DEVICE_URL: &str = "https://github.com/login/device";
 
+fn https_browser_url(value: &str) -> Option<url::Url> {
+    if value.len() > 4096
+        || !value.starts_with("https://")
+        || value.bytes().any(|b| b <= b' ' || b == 127 || b == b'\\')
+        || value
+            .strip_prefix("https://")?
+            .split(['/', '?', '#'])
+            .next()?
+            .contains('@')
+    {
+        return None;
+    }
+    let url = url::Url::parse(value).ok()?;
+    (url.host_str().is_some() && url.username().is_empty() && url.password().is_none())
+        .then_some(url)
+}
+
 #[must_use]
 pub fn browser_url_allowed(value: &str) -> bool {
-    let Some(path) = value.strip_prefix("https://github.com/") else {
+    let Some((url, rest)) = https_browser_url(value).zip(value.strip_prefix("https://github.com/"))
+    else {
         return false;
     };
-    !path.is_empty()
-        && value.len() <= 4096
-        && !path.starts_with('/')
-        && !path.split('/').any(|segment| matches!(segment, "." | ".."))
-        && !path
-            .bytes()
-            .any(|byte| byte <= b' ' || byte == 127 || b"\\?#".contains(&byte))
+    let Some(path) = rest.split(['?', '#']).next() else {
+        return false;
+    };
+    if path.is_empty()
+        || path.starts_with('/')
+        || !path.split('/').next().is_some_and(|first| {
+            first
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+        || path.split('/').any(|part| {
+            matches!(
+                part.to_ascii_lowercase().replace("%2e", ".").as_str(),
+                "." | ".."
+            )
+        })
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    url.query_pairs().all(|(name, value)| {
+        !value.is_empty()
+            && seen.insert(name.to_string())
+            && match name.as_ref() {
+                "pr" | "check_suite_id" => {
+                    value.len() <= 20 && value.bytes().all(|b| b.is_ascii_digit())
+                }
+                "check_suite_focus" => matches!(value.as_ref(), "true" | "false"),
+                "branch" => reference(&value).is_ok(),
+                _ => false,
+            }
+    })
+}
+
+#[must_use]
+pub fn external_check_url_allowed(value: &str) -> bool {
+    https_browser_url(value).is_some_and(|url| {
+        url.host_str() != Some("github.com")
+            && url.port().is_none()
+            && matches!(url.host(), Some(url::Host::Domain(domain)) if domain.contains('.') && !domain.ends_with(".localhost"))
+    })
 }
 
 fn check_status(
@@ -555,7 +648,7 @@ fn check_status(
 }
 
 fn validate_sha(revision: &str) -> Result<(), Notice> {
-    if revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if matches!(revision.len(), 40 | 64) && revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         Ok(())
     } else {
         Err(Notice::InvalidInput)

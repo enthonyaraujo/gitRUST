@@ -262,12 +262,8 @@ impl Desktop {
                     }
                 }
             });
-        } else if let Some(managed) = self.managed.as_mut().filter(|_| active)
-            && popup
-                .show(|ui| managed.branch_popup(ui, l, p))
-                .is_some_and(|result| result.inner)
-        {
-            self.screen = Screen::Github;
+        } else if let Some(managed) = self.managed.as_mut().filter(|_| active) {
+            popup.show(|ui| managed.branch_popup(ui, l, p));
         }
     }
 }

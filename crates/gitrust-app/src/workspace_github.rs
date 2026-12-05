@@ -222,6 +222,18 @@ impl Coordinator {
     pub(super) fn github_action(&mut self, action: Action) {
         match action {
             Action::Open(url) => open_browser(&url),
+            Action::OpenCheck(url) => {
+                if gitrust_providers::github::external_check_url_allowed(&url)
+                    && self.view.github.checks.as_ref().is_some_and(|checks| {
+                        checks
+                            .iter()
+                            .any(|check| check.details.as_ref() == Some(&url))
+                    })
+                {
+                    launch_browser(&url);
+                }
+            }
+
             Action::Cancel => self.cancel_github(),
             Action::ReopenBrowser => {
                 if self.view.github.browser_state == BrowserState::AwaitingBrowserAuthorization
@@ -606,7 +618,7 @@ fn open_browser(url: &str) {
     }
 }
 
-// The only query-bearing URL is generated from the private in-flight OAuth attempt.
+// Callers validate browser destinations or generate them from an in-flight OAuth attempt.
 pub(crate) fn launch_browser(url: &str) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     use std::process::Command;

@@ -262,6 +262,96 @@ fn private_repository_pages_do_not_follow_returned_urls_or_cross_account_tokens(
 }
 
 #[test]
+fn organization_pages_and_sha256_checks_use_constrained_routes() {
+    let revision = "d".repeat(64);
+    let mut first = reply(
+        "GET",
+        "/user/orgs?per_page=30&page=1",
+        200,
+        json!([profile(4, "fixture-org")]),
+    );
+    first.headers = "Link: <https://unapproved.invalid/page>; rel=\"next\"   , <https://unapproved.invalid/end>; rel=\"last\"\r\n";
+    let (client, _, worker) = server(vec![
+        first,
+        reply("GET", "/user/orgs?per_page=30&page=2", 200, json!([])),
+        reply(
+            "GET",
+            "/orgs/fixture-org/repos?per_page=30&page=1",
+            200,
+            json!([repo()]),
+        ),
+        reply(
+            "GET",
+            "/repos/owner/private-project/commits/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/check-runs?per_page=30&page=1",
+            200,
+            json!({"check_runs":[{"name":"CI","status":"completed","conclusion":"success","details_url":"https://ci.example.org/build/42"}]}),
+        ),
+        reply(
+            "GET",
+            "/repos/owner/private-project/commits/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/status?per_page=30&page=1",
+            200,
+            json!({"statuses":[]}),
+        ),
+    ]);
+    let stop = Cancellation::default();
+    let page = client
+        .organizations("fixture", 1, &stop)
+        .expect("organizations");
+    assert_eq!(page.items[0].login, "fixture-org");
+    assert_eq!(page.items[0].installation, None);
+    assert_eq!(page.next, Some(2));
+    let next = client
+        .organizations("fixture", 2, &stop)
+        .expect("next page");
+    assert_eq!(next.items.len(), 0);
+    assert!(
+        client
+            .organization_repositories("fixture", "fixture-org", 1, &stop)
+            .expect("org repositories")
+            .items[0]
+            .private
+    );
+    let key = RepositoryKey::new("owner", "private-project").expect("valid repo");
+    let checks = client
+        .checks("fixture", &key, &revision, &stop)
+        .expect("SHA-256");
+    assert_eq!(
+        checks[0].details.as_deref(),
+        Some("https://ci.example.org/build/42")
+    );
+    assert_eq!(validate_sha(&"g".repeat(64)), Err(Notice::InvalidInput));
+    worker.join().expect("fixture complete");
+}
+
+#[test]
+fn browser_policy_limits_query_parameters_and_separates_external_ci() {
+    assert!(browser_url_allowed(
+        "https://github.com/owner/repo/actions?branch=topic%2Ffeature&pr=42"
+    ));
+    for url in [
+        "https://github.com/owner/repo/actions?pr=4&pr=5",
+        "https://github.com/owner/repo/actions?pr=%2F%2Fevil.invalid",
+        "https://github.com/%2e%2e/owner",
+        "https://github.com/%2F%2Fexternal.test",
+        "https://github.com/owner/repo/actions?redirect=https://external.test",
+    ] {
+        assert!(!browser_url_allowed(url), "{url}");
+    }
+    assert!(external_check_url_allowed(
+        "https://builds.example.org/pr/42?view=summary"
+    ));
+    for url in [
+        "http://builds.example.org/pr/42",
+        "https://github.com/login?return_to=https://external.test",
+        "https://user@builds.example.org/pr/42",
+        "https://127.0.0.1/pr/42",
+        "https://builds.example.org:444/pr/42",
+    ] {
+        assert!(!external_check_url_allowed(url), "{url}");
+    }
+}
+
+#[test]
 fn redirection_revocation_rate_limit_and_bad_payload_are_distinct() {
     let mut redirect = reply("GET", "/user", 302, json!({}));
     redirect.headers = "Location: https://unapproved.invalid/user\r\n";

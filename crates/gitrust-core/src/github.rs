@@ -68,6 +68,39 @@ impl RepositoryKey {
     pub fn browser(&self) -> String {
         format!("https://github.com/{}", self.slug())
     }
+
+    #[must_use]
+    pub fn branch_browser(&self, branch: &str) -> Option<String> {
+        use std::fmt::Write as _;
+        if branch.is_empty()
+            || branch.len() > 255
+            || branch
+                .split('/')
+                .any(|part| matches!(part, "." | ".." | ""))
+        {
+            return None;
+        }
+        let mut url = format!("{}/tree/", self.browser());
+        for byte in branch.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+                url.push(char::from(byte));
+            } else {
+                write!(url, "%{byte:02X}").ok()?;
+            }
+        }
+        Some(url)
+    }
+
+    #[must_use]
+    pub fn commit_browser(&self, revision: &str) -> Option<String> {
+        (matches!(revision.len(), 40 | 64) && revision.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then(|| format!("{}/commit/{revision}", self.browser()))
+    }
+
+    #[must_use]
+    pub fn pull_browser(&self, number: u64) -> String {
+        format!("{}/pull/{number}", self.browser())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -123,7 +156,7 @@ pub enum Connection {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Organization {
     pub login: String,
-    pub installation: u64,
+    pub installation: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -221,6 +254,7 @@ pub struct View {
     pub repositories: Arc<[Repository]>,
     pub repository_page: Option<u32>,
     pub pull_repository: Option<RepositoryKey>,
+    pub pull_filter: PullFilter,
     pub pulls: Arc<[PullRequest]>,
     pub pull_page: Option<u32>,
     pub checks: Option<Arc<[Check]>>,
@@ -297,6 +331,10 @@ pub enum Action {
         installation: Option<u64>,
         page: u32,
     },
+    OrganizationRepositories {
+        login: String,
+        page: u32,
+    },
     Clone {
         repository: RepositoryKey,
         parent: Option<RepositoryKey>,
@@ -338,6 +376,7 @@ pub enum Action {
         revision: String,
     },
     Open(String),
+    OpenCheck(String),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

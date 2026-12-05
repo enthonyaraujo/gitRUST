@@ -506,15 +506,7 @@ impl Worker {
                 if current.id != account.number {
                     return Err(Notice::Reconnect);
                 }
-                let mut organizations = Vec::new();
-                for page in (1..=10).filter(|_| device) {
-                    let result = client.installations(token, page, cancel)?;
-                    organizations.extend(result.items);
-                    if result.next.is_none() {
-                        break;
-                    }
-                }
-                self.view.organizations = organizations.into();
+                self.view.organizations = list_organizations(client, token, device, cancel)?.into();
                 let repositories = client.repositories(token, None, 1, cancel)?;
                 self.view.repositories = repositories.items.into();
                 self.view.repository_page = repositories.next;
@@ -527,11 +519,24 @@ impl Worker {
                             .view
                             .organizations
                             .iter()
-                            .any(|org| org.installation == id)
+                            .any(|org| org.installation == Some(id))
                 }) {
                     return Err(Notice::NoAccess);
                 }
                 let page = client.repositories(token, installation, page, cancel)?;
+                self.view.repositories = page.items.into();
+                self.view.repository_page = page.next;
+            }
+            Action::OrganizationRepositories { login, page } => {
+                if !self
+                    .view
+                    .organizations
+                    .iter()
+                    .any(|org| org.login == login && org.installation.is_none())
+                {
+                    return Err(Notice::NoAccess);
+                }
+                let page = client.organization_repositories(token, &login, page, cancel)?;
                 self.view.repositories = page.items.into();
                 self.view.repository_page = page.next;
             }
@@ -573,11 +578,9 @@ impl Worker {
                 let organization = !profile.login.eq_ignore_ascii_case(&plan.owner);
                 if device
                     && organization
-                    && !self
-                        .view
-                        .organizations
-                        .iter()
-                        .any(|org| org.login.eq_ignore_ascii_case(&plan.owner))
+                    && !self.view.organizations.iter().any(|org| {
+                        org.installation.is_some() && org.login.eq_ignore_ascii_case(&plan.owner)
+                    })
                 {
                     return Err(Notice::NoAccess);
                 }
@@ -599,11 +602,9 @@ impl Worker {
             } => {
                 if device
                     && organization.as_ref().is_some_and(|owner| {
-                        !self
-                            .view
-                            .organizations
-                            .iter()
-                            .any(|org| org.login.eq_ignore_ascii_case(owner))
+                        !self.view.organizations.iter().any(|org| {
+                            org.installation.is_some() && org.login.eq_ignore_ascii_case(owner)
+                        })
                     })
                 {
                     return Err(Notice::NoAccess);
@@ -648,6 +649,7 @@ impl Worker {
                 let page = client.pulls(token, &repository, page, state, cancel)?;
                 self.view.pulls = page.items.into();
                 self.view.pull_repository = Some(repository);
+                self.view.pull_filter = state;
                 self.view.pull_page = page.next;
                 self.view.checks = None;
             }
@@ -750,6 +752,44 @@ impl Worker {
             },
         })
     }
+}
+
+fn list_organizations(
+    client: &Client,
+    token: &str,
+    device: bool,
+    cancel: &Cancellation,
+) -> Result<Vec<gitrust_core::github::Organization>, Notice> {
+    let mut by_login = BTreeMap::new();
+    for installed in [false, true]
+        .into_iter()
+        .filter(|installed| !installed || device)
+    {
+        for page in 1..=10 {
+            let result = if installed {
+                client.installations(token, page, cancel)
+            } else {
+                client.organizations(token, page, cancel)
+            };
+            let result = match result {
+                Ok(result) => result,
+                Err(
+                    Notice::Forbidden
+                    | Notice::NoAccess
+                    | Notice::InsufficientScope
+                    | Notice::SsoRequired,
+                ) => break,
+                Err(error) => return Err(error),
+            };
+            for org in result.items {
+                by_login.insert(org.login.to_ascii_lowercase(), org);
+            }
+            if result.next.is_none() {
+                break;
+            }
+        }
+    }
+    Ok(by_login.into_values().collect())
 }
 
 fn scoped(endpoint: String, method: AuthMethod, token: &str) -> Auth {
