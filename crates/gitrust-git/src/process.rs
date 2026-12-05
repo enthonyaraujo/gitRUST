@@ -408,6 +408,87 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn progress_parser_uses_only_bounded_percentages_and_known_phases() {
+        for (line, phase, percent) in [
+            (
+                b"remote: Counting objects:   0% (0/3)".as_slice(),
+                TransferPhase::Counting,
+                0,
+            ),
+            (
+                b"Compressing objects: 10% (1/10)",
+                TransferPhase::Compressing,
+                10,
+            ),
+            (
+                b"Writing objects: 99% (99/100)",
+                TransferPhase::Receiving,
+                99,
+            ),
+            (
+                b"Receiving objects: 100% (3/3)",
+                TransferPhase::Receiving,
+                100,
+            ),
+            (
+                b"Resolving deltas: 100% (2/2)",
+                TransferPhase::Resolving,
+                100,
+            ),
+        ] {
+            assert_eq!(
+                progress_line(line),
+                Some(TransferProgress { phase, percent })
+            );
+        }
+        for line in [
+            b"Receiving objects: 101%".as_slice(),
+            b"Receiving objects: -1%",
+            b"Receiving objects: \xff%",
+            b"Receiving objects: 40 of 100",
+            b"unsupported diagnostic: 100%",
+            b"remote: Counting objects",
+        ] {
+            assert_eq!(progress_line(line), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn stderr_progress_deduplicates_events_and_remains_bounded_with_a_full_observer() {
+        let input = b"remote: Counting objects: 1%\rremote: Counting objects: 1%\rReceiving objects: 100%\n";
+        let (send, receive) = mpsc::sync_channel(2);
+        assert_eq!(
+            collect_progress(input.as_slice(), input.len(), &send).expect("bounded stderr"),
+            input
+        );
+        assert_eq!(
+            receive.try_iter().collect::<Vec<_>>(),
+            [
+                TransferProgress {
+                    phase: TransferPhase::Counting,
+                    percent: 1
+                },
+                TransferProgress {
+                    phase: TransferPhase::Receiving,
+                    percent: 100
+                },
+            ]
+        );
+
+        let (send, receive) = mpsc::sync_channel(1);
+        assert!(matches!(
+            collect_progress(input.as_slice(), input.len() - 1, &send),
+            Err(GitError::OutputLimitExceeded(OutputStream::Stderr))
+        ));
+        assert_eq!(
+            collect_progress(input.as_slice(), input.len(), &send)
+                .expect("full observer cannot block stderr"),
+            input
+        );
+        assert_eq!(receive.try_iter().count(), 1);
+    }
+
     const BIG: &[u8] = &[b'x'; 256 * 1024];
 
     fn fixture_args(name: &str) -> Vec<OsString> {

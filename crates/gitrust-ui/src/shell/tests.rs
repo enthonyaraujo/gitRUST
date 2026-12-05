@@ -1316,6 +1316,41 @@ fn workspace_hides_success_notices_and_keeps_failures_below_tabs() {
 }
 
 #[test]
+fn welcome_dispatches_device_sign_in_and_can_return_to_local_work() {
+    use gitrust_core::{
+        github::Action,
+        workspaces::{Activity, RepositoryView},
+    };
+
+    let ctx = Context::default();
+    let mut shell = Desktop::new(&ctx, UiOptions::default());
+    shell.enable_repository_management();
+    let mut view = RepositoryView {
+        offer_welcome: true,
+        git_available: true,
+        activity: Activity::Idle,
+        ..RepositoryView::default()
+    };
+    view.github.client_id = "fixture-client".into();
+    shell.set_repository_view(view);
+    assert_eq!(shell.screen, Screen::Welcome);
+    let _ = render(&ctx, &mut shell, input(0.0));
+    let sign_in = history_widget(&ctx, &mut shell, 0.1, "Sign in to GitHub.com");
+    history_click(&ctx, &mut shell, sign_in, egui::PointerButton::Primary, 0.2);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Github(Action::SignIn { client_id, reconnect: None })) if client_id == "fixture-client"
+    ));
+    let skip = history_widget(&ctx, &mut shell, 0.3, "Continue without an account");
+    history_click(&ctx, &mut shell, skip, egui::PointerButton::Primary, 0.4);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::DismissWelcome)
+    ));
+    assert_eq!(shell.screen, Screen::Workspace);
+}
+
+#[test]
 fn escape_returns_to_workspace_from_github() {
     let ctx = Context::default();
     let mut shell = Desktop::new(&ctx, UiOptions::default());

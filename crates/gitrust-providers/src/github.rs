@@ -205,14 +205,21 @@ impl Client {
 
     /// Read a small public profile image without an Authorization header.
     pub fn avatar(&self, account: u64, stop: &Cancellation) -> Result<Vec<u8>, Notice> {
+        self.avatar_at("https://avatars.githubusercontent.com", account, stop)
+    }
+
+    fn avatar_at(
+        &self,
+        origin: &str,
+        account: u64,
+        stop: &Cancellation,
+    ) -> Result<Vec<u8>, Notice> {
         stop.check()?;
         let mut response = self
             .agent
             .as_ref()
             .ok_or(Notice::TlsUnavailable)?
-            .get(format!(
-                "https://avatars.githubusercontent.com/u/{account}?s=64"
-            ))
+            .get(format!("{origin}/u/{account}?s=64"))
             .header("User-Agent", "gitRUST")
             .header("Accept", "image/png")
             .call()
@@ -708,7 +715,7 @@ struct Response<T> {
 
 impl<T> Response<T> {
     fn next(&self, page: u32) -> Option<u32> {
-        self.more.then_some(page.max(1).saturating_add(1))
+        self.more.then(|| page.max(1).checked_add(1)).flatten()
     }
 }
 
@@ -723,7 +730,7 @@ fn models(
         .collect::<Result<_, _>>()?;
     Ok(Page {
         items,
-        next: more.then_some(page.max(1).saturating_add(1)),
+        next: more.then(|| page.max(1).checked_add(1)).flatten(),
     })
 }
 

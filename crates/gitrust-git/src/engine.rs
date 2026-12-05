@@ -1530,6 +1530,105 @@ mod tests {
     }
 
     #[test]
+    fn linked_worktree_writers_wait_for_the_shared_common_directory() {
+        use std::ffi::OsStr;
+        let temp = tempfile::tempdir().expect("isolated worktrees");
+        let primary = temp.path().join("primary");
+        let linked = temp.path().join("linked");
+        let git = GitExecutable::discover().expect("native Git");
+        let run = |cwd: &Path, args: &[&OsStr]| {
+            let mut command = std::process::Command::new(git.path());
+            command
+                .current_dir(cwd)
+                .env_clear()
+                .env("GIT_CONFIG_GLOBAL", process::NULL_PATH)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args);
+            #[cfg(windows)]
+            if let Some(value) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", value);
+            }
+            let output = command.output().expect("disposable Git operation");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let text = OsStr::new;
+        run(
+            temp.path(),
+            &[
+                text("init"),
+                text("--initial-branch=main"),
+                text("--"),
+                primary.as_os_str(),
+            ],
+        );
+        run(
+            &primary,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ]
+            .map(text),
+        );
+        run(
+            &primary,
+            &[
+                text("worktree"),
+                text("add"),
+                text("-b"),
+                text("topic"),
+                text("--"),
+                linked.as_os_str(),
+            ],
+        );
+
+        let stop = AtomicBool::new(false);
+        let control = Control {
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancelled: &stop,
+            shutdown: &stop,
+        };
+        let primary = RepositoryCandidate::discover(&primary, control).expect("primary identity");
+        let linked = RepositoryCandidate::discover(&linked, control).expect("linked identity");
+        assert_ne!(linked.git_dir(), primary.git_dir());
+        assert_eq!(linked.identity(), primary.identity());
+
+        let independent = temp.path().join("independent");
+        let (writer, _) = scheduled(
+            1,
+            linked.identity().clone(),
+            OperationSafetyClass::SerializedWrite,
+        );
+        let (unrelated, _) = scheduled(
+            2,
+            identity(&independent),
+            OperationSafetyClass::SerializedWrite,
+        );
+        let mut queue = Queue {
+            pending: VecDeque::from([writer, unrelated]),
+            active: vec![(
+                GitTaskId(0),
+                Access {
+                    identity: Some(primary.identity().clone()),
+                    class: OperationSafetyClass::SerializedWrite,
+                },
+            )],
+        };
+        assert_eq!(queue.first_eligible(), Some(1));
+        queue.active.clear();
+        assert_eq!(queue.first_eligible(), Some(0));
+    }
+
+    #[test]
     fn a_poisoned_scheduler_fails_pending_work_without_running_it() {
         let temporary = tempfile::tempdir().expect("repository");
         let (job, report) = scheduled(

@@ -46,7 +46,7 @@
   - [x] T5.5: Filter and select GitHub repositories from the clone dialog. Keep manual HTTPS and SSH in the URL tab. Headless states and GitHub catalog scope are validated, and live public HTTPS and loopback SSH clones passed.
   - [ ] Verify a private repository clone from the picker with an authorized disposable GitHub account.
   - [x] `P1-15` through `P1-18`: Toasts, single-instance focus on Linux, file reveal, layout persistence, repository state isolation, accessibility controls, translation fixes, and large-list performance. *(T4.4)*
-  - [ ] `P1-21`: Automated test coverage gaps closed across all 6 crates.
+  - [x] `P1-21`: Automated regression coverage across all six crates. The audit records the cases added in T6.2. The hosted three-OS result is tracked below.
   - [x] `P1-22`: Safe detection & read-only status reporting for **Git LFS** and **Submodules** (preventing corruption; full support scheduled for `v1.1`). *(Wave 1: `498f55a`)*
   - [x] `P1-23`: Pre-commit and pre-push warning for Git blobs over 100 MiB, with explicit approval required to proceed. *(T3.3)*
   - [x] `P1-24`: Explicit user notice when **existing local Git hooks** are skipped for security reasons. *(Wave 1: `498f55a`)*
@@ -64,7 +64,7 @@
 - [ ] MSRV `1.97.1` check + tests pass in CI (`msrv` job).
 - [ ] Automatic 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) passes 100%.
 
-The full local Cargo gate and all four `cargo-deny` checks passed for Wave 2 on Linux. The checks above remain release-cut gates for the final source revision.
+The Wave 6 Linux gate, MSRV 1.97.1 check and tests, and all four dependency-audit checks passed. The checks above apply to the final release revision. The hosted workflow must still run on the Wave 6 commits.
 
 ---
 
@@ -73,11 +73,11 @@ The full local Cargo gate and all four `cargo-deny` checks passed for Wave 2 on 
 - [ ] `unsafe_code = "forbid"` intact at workspace root; zero shell invocations; zero embedded secrets in source or compiled binaries.
 - [ ] Zero unresolved Critical or High vulnerabilities (`SEC-01`..`SEC-17` verified closed or accepted residual risk explicitly documented for `SEC-05`).
 - [ ] Zero known data-loss bugs (OS Trash discard, atomic worktree/index writes, CAS OID checks, fail-closed unsupported-repo guards).
-- [ ] Mandatory security regression suite verified:
+- [x] Mandatory automated security regression categories verified on Linux (T6.2):
   - [x] Security cache invalidation (`PERF-01`). T2.1 tests cover external config edits, symlink replacements, and concurrent readers on Linux.
-  - [ ] External repository modifications (commits, checkouts, index edits, moves while app is open).
-  - [ ] Concurrency & exclusive `common_dir` write locking (linked worktrees & multi-repo).
-  - [ ] Symlink & hardlink rejection (`O_NOFOLLOW` across repo metadata, `.gitignore`, discard, and storage).
+  - [x] External index changes, commit, checkout, and move while the workspace is active (coordinator fixture).
+  - [x] Exclusive `common_dir` write scheduling for real linked worktrees. Independent repositories remain eligible.
+  - [x] Unix symlink and hardlink rejection for repository control metadata, the root ignore file, untracked discard, and profile files. Windows reparse-point guards compile for the Windows target.
   - [x] Interrupted operations recovery (simulated restart & external CLI mid-merge/rebase/cherry-pick/revert). *(Wave 1: `0c24dc7`)*
 - T2.3 passed the Linux gate with stale-form, scoped HTTPS authentication, empty CA store, private profile, SSH entrypoint, scheduler poison, and PATH shim regression coverage. Both Linux display smoke tests passed.
 - [x] `P1-19` and `SEC-15` covered by a child-process panic fixture and the 2 MiB log rotation test (T2.4).

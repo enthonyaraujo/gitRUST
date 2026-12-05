@@ -1714,6 +1714,75 @@ mod integration_tests {
     }
 
     #[test]
+    fn active_workspace_refresh_observes_external_index_commit_checkout_and_move() {
+        let fixture = tempfile::tempdir().expect("isolated workspace");
+        let base = fixture.path().canonicalize().expect("native path");
+        let profile = base.join("profile");
+        let service = Workspaces::start_with(&egui::Context::default(), move || {
+            Some(Store::at(&profile, &profile))
+        });
+        until(&service, |view| view.git_available);
+        let repo = base.join("external-workspace");
+        prepare(&service, &repo);
+        let executable = GitExecutable::discover().expect("native Git fixture");
+        let external = |args: &[&str]| {
+            let mut command = std::process::Command::new(executable.path());
+            let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+            command
+                .current_dir(&repo)
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", null)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                ]);
+            #[cfg(windows)]
+            if let Some(value) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", value);
+            }
+            let output = command.args(args).output().expect("disposable Git fixture");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            service.send(RepositoryAction::Refresh);
+        };
+        std::fs::write(repo.join("index.txt"), "outside edit").expect("working file");
+        external(&["add", "--", "index.txt"]);
+        until(&service, |view| {
+            view.active
+                .as_ref()
+                .and_then(|workspace| workspace.changes)
+                .is_some_and(|counts| counts.staged == 1)
+        });
+        external(&["commit", "-m", "External commit"]);
+        until(&service, |view| {
+            view.changes
+                .as_ref()
+                .is_some_and(|changes| changes.rows.is_empty())
+                && view
+                    .navigation
+                    .as_ref()
+                    .is_some_and(|navigation| navigation.head.is_some())
+        });
+        external(&["switch", "-c", "external-branch"]);
+        until(&service, |view| {
+            view.active
+                .as_ref()
+                .is_some_and(|active| active.checkout == Checkout::Branch("external-branch".into()))
+        });
+        std::fs::rename(&repo, base.join("moved")).expect("move while active");
+        service.send(RepositoryAction::Refresh);
+        until(&service, |view| {
+            view.active.is_none() && view.unavailable.contains(&repo)
+        });
+    }
+
+    #[test]
     fn explicit_trust_switching_refresh_and_restart_use_real_repository_state() {
         let fixture = tempfile::tempdir().expect("isolated profile");
         let base = fixture.path().canonicalize().expect("native path");

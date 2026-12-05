@@ -513,3 +513,34 @@ impl std::fmt::Debug for RepositoryAction {
         f.write_str(action)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_repository_catalog_stays_bounded_and_forget_preserves_other_entries() {
+        let mut recent = RecentRepositories::default();
+        for index in 0..=MAX_RECENT_REPOSITORIES {
+            recent.open(PathBuf::from(format!("repo-{index}")));
+        }
+        assert_eq!(recent.paths.len(), MAX_RECENT_REPOSITORIES);
+        assert!(!recent.paths.contains(&PathBuf::from("repo-0")));
+        let old = PathBuf::from("repo-1");
+        recent.open(old.clone());
+        assert_eq!(recent.paths.first(), Some(&old));
+        assert_eq!(recent.last.as_ref(), Some(&old));
+        assert_eq!(recent.paths.iter().filter(|path| **path == old).count(), 1);
+        recent.forget(&old);
+        assert!(recent.last.is_none());
+        assert_eq!(recent.paths.len(), MAX_RECENT_REPOSITORIES - 1);
+    }
+
+    #[test]
+    fn ssh_response_debug_output_never_contains_the_answer() {
+        let fixture = "fixture-passphrase";
+        let action = RepositoryAction::AnswerSsh(42, Some(fixture.into()));
+        assert_eq!(format!("{action:?}"), "AnswerSsh");
+        assert_eq!(Preferences::default().auto_fetch_minutes, 0);
+    }
+}
