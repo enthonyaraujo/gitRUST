@@ -13,6 +13,12 @@ As an advanced option, enter a fine-grained personal access token in GitHub Acco
 
 The browser-based OAuth App flow remains available under **Advanced settings** with separately provisioned credentials.
 
+## Clone a repository
+
+Choose **File → Clone repository**. With a connected account, **GitHub** opens by default. Filter the loaded repositories by owner or name, select a repository, and choose the local destination. Use **Load more** to add another page to the filter or **Refresh** to start a fresh list. Private repositories require access through the connected account.
+
+Use **URL** in the same window for HTTPS or SSH, with or without a connected GitHub account.
+
 ## Release verification
 
 Run the provider loopback tests and the Linux vault fixture in an isolated D-Bus session with a disposable keyring. Verify Windows Credential Manager and macOS Keychain on their native systems. For a live release check, use an explicitly authorized disposable account and organization. Exercise personal, private, and organization repository access with Device Flow and PAT, then check reconnect, disconnect, and remote revocation. Record the result without writing credentials or account-specific private data into the repository.

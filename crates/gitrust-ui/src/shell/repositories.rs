@@ -1,4 +1,7 @@
+mod clone_picker;
 mod landing;
+
+use clone_picker::{Picker as ClonePicker, Source as CloneSource};
 
 use std::path::{Component, Path, PathBuf};
 
@@ -43,6 +46,8 @@ struct Form {
     url: String,
     auth: super::remotes::AuthFields,
     templates: gitrust_core::workspaces::RepositoryTemplates,
+    clone_picker: Option<ClonePicker>,
+    clone_pending: bool,
 }
 
 impl std::fmt::Debug for Form {
@@ -65,10 +70,12 @@ impl Form {
             url: String::new(),
             auth: super::remotes::AuthFields::default(),
             templates: gitrust_core::workspaces::RepositoryTemplates::default(),
+            clone_picker: None,
+            clone_pending: false,
         }
     }
 
-    fn action(&self) -> Option<RepositoryAction> {
+    fn destination(&self) -> Option<PathBuf> {
         if self.path.is_empty() {
             return None;
         }
@@ -76,46 +83,63 @@ impl Form {
             .chosen
             .clone()
             .unwrap_or_else(|| PathBuf::from(&self.path));
+        if self.kind == FormKind::Open {
+            return Some(path);
+        }
+        let name = Path::new(&self.name);
+        if !matches!(name.components().next(), Some(Component::Normal(_)))
+            || name.components().count() != 1
+            || name.file_name().and_then(|value| value.to_str()) != Some(self.name.as_str())
+        {
+            return None;
+        }
+        Some(path.join(name))
+    }
+
+    fn action(&self, github: &github::View) -> Option<RepositoryAction> {
+        let destination = self.destination()?;
         match self.kind {
-            FormKind::Open => Some(RepositoryAction::Open(path)),
-            FormKind::Create | FormKind::Clone => {
-                let name = Path::new(&self.name);
-                if !matches!(name.components().next(), Some(Component::Normal(_)))
-                    || name.components().count() != 1
-                    || name.file_name().and_then(|value| value.to_str()) != Some(self.name.as_str())
-                {
-                    return None;
-                }
-                let destination = path.join(name);
-                if self.kind == FormKind::Create {
-                    Some(RepositoryAction::Create {
-                        destination,
-                        branch: self.branch.clone(),
-                        templates: self.templates.clone(),
-                    })
-                } else {
-                    (!self.url.is_empty()).then(|| RepositoryAction::Clone {
-                        destination,
-                        url: self.url.clone(),
-                    })
-                }
-            }
+            FormKind::Open => Some(RepositoryAction::Open(destination)),
+            FormKind::Create => Some(RepositoryAction::Create {
+                destination,
+                branch: self.branch.clone(),
+                templates: self.templates.clone(),
+            }),
+            FormKind::Clone if self.github_source() => self
+                .clone_picker
+                .as_ref()?
+                .action(destination, github)
+                .map(RepositoryAction::Github),
+            FormKind::Clone => (!self.url.trim().is_empty()).then(|| RepositoryAction::Clone {
+                destination,
+                url: self.url.trim().to_owned(),
+            }),
+        }
+    }
+
+    fn github_source(&self) -> bool {
+        self.clone_picker
+            .as_ref()
+            .is_some_and(|picker| picker.source == CloneSource::Github)
+    }
+
+    fn suggest_name(&mut self, name: &str) {
+        if self.name.is_empty() || self.name == self.suggested {
+            name.clone_into(&mut self.name);
+            self.suggested.clone_from(&self.name);
         }
     }
 
     fn suggest(&mut self) {
-        if !self.name.is_empty() && self.name != self.suggested {
-            return;
-        }
-        let url = self.url.trim_end_matches('/');
+        let url = self.url.trim().trim_end_matches('/');
         let name = url.rsplit(['/', ':']).next().unwrap_or("");
         let name = name.strip_suffix(".git").unwrap_or(name);
         if name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
         {
-            self.name = name.to_owned();
-            self.suggested.clone_from(&self.name);
+            let suggested = name.to_owned();
+            self.suggest_name(&suggested);
         }
     }
 }
@@ -332,6 +356,7 @@ pub(super) struct ManagerUi {
     branch_tab: BranchTab,
     branch_pulls: BranchPulls,
     form: Option<Form>,
+    clone_generation: u64,
     forget: Option<PathBuf>,
     action: Option<RepositoryAction>,
     ssh_passphrase: gitrust_core::secrets::SecretString,
@@ -347,7 +372,12 @@ impl ManagerUi {
     }
 
     pub(super) fn open_form(&mut self, kind: FormKind) {
-        self.form = Some(Form::new(kind));
+        let mut form = Form::new(kind);
+        if kind == FormKind::Clone {
+            self.clone_generation = self.clone_generation.wrapping_add(1);
+            form.clone_picker = Some(ClonePicker::new(&self.view.github, self.clone_generation));
+        }
+        self.form = Some(form);
     }
 
     pub(super) fn send(&mut self, message: RepositoryAction) {
@@ -1458,6 +1488,8 @@ impl ManagerUi {
             });
             if !close && !dialog.should_close() {
                 self.form = Some(form);
+            } else if form.clone_pending {
+                self.send(RepositoryAction::Github(github::Action::Cancel));
             }
         }
     }
@@ -1498,6 +1530,36 @@ impl ManagerUi {
         false
     }
 
+    fn clone_source(&mut self, ui: &mut Ui, form: &mut Form, l: Language, p: Palette) {
+        if let Some(picker) = &mut form.clone_picker {
+            picker.tabs(ui, &self.view.github, l, p);
+            if picker.source == CloneSource::Github {
+                let (request, selection) =
+                    picker.github(ui, &self.view.github, &mut self.github, l, p);
+                if let Some(selection) = selection {
+                    form.suggest_name(&selection);
+                }
+                if let Some(action) = request
+                    .map(RepositoryAction::Github)
+                    .or_else(|| self.github.take_action())
+                {
+                    self.send(action);
+                }
+                return;
+            }
+        }
+        if field(
+            ui,
+            "source",
+            l.local("HTTPS or SSH URL", "URL HTTPS ou SSH"),
+            &mut form.url,
+        )
+        .changed()
+        {
+            form.suggest();
+        }
+    }
+
     fn form_fields(
         &mut self,
         ui: &mut Ui,
@@ -1507,16 +1569,7 @@ impl ManagerUi {
         close: &mut bool,
     ) {
         if form.kind == FormKind::Clone {
-            if field(
-                ui,
-                "source",
-                l.local("HTTPS or SSH URL", "URL HTTPS ou SSH"),
-                &mut form.url,
-            )
-            .changed()
-            {
-                form.suggest();
-            }
+            self.clone_source(ui, form, l, p);
         } else if form.kind == FormKind::Create {
             field(
                 ui,
@@ -1550,11 +1603,7 @@ impl ManagerUi {
                 l.local("New directory name", "Nome do novo diretório"),
                 &mut form.name,
             );
-            if let Some(
-                RepositoryAction::Create { destination, .. }
-                | RepositoryAction::Clone { destination, .. },
-            ) = form.action()
-            {
+            if let Some(destination) = form.destination() {
                 ui.add(
                     egui::Label::new(
                         RichText::new(destination.to_string_lossy())
@@ -1568,7 +1617,7 @@ impl ManagerUi {
         if form.kind == FormKind::Create {
             template_fields(ui, &mut form.templates, l);
         }
-        if form.kind == FormKind::Clone {
+        if form.kind == FormKind::Clone && !form.github_source() {
             form.auth
                 .show(ui, super::remotes::ssh_url(&form.url), false, l);
         }
@@ -1577,7 +1626,9 @@ impl ManagerUi {
             if ui.button(l.text(Text::Cancel)).clicked() {
                 *close = true;
             }
-            let action = form.action();
+            let action = (!form.clone_pending)
+                .then(|| form.action(&self.view.github))
+                .flatten();
             let label = match form.kind {
                 FormKind::Open => l.local("Identify", "Identificar"),
                 FormKind::Create => l.local("Confirm creation", "Confirmar criação"),
@@ -1589,6 +1640,8 @@ impl ManagerUi {
                 .clicked()
                 && let Some(action) = action
             {
+                form.clone_pending = form.github_source();
+                *close = !form.clone_pending;
                 self.send(
                     if let RepositoryAction::Clone { destination, url } = action {
                         let auth = form.auth.take(super::remotes::ssh_url(&url));
@@ -1601,7 +1654,6 @@ impl ManagerUi {
                         action
                     },
                 );
-                *close = true;
             }
         });
     }
@@ -1785,6 +1837,20 @@ impl Desktop {
             {
                 managed.fetch = super::fetch::FetchState::Idle;
                 managed.remotes = super::remotes::RemoteUi::default();
+            }
+            if view.activity == Activity::Cloning
+                && managed
+                    .form
+                    .as_ref()
+                    .is_some_and(|form| form.kind == FormKind::Clone)
+            {
+                managed.form = None;
+            }
+            if let Some(form) = &mut managed.form
+                && managed.view.github.busy
+                && !view.github.busy
+            {
+                form.clone_pending = false;
             }
             self.toast.observe(&managed.view, &view);
             managed.view = view;

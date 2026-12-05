@@ -281,6 +281,41 @@ impl GithubUi {
         }
     }
 
+    pub(super) fn clone_access(&mut self, ui: &mut Ui, view: &View, l: Language, p: Palette) {
+        if view.busy || view.prompt.is_some() {
+            self.authorization_status(ui, view, l, p);
+            return;
+        }
+        let reconnect = view.active.filter(|id| {
+            view.accounts
+                .iter()
+                .any(|account| account.id == *id && account.connection == Connection::Reconnect)
+        });
+        if let Some(account) = reconnect {
+            if self.pat_reconnect == Some(account) {
+                self.personal_token(ui, view, l);
+            } else {
+                ui.label(l.local(
+                    "Reconnect to load accessible repositories.",
+                    "Reconecte para carregar os repositórios acessíveis.",
+                ));
+                if c::primary(ui, l.local("Reconnect", "Reconectar"), p).clicked() {
+                    self.reconnect(view, account);
+                }
+            }
+        } else {
+            ui.label(l.local(
+                "Connect a GitHub account to browse its repositories.",
+                "Conecte uma conta GitHub para ver seus repositórios.",
+            ));
+            self.sign_in_controls(ui, view, l, p);
+            ui.collapsing(
+                l.local("Other sign-in options", "Outras opções de conexão"),
+                |ui| self.advanced_accounts(ui, view, l, p),
+            );
+        }
+    }
+
     pub(super) fn sign_in_controls(&mut self, ui: &mut Ui, view: &View, l: Language, p: Palette) {
         self.device_sign_in(ui, view, l, p);
     }

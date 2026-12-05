@@ -175,6 +175,15 @@ pub struct Repository {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CloneCatalog {
+    pub account: AccountId,
+    pub generation: u64,
+    pub repositories: Arc<[Repository]>,
+    pub next: Option<u32>,
+    pub notice: Option<Notice>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PullRequest {
     pub number: u64,
     pub title: String,
@@ -253,6 +262,7 @@ pub struct View {
     pub organizations: Arc<[Organization]>,
     pub repositories: Arc<[Repository]>,
     pub repository_page: Option<u32>,
+    pub clone_catalog: Option<CloneCatalog>,
     pub pull_repository: Option<RepositoryKey>,
     pub pull_filter: PullFilter,
     pub pulls: Arc<[PullRequest]>,
@@ -334,6 +344,17 @@ pub enum Action {
     OrganizationRepositories {
         login: String,
         page: u32,
+    },
+    CloneCatalog {
+        account: AccountId,
+        generation: u64,
+        page: u32,
+    },
+    CloneFromCatalog {
+        account: AccountId,
+        generation: u64,
+        repository: RepositoryKey,
+        destination: PathBuf,
     },
     Clone {
         repository: RepositoryKey,

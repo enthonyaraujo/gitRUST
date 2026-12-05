@@ -42,6 +42,8 @@
   - [x] `P1-10` through `P1-12`: Reviewed partial worktree discard, synchronized selection, commit composer controls, and repository-wide History search. *(T3.5 disposable Git, coordinator, and headless UI tests)*
   - [x] `P1-13`: GitHub organizations, branch picker pull requests and CI, contextual links and confirmed external CI links. *(T5.3 Linux gates)*
   - [x] `P1-14` and `P1-20`: Remote recovery, explicit session-scoped ownership approval, and opt-in focused-window auto-fetch. *(T5.4 Linux gates)*
+  - [x] T5.5: Filter and select GitHub repositories from the clone dialog. Keep manual HTTPS and SSH in the URL tab. Headless states and GitHub catalog scope are validated, and live public HTTPS and loopback SSH clones passed.
+  - [ ] Verify a private repository clone from the picker with an authorized disposable GitHub account.
   - [x] `P1-15` through `P1-18`: Toasts, single-instance focus on Linux, file reveal, layout persistence, repository state isolation, accessibility controls, translation fixes, and large-list performance. *(T4.4)*
   - [ ] `P1-21`: Automated test coverage gaps closed across all 6 crates.
   - [x] `P1-22`: Safe detection & read-only status reporting for **Git LFS** and **Submodules** (preventing corruption; full support scheduled for `v1.1`). *(Wave 1: `498f55a`)*

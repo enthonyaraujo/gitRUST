@@ -161,6 +161,7 @@ impl Worker {
     fn clear_query(&mut self) {
         self.view.repositories = Arc::default();
         self.view.repository_page = None;
+        self.view.clone_catalog = None;
         self.view.organizations = Arc::default();
         self.view.pulls = Arc::default();
         self.view.pull_repository = None;
@@ -404,37 +405,9 @@ impl Worker {
                 account,
                 endpoint,
                 workspace,
-                mut intent,
+                intent,
             } => {
-                let repository =
-                    RepositoryKey::from_https(&endpoint).ok_or(Notice::InvalidInput)?;
-                self.authorize(account, cancel)?;
-                let saved = self.sessions.get_mut(&account).ok_or(Notice::Reconnect)?;
-                if let Err(error) =
-                    self.client
-                        .repository(saved.session.access(), &repository, cancel)
-                {
-                    if error == Notice::Reconnect {
-                        saved.state = Connection::Reconnect;
-                    }
-                    return Err(error);
-                }
-                let auth = scoped(endpoint, account.method, saved.session.access());
-                match &mut intent.action {
-                    RemoteAction::Fetch(_, current)
-                    | RemoteAction::FetchTags(_, current)
-                    | RemoteAction::PushTags(_, current)
-                    | RemoteAction::Pull(_, _, current)
-                    | RemoteAction::DeleteRemoteBranch { auth: current, .. }
-                    | RemoteAction::Push { auth: current, .. }
-                    | RemoteAction::ForcePushWithLease { auth: current, .. } => {
-                        let reviewed = current.allow_large_objects;
-                        *current = auth;
-                        current.allow_large_objects = reviewed;
-                    }
-                    _ => return Err(Notice::InvalidInput),
-                }
-                return Ok(Effect::Remote { workspace, intent });
+                return self.authorize_remote(account, endpoint, workspace, intent, cancel);
             }
             Job::Action(action) => action,
         };
@@ -483,6 +456,27 @@ impl Worker {
                 self.disconnect(id)?;
                 return Ok(Effect::Disconnect(id));
             }
+            Action::CloneCatalog {
+                account,
+                generation,
+                page,
+            } => {
+                self.load_clone_catalog(account, generation, page, cancel)?;
+            }
+            Action::CloneFromCatalog {
+                account,
+                generation,
+                repository,
+                destination,
+            } => {
+                return self.clone_from_catalog(
+                    account,
+                    generation,
+                    repository,
+                    destination,
+                    cancel,
+                );
+            }
             Action::Open(url) if gitrust_providers::github::browser_url_allowed(&url) => {
                 return Ok(Effect::Open(url));
             }
@@ -490,6 +484,138 @@ impl Worker {
             action => return self.account_action(action, cancel),
         }
         Ok(Effect::None)
+    }
+
+    fn authorize_remote(
+        &mut self,
+        account: AccountId,
+        endpoint: String,
+        workspace: PathBuf,
+        mut intent: RemoteIntent,
+        cancel: &Cancellation,
+    ) -> Result<Effect, Notice> {
+        let repository = RepositoryKey::from_https(&endpoint).ok_or(Notice::InvalidInput)?;
+        self.authorize(account, cancel)?;
+        let saved = self.sessions.get_mut(&account).ok_or(Notice::Reconnect)?;
+        if let Err(error) = self
+            .client
+            .repository(saved.session.access(), &repository, cancel)
+        {
+            if error == Notice::Reconnect {
+                saved.state = Connection::Reconnect;
+            }
+            return Err(error);
+        }
+        let auth = scoped(endpoint, account.method, saved.session.access());
+        match &mut intent.action {
+            RemoteAction::Fetch(_, current)
+            | RemoteAction::FetchTags(_, current)
+            | RemoteAction::PushTags(_, current)
+            | RemoteAction::Pull(_, _, current)
+            | RemoteAction::DeleteRemoteBranch { auth: current, .. }
+            | RemoteAction::Push { auth: current, .. }
+            | RemoteAction::ForcePushWithLease { auth: current, .. } => {
+                let reviewed = current.allow_large_objects;
+                *current = auth;
+                current.allow_large_objects = reviewed;
+            }
+            _ => return Err(Notice::InvalidInput),
+        }
+        Ok(Effect::Remote { workspace, intent })
+    }
+
+    fn clone_from_catalog(
+        &mut self,
+        account: AccountId,
+        generation: u64,
+        repository: RepositoryKey,
+        destination: PathBuf,
+        cancel: &Cancellation,
+    ) -> Result<Effect, Notice> {
+        if self.view.active != Some(account) {
+            return Err(Notice::InvalidInput);
+        }
+        let listed = self.view.clone_catalog.as_ref().is_some_and(|catalog| {
+            catalog.account == account
+                && catalog.generation == generation
+                && catalog
+                    .repositories
+                    .iter()
+                    .any(|entry| entry.key == repository)
+        });
+        if !listed {
+            return Err(Notice::InvalidInput);
+        }
+        self.account_action(
+            Action::Clone {
+                repository,
+                parent: None,
+                destination,
+                ssh: false,
+            },
+            cancel,
+        )
+    }
+
+    fn load_clone_catalog(
+        &mut self,
+        account: AccountId,
+        generation: u64,
+        page: u32,
+        cancel: &Cancellation,
+    ) -> Result<(), Notice> {
+        use gitrust_core::github::CloneCatalog;
+        if self.view.active != Some(account) {
+            return Err(Notice::InvalidInput);
+        }
+        let previous = self
+            .view
+            .clone_catalog
+            .as_ref()
+            .filter(|catalog| catalog.account == account && catalog.generation == generation);
+        if page != 1 && previous.is_none_or(|catalog| catalog.next != Some(page)) {
+            return Err(Notice::InvalidInput);
+        }
+        let mut catalog = previous.cloned().unwrap_or(CloneCatalog {
+            account,
+            generation,
+            repositories: Arc::default(),
+            next: None,
+            notice: None,
+        });
+        let result = self.authorize(account, cancel).and_then(|()| {
+            let session = self.sessions.get(&account).ok_or(Notice::Reconnect)?;
+            self.client
+                .repositories(session.session.access(), None, page, cancel)
+        });
+        match result {
+            Ok(result) => {
+                let existing = if page == 1 {
+                    &[][..]
+                } else {
+                    catalog.repositories.as_ref()
+                };
+                let mut rows = existing.to_vec();
+                let mut keys: std::collections::BTreeSet<_> =
+                    rows.iter().map(|repo| repo.key.clone()).collect();
+                rows.extend(
+                    result
+                        .items
+                        .into_iter()
+                        .filter(|repo| keys.insert(repo.key.clone())),
+                );
+                catalog.repositories = rows.into();
+                catalog.next = result.next;
+                catalog.notice = None;
+                self.view.clone_catalog = Some(catalog);
+                Ok(())
+            }
+            Err(error) => {
+                catalog.notice = Some(error);
+                self.view.clone_catalog = Some(catalog);
+                Err(error)
+            }
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -829,6 +955,54 @@ fn load_avatar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clone_catalog_rejects_stale_accounts_generations_and_missing_entries() {
+        let account = AccountId {
+            number: 42,
+            method: AuthMethod::Device,
+        };
+        let wrong = AccountId {
+            number: 43,
+            ..account
+        };
+        let mut worker = Worker {
+            client: Client::default(),
+            vault: CredentialVault,
+            client_id: None,
+            browser_client: None,
+            sessions: BTreeMap::new(),
+            view: View {
+                active: Some(account),
+                clone_catalog: Some(gitrust_core::github::CloneCatalog {
+                    account,
+                    generation: 3,
+                    repositories: Vec::new().into(),
+                    next: Some(2),
+                    notice: None,
+                }),
+                ..View::default()
+            },
+        };
+        let stop = Cancellation::default();
+        let key = RepositoryKey::new("fixture", "project").expect("test repository");
+        for (selected, generation) in [(wrong, 3), (account, 2), (account, 3)] {
+            assert!(matches!(
+                worker.clone_from_catalog(
+                    selected,
+                    generation,
+                    key.clone(),
+                    "ignored".into(),
+                    &stop
+                ),
+                Err(Notice::InvalidInput)
+            ));
+        }
+        assert_eq!(
+            worker.load_clone_catalog(account, 3, 9, &stop),
+            Err(Notice::InvalidInput)
+        );
+    }
 
     #[test]
     fn reconnect_rejects_a_different_account_or_method_before_persistence() {

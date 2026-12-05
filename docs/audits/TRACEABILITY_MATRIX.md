@@ -63,6 +63,12 @@ This document links **every P0 item (`P0-01`..`P0-20`)**, **every P1 item (`P1-0
 | **P1-23** | Pre-commit & pre-push **oversized file warning (`>100 MiB`)** (per Q4 #2) | `2.18` | — | **Wave 3** | `gitrust-git/src/{write.rs,remote_ops.rs}`, `gitrust-ui/src/shell/{changes.rs,remotes.rs}` | Configurable-limit fixtures prove oversized staged blobs stop commits and oversized outgoing blobs stop HTTPS loopback pushes until explicitly approved. | Verified locally on Linux (T3.3) |
 | **P1-24** | Explicit user notification when **existing local Git hooks** are skipped for security reasons (per Q4 #3) | `2.16` | — | **Wave 1** | `gitrust-git/src/repository.rs`, `gitrust-core/src/workspaces.rs`, `gitrust-ui/src/shell/changes.rs` | Tests placing an executable `.git/hooks/pre-commit` in a disposable repo and verifying: (1) hook is NOT executed, and (2) `gitRUST` surfaces an explicit, clear security notice informing the user that local hooks were skipped. | Verified (Wave 1, `498f55a`) |
 
+### Wave 5 Trello follow-up
+
+| Card | Function | Evidence | Status |
+| --- | --- | --- | --- |
+| [T5.5](https://trello.com/c/fHNlvBFp) | Filter, refresh, page and select GitHub repositories in the native clone dialog. Clone by HTTPS or SSH URL from the same dialog. | Headless picker states and action routing, account and generation isolation, live public HTTPS clone, loopback SSH clone. | Implemented and verified locally on Linux. Live picker validation with a private disposable repository remains a release check. |
+
 ---
 
 ## 3. Wave 2 Verification Progress
