@@ -72,6 +72,13 @@ impl Coordinator {
                 None
             };
         self.changes.status = status.map(Arc::new);
+        if let Some(navigation) = &mut self.view.navigation {
+            navigation.worktree_dirty = self
+                .changes
+                .status
+                .as_ref()
+                .is_some_and(|status| !status.entries.is_empty());
+        }
         let notice = self.changes.result.take().or_else(|| {
             self.view
                 .changes

@@ -1310,3 +1310,76 @@ fn tag_transfer_uses_only_tag_refs_and_preserves_conflicting_tags() {
     assert!(refs.status.success());
     assert_eq!(refs.stdout, b"refs/tags/preview\nrefs/tags/v1\n");
 }
+
+#[test]
+fn reviewed_remote_branch_delete_uses_a_lease_and_updates_tracking() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let (fixture, engine, repo) = setup();
+    let remote_dir = server.directory.path().join("public.git");
+    let initial = fixture.oid("HEAD");
+    let update_remote = |id: &ObjectId| {
+        let output = fixture_command(fixture.path())
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .arg("push")
+            .arg("--")
+            .arg(&remote_dir)
+            .arg(format!("{}:refs/heads/topic", id.as_str()))
+            .output()
+            .expect("seed remote topic");
+        assert!(output.status.success(), "{output:?}");
+    };
+    update_remote(&initial);
+    add(&engine, &repo, "origin", server.url("public"));
+    let fetch = || {
+        run(
+            &engine,
+            &repo,
+            RemoteAction::Fetch(vec!["origin".into()], server.auth()),
+        )
+    };
+    let delete = |expected: &ObjectId| {
+        use gitrust_core::navigation::Reference;
+        RemoteAction::DeleteRemoteBranch {
+            remote: "origin".into(),
+            branch: Reference {
+                name: (&b"refs/remotes/origin/topic"[..]).into(),
+                label: "origin/topic".into(),
+                commit: expected.as_str().into(),
+                upstream: None,
+                divergence: None,
+                remote: true,
+                current: false,
+                occupied: false,
+            },
+            auth: server.auth(),
+        }
+    };
+    assert_eq!(fetch(), RemoteNotice::Fetched);
+    fixture.write("shared", "advanced\n");
+    let advanced = fixture.commit("advanced");
+    update_remote(&advanced);
+    assert_ne!(
+        run(&engine, &repo, delete(&initial)),
+        RemoteNotice::BranchDeleted
+    );
+    assert_eq!(fixture.oid("refs/remotes/origin/topic"), initial);
+    assert_eq!(fetch(), RemoteNotice::Fetched);
+    assert_eq!(fixture.oid("refs/remotes/origin/topic"), advanced);
+    assert_eq!(
+        run(&engine, &repo, delete(&advanced)),
+        RemoteNotice::BranchDeleted
+    );
+    for (cwd, name) in [
+        (fixture.path(), "refs/remotes/origin/topic"),
+        (remote_dir.as_path(), "refs/heads/topic"),
+    ] {
+        let result = fixture_command(cwd)
+            .args(["show-ref", "--verify", "--quiet", "--", name])
+            .status()
+            .expect("check ref deletion");
+        assert_eq!(result.code(), Some(1));
+    }
+    assert_eq!(fixture.oid("HEAD"), advanced);
+}

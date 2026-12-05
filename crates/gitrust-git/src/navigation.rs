@@ -51,10 +51,16 @@ pub enum RefMutation {
     Create(String, BranchSource),
     /// Switch to an existing local branch.
     Switch(RefTip),
+    /// Check out the exact commit without changing a branch reference.
+    CheckoutDetached(ObjectId),
+    /// Save tracked and untracked changes, then switch to the reviewed branch.
+    StashAndSwitch(RefTip),
     /// Rename a local branch.
     Rename(RefTip, String),
     /// Delete a branch integrated into HEAD.
     Delete(RefTip),
+    /// Explicitly confirmed deletion even when the branch tip is unmerged.
+    ForceDelete(RefTip),
     /// Apply a merge with fast-forward allowed and commit creation deferred.
     Merge(RefTip, CommitAuthor),
     /// Stage a squash merge for a later regular commit.
@@ -109,6 +115,8 @@ impl RefMutation {
         matches!(
             self,
             RefMutation::Switch(_)
+                | RefMutation::CheckoutDetached(_)
+                | RefMutation::StashAndSwitch(_)
                 | RefMutation::Merge(..)
                 | RefMutation::Squash(..)
                 | RefMutation::Finish(..)
@@ -191,6 +199,10 @@ pub enum NavigationOutcome {
     SquashConflicts,
     /// Working changes were saved in a new stash entry.
     Stashed,
+    /// Local changes were saved and the branch changed.
+    StashedAndSwitched,
+    /// The stash was created but the checkout could not be verified.
+    StashedSwitchBlocked,
     /// A stash entry was applied cleanly while remaining in the stash list.
     StashApplied,
     /// A stash entry was applied cleanly and removed from the stash list.
@@ -416,6 +428,19 @@ impl Runner<'_> {
             ))?;
         let (status, snapshot) =
             self.navigation_mutation_status(repo, width, expected, operation)?;
+        let result = self.apply_navigation(repo, width, cwd, &status, &snapshot, operation)?;
+        Ok(TaskValue::NavigationResult(result))
+    }
+
+    fn apply_navigation(
+        &mut self,
+        repo: &TrustedRepository,
+        width: usize,
+        cwd: &Path,
+        status: &RepositoryStatus,
+        snapshot: &NavigationSnapshot,
+        operation: &RefMutation,
+    ) -> Result<NavigationResult, GitError> {
         let result = match operation {
             RefMutation::Merge(tip, author) | RefMutation::Squash(tip, author) => {
                 let HeadState::Attached(_, head) = &snapshot.refs.head else {
@@ -427,10 +452,18 @@ impl Runner<'_> {
                 } else {
                     MergeMode::Standard
                 };
-                self.merge_object(repo, width, head, source, &status, author, mode)?
+                self.merge_object(repo, width, head, source, status, author, mode)?
+            }
+            RefMutation::CheckoutDetached(id) => {
+                self.require_commit(cwd, id, width)?;
+                self.switch_checkout(cwd, id.as_str(), true)?;
+                result(NavigationOutcome::BranchUpdated)
+            }
+            RefMutation::StashAndSwitch(tip) => {
+                self.stash_and_switch(repo, width, status, snapshot, tip)?
             }
             RefMutation::Stash(message) => {
-                self.stash_worktree(repo, width, &status, &snapshot.author, message.as_deref())?
+                self.stash_worktree(repo, width, status, &snapshot.author, message.as_deref())?
             }
             RefMutation::StashApply { index, expected_id } => {
                 self.stash_restore(repo, width, *index, expected_id, false)?
@@ -442,7 +475,7 @@ impl Runner<'_> {
                 self.stash_drop(repo, width, *index, expected_id)?
             }
             RefMutation::Finish(source, draft) => {
-                self.finish_merge(repo, width, &snapshot, source, draft)?
+                self.finish_merge(repo, width, snapshot, source, draft)?
             }
             RefMutation::CreateTag(name, id, message, author) => {
                 self.validate_ref_namespace(repo, "refs/tags", None)?;
@@ -485,20 +518,20 @@ impl Runner<'_> {
                 )?
             }
             RefMutation::ContinueSequencer(kind) => {
-                self.recover_sequencer(repo, width, *kind, "--continue", &snapshot.author, &status)?
+                self.recover_sequencer(repo, width, *kind, "--continue", &snapshot.author, status)?
             }
             RefMutation::SkipSequencer(kind) => {
-                self.recover_sequencer(repo, width, *kind, "--skip", &snapshot.author, &status)?
+                self.recover_sequencer(repo, width, *kind, "--skip", &snapshot.author, status)?
             }
             RefMutation::AbortSequencer(kind) => {
-                self.recover_sequencer(repo, width, *kind, "--abort", &snapshot.author, &status)?
+                self.recover_sequencer(repo, width, *kind, "--abort", &snapshot.author, status)?
             }
             _ => {
                 self.change_branch(cwd, &snapshot.refs, operation)?;
                 result(NavigationOutcome::BranchUpdated)
             }
         };
-        Ok(TaskValue::NavigationResult(result))
+        Ok(result)
     }
 
     fn navigation_mutation_status(
@@ -699,23 +732,7 @@ impl Runner<'_> {
                 if branch.occupied && !branch.current {
                     return Err(GitError::BranchOccupied);
                 }
-                let output = self.run(
-                    Some(cwd),
-                    GitCommandSpec::new(Builtin::Switch)
-                        .args([
-                            "--no-guess",
-                            "--no-overwrite-ignore",
-                            "--no-recurse-submodules",
-                            "--",
-                        ])
-                        .arg(short_local(&branch.name)?),
-                    &[],
-                    self.limits,
-                )?;
-                if !output.status.success() {
-                    return Err(GitError::BranchSwitchBlocked);
-                }
-                return Ok(());
+                return self.switch_checkout(cwd, short_local(&branch.name)?, false);
             }
             RefMutation::Rename(tip, name) => {
                 let branch = local_tip(snapshot, tip)?;
@@ -728,22 +745,83 @@ impl Runner<'_> {
                     .arg(short_local(&branch.name)?)
                     .arg(name)
             }
-            RefMutation::Delete(tip) => {
+            RefMutation::Delete(tip) | RefMutation::ForceDelete(tip) => {
                 let branch = local_tip(snapshot, tip)?;
                 if branch.occupied || branch.current {
                     return Err(GitError::BranchOccupied);
                 }
-                if !self.ancestor(cwd, &branch.id, head_id(&snapshot.head)?)? {
+                let force = matches!(operation, RefMutation::ForceDelete(_));
+                if !force && !self.ancestor(cwd, &branch.id, head_id(&snapshot.head)?)? {
                     return Err(GitError::BranchUnmerged);
                 }
                 GitCommandSpec::new(Builtin::Branch)
-                    .args(["--delete", "--"])
+                    .args([if force { "-D" } else { "--delete" }, "--"])
                     .arg(short_local(&branch.name)?)
             }
             _ => return Err(GitError::InvalidArgument("branch mutation")),
         };
         self.checked_local(cwd, command)?;
         Ok(())
+    }
+
+    fn switch_checkout(
+        &self,
+        cwd: &Path,
+        target: impl AsRef<std::ffi::OsStr>,
+        detached: bool,
+    ) -> Result<(), GitError> {
+        let command = GitCommandSpec::new(Builtin::Switch)
+            .args([
+                if detached { "--detach" } else { "--no-guess" },
+                "--no-overwrite-ignore",
+                "--no-recurse-submodules",
+                "--",
+            ])
+            .arg(target.as_ref());
+        if !self
+            .run(Some(cwd), command, &[], self.limits)?
+            .status
+            .success()
+        {
+            return Err(GitError::BranchSwitchBlocked);
+        }
+        Ok(())
+    }
+
+    fn stash_and_switch(
+        &mut self,
+        repo: &TrustedRepository,
+        width: usize,
+        status: &RepositoryStatus,
+        snapshot: &NavigationSnapshot,
+        tip: &RefTip,
+    ) -> Result<NavigationResult, GitError> {
+        let branch = local_tip(&snapshot.refs, tip)?;
+        if branch.current || branch.occupied {
+            return Err(GitError::BranchOccupied);
+        }
+        self.stash_worktree(
+            repo,
+            width,
+            status,
+            &snapshot.author,
+            Some("gitRUST Stash & Switch"),
+        )?;
+        let switched = self.branches(repo, width).and_then(|refs| {
+            if refs.head != snapshot.refs.head {
+                return Err(GitError::StaleSnapshot);
+            }
+            self.change_branch(
+                repo.repository().location(),
+                &refs,
+                &RefMutation::Switch(tip.clone()),
+            )
+        });
+        Ok(result(if switched.is_ok() {
+            NavigationOutcome::StashedAndSwitched
+        } else {
+            NavigationOutcome::StashedSwitchBlocked
+        }))
     }
 
     fn stash_worktree(
@@ -1242,8 +1320,11 @@ fn navigation_operation_allowed(merge: &MergeState, operation: &RefMutation) -> 
             MergeState::None,
             RefMutation::Create(..)
             | RefMutation::Switch(_)
+            | RefMutation::CheckoutDetached(_)
+            | RefMutation::StashAndSwitch(_)
             | RefMutation::Rename(..)
             | RefMutation::Delete(_)
+            | RefMutation::ForceDelete(_)
             | RefMutation::Merge(..)
             | RefMutation::Squash(..)
             | RefMutation::CherryPick(_)
@@ -1281,7 +1362,7 @@ fn result(outcome: NavigationOutcome) -> NavigationResult {
     }
 }
 
-fn tip_in<'a>(list: &'a BranchList, tip: &RefTip) -> Result<&'a BranchInfo, GitError> {
+pub(super) fn tip_in<'a>(list: &'a BranchList, tip: &RefTip) -> Result<&'a BranchInfo, GitError> {
     list.branches
         .iter()
         .find(|reference| {

@@ -502,6 +502,18 @@ impl ManagerUi {
         } else {
             ui.label(l.local("Loading local branches…", "Carregando branches locais…"));
         }
+        if let Some(branch) = self.navigation.remote_delete.take()
+            && let Some(view) = self.view.remotes.as_ref()
+            && let Some(remote) = view.entries.iter().find(|remote| {
+                let prefix = format!("refs/remotes/{}/", remote.name);
+                remote.push.is_some() && branch.name.starts_with(prefix.as_bytes())
+            })
+        {
+            self.remotes.open(
+                view,
+                super::remotes::Dialog::DeleteBranch(remote.clone(), branch),
+            );
+        }
         let github = &self.view.github;
         if github.workspace_repo.is_some()
             && ui

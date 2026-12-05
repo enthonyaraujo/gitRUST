@@ -1198,3 +1198,112 @@ fn tag_mutations_keep_byte_exact_names_and_require_the_reviewed_object() {
         );
     }
 }
+
+#[test]
+fn confirmed_force_delete_and_detached_checkout_preserve_the_current_branch() {
+    let fixture = Fixture::new(&[]);
+    fixture.write("tracked", "main\n");
+    let main = fixture.commit("base");
+    fixture.git(["switch", "-c", "topic"]);
+    fixture.write("tracked", "topic\n");
+    let detached = fixture.commit("topic");
+    fixture.git(["switch", "main"]);
+
+    let service = engine(EngineOptions::default());
+    let repo = trust(&service, fixture.path());
+    let topic = branch(&service, &repo, "refs/heads/topic");
+    assert!(matches!(
+        run(&service, &repo, RefMutation::Delete(topic.clone())),
+        Err(GitError::BranchUnmerged)
+    ));
+    let current = branch(&service, &repo, "refs/heads/main");
+    assert!(matches!(
+        run(&service, &repo, RefMutation::ForceDelete(current)),
+        Err(GitError::BranchOccupied)
+    ));
+    outcome(
+        run(&service, &repo, RefMutation::ForceDelete(topic)),
+        NavigationOutcome::BranchUpdated,
+    );
+    assert_eq!(fixture.oid("HEAD"), main);
+    assert!(
+        !branch_list(&service, &repo)
+            .branches
+            .iter()
+            .any(|ref_| ref_.name.as_bytes() == b"refs/heads/topic")
+    );
+
+    outcome(
+        run(
+            &service,
+            &repo,
+            RefMutation::CheckoutDetached(detached.clone()),
+        ),
+        NavigationOutcome::BranchUpdated,
+    );
+    assert_eq!(
+        branch_list(&service, &repo).head,
+        HeadState::Detached(detached)
+    );
+    assert_eq!(fixture.oid("refs/heads/main"), main);
+    assert_eq!(
+        fs::read(fixture.path().join("tracked")).expect("detached file"),
+        b"topic\n"
+    );
+}
+
+#[test]
+fn stash_and_switch_keeps_reviewed_work_when_checkout_succeeds_or_is_blocked() {
+    let fixture = Fixture::new(&[]);
+    fixture.write(".gitignore", "local.tmp\n");
+    fixture.write("tracked", "main\n");
+    let main = fixture.commit("base");
+    fixture.git(["config", "user.name", "Fixture"]);
+    fixture.git(["config", "user.email", "fixture@example.invalid"]);
+    fixture.git(["switch", "-c", "topic"]);
+    fixture.write("tracked", "topic\n");
+    fixture.write("local.tmp", "tracked in topic\n");
+    fixture.git(["add", "-f", "--", "local.tmp"]);
+    let topic_commit = fixture.commit("topic");
+    fixture.git(["switch", "main"]);
+
+    let service = engine(EngineOptions::default());
+    let repo = trust(&service, fixture.path());
+    let topic = branch(&service, &repo, "refs/heads/topic");
+    fixture.write("tracked", "staged\n");
+    fixture.git(["add", "--", "tracked"]);
+    fixture.write("untracked", "untracked work\n");
+    assert!(matches!(
+        run(&service, &repo, RefMutation::Switch(topic.clone())),
+        Err(GitError::BranchSwitchBlocked)
+    ));
+    outcome(
+        run(&service, &repo, RefMutation::StashAndSwitch(topic.clone())),
+        NavigationOutcome::StashedAndSwitched,
+    );
+    assert_eq!(fixture.oid("HEAD"), topic_commit);
+    assert_eq!(
+        fixture.git(["show", "stash@{0}^2:tracked"]).stdout,
+        b"staged\n"
+    );
+    assert_eq!(
+        fixture.git(["show", "stash@{0}^3:untracked"]).stdout,
+        b"untracked work\n"
+    );
+    fixture.git(["switch", "main"]);
+    fixture.write("tracked", "another change\n");
+    fixture.write("local.tmp", "ignored local bytes\n");
+    outcome(
+        run(&service, &repo, RefMutation::StashAndSwitch(topic)),
+        NavigationOutcome::StashedSwitchBlocked,
+    );
+    assert_eq!(fixture.oid("HEAD"), main);
+    assert_eq!(
+        fixture.git(["show", "stash@{0}:tracked"]).stdout,
+        b"another change\n"
+    );
+    assert_eq!(
+        fs::read(fixture.path().join("local.tmp")).expect("ignored file"),
+        b"ignored local bytes\n"
+    );
+}

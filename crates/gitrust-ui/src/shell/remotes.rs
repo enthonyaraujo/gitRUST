@@ -179,6 +179,7 @@ pub(super) enum Dialog {
     Fetch(Vec<Remote>),
     FetchTags(Remote),
     PushTags(Remote),
+    DeleteBranch(Remote, gitrust_core::navigation::Reference),
     Pull(Remote),
     Push(Remote),
     ForcePush {
@@ -623,7 +624,7 @@ impl RemoteUi {
         };
         let modal = if matches!(
             dialog,
-            Dialog::ForcePush { .. } | Dialog::Remove(_) | Dialog::Abort
+            Dialog::ForcePush { .. } | Dialog::Remove(_) | Dialog::DeleteBranch(..) | Dialog::Abort
         ) {
             c::destructive_dialog(
                 ui,
@@ -692,6 +693,29 @@ impl RemoteUi {
         );
     }
 
+    fn delete_fields(
+        &mut self,
+        ui: &mut Ui,
+        remote: &Remote,
+        branch: &gitrust_core::navigation::Reference,
+        linked: bool,
+        l: Language,
+    ) {
+        ui.strong(&branch.label);
+        endpoint_line(ui, &remote.name, remote.push.as_deref(), l);
+        ui.label(l.local(
+            "Delete this branch from the remote if its reviewed tip is unchanged.",
+            "Exclua a branch do remoto se a ponta revisada continuar igual.",
+        ));
+        self.auth.show(
+            ui,
+            remote.push.as_deref().is_some_and(ssh_url),
+            linked && remote.push.as_deref().is_some_and(github_https),
+            l,
+        );
+    }
+
+    #[allow(clippy::too_many_lines)] // Keep dialog variants and their fields together.
     fn form(
         &mut self,
         ui: &mut Ui,
@@ -761,6 +785,9 @@ impl RemoteUi {
             }
             Dialog::FetchTags(remote) => self.tag_transfer_fields(ui, remote, false, linked, l),
             Dialog::PushTags(remote) => self.tag_transfer_fields(ui, remote, true, linked, l),
+            Dialog::DeleteBranch(remote, branch) => {
+                self.delete_fields(ui, remote, branch, linked, l);
+            }
             Dialog::Pull(remote) => {
                 endpoint_line(ui, &remote.name, remote.fetch.as_deref(), l);
                 if let Some(current) = &view.current {
@@ -933,6 +960,11 @@ impl RemoteUi {
                 remote.name,
                 self.auth.take(remote.push.as_deref().is_some_and(ssh_url)),
             ),
+            Dialog::DeleteBranch(remote, branch) => Action::DeleteRemoteBranch {
+                remote: remote.name,
+                branch,
+                auth: self.auth.take(remote.push.as_deref().is_some_and(ssh_url)),
+            },
             Dialog::Pull(remote) => Action::Pull(
                 remote.name,
                 self.strategy,
@@ -1080,6 +1112,7 @@ fn dialog_title(dialog: &Dialog, l: Language) -> &'static str {
         Dialog::Fetch(_) => l.local("Confirm fetch", "Confirmar fetch"),
         Dialog::FetchTags(_) => l.local("Fetch tags", "Buscar tags"),
         Dialog::PushTags(_) => l.local("Push tags", "Enviar tags"),
+        Dialog::DeleteBranch(..) => l.local("Delete remote branch", "Excluir branch remota"),
         Dialog::Pull(_) => l.local("Confirm pull", "Confirmar pull"),
         Dialog::Push(_) => l.local("Confirm push", "Confirmar push"),
         Dialog::ForcePush { .. } => l.local("Force push with lease", "Forçar envio com lease"),
@@ -1095,6 +1128,8 @@ pub(super) fn notice_text(notice: RemoteNotice, l: Language) -> &'static str {
             "Configuração remota atualizada.",
         ),
         N::Fetched => l.local("Fetch completed.", "Fetch concluído."),
+        N::BranchDeleted => l.local("Remote branch deleted.", "Branch remota excluída."),
+        N::BranchDeletedRefreshRequired => l.local("Remote branch deleted. Fetch to refresh local tracking references.", "Branch remota excluída. Faça fetch para atualizar as referências locais."),
         N::Pushed => l.local("Push completed.", "Push concluído."),
         N::PushedWithoutTracking => l.local(
             "Push completed. Upstream could not be configured.",
@@ -1186,6 +1221,7 @@ fn actionable_notice(notice: RemoteNotice) -> bool {
         notice,
         RemoteNotice::Updated
             | RemoteNotice::Fetched
+            | RemoteNotice::BranchDeleted
             | RemoteNotice::Pushed
             | RemoteNotice::UpToDate
             | RemoteNotice::Integrated

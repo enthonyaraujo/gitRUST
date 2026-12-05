@@ -411,6 +411,7 @@ impl Worker {
                     | RemoteAction::FetchTags(_, current)
                     | RemoteAction::PushTags(_, current)
                     | RemoteAction::Pull(_, _, current)
+                    | RemoteAction::DeleteRemoteBranch { auth: current, .. }
                     | RemoteAction::Push { auth: current, .. } => *current = auth,
                     _ => return Err(Notice::InvalidInput),
                 }

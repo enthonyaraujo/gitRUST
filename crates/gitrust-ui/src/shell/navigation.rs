@@ -42,6 +42,9 @@ enum Form {
     Create(BranchBase),
     Rename(Reference),
     Delete(Reference),
+    ForceDelete(Reference),
+    CheckoutDetached(String),
+    StashAndSwitch(Reference),
     CreateTag(String),
     DeleteTag(Tag),
     Merge(Reference),
@@ -75,6 +78,8 @@ pub(super) struct NavigationUi {
     pane: Pane,
     branch_query: String,
     branch_context: Option<(egui::Id, egui::Pos2)>,
+    switch_attempt: Option<(u64, Reference)>,
+    pub(super) remote_delete: Option<Reference>,
     choose_query: String,
     compare_waiting: bool,
     stash_waiting: bool,
@@ -285,6 +290,7 @@ impl NavigationUi {
                                 self.open(view, Form::Create(BranchBase::Ref(entry.clone())));
                                 ui.close();
                             } else if !entry.current && !entry.occupied {
+                                self.switch_attempt = Some((view.identity, entry.clone()));
                                 switch = Some(intent(view, Command::Switch(entry.clone())));
                                 ui.close();
                             }
@@ -335,6 +341,7 @@ impl NavigationUi {
             self.open(view, Form::Delete(entry.clone()));
             ui.close();
         }
+        self.advanced_branch_actions(ui, view, entry, enabled, l);
         if ui
             .add_enabled(
                 enabled,
@@ -344,6 +351,50 @@ impl NavigationUi {
         {
             self.open(view, Form::Create(BranchBase::Ref(entry.clone())));
             ui.close();
+        }
+    }
+
+    fn advanced_branch_actions(
+        &mut self,
+        ui: &mut Ui,
+        view: &NavigationView,
+        branch: &Reference,
+        enabled: bool,
+        l: Language,
+    ) {
+        if branch.remote {
+            if ui
+                .add_enabled(
+                    enabled,
+                    Button::new(l.local("Delete remote branch…", "Excluir branch remota…")),
+                )
+                .clicked()
+            {
+                self.remote_delete = Some(branch.clone());
+                ui.close();
+            }
+        } else if !branch.current && !branch.occupied {
+            if ui
+                .add_enabled(
+                    enabled,
+                    Button::new(l.local("Force delete…", "Forçar exclusão…")),
+                )
+                .clicked()
+            {
+                self.open(view, Form::ForceDelete(branch.clone()));
+                ui.close();
+            }
+            if view.worktree_dirty
+                && ui
+                    .add_enabled(
+                        enabled,
+                        Button::new(l.local("Stash & Switch…", "Guardar e trocar…")),
+                    )
+                    .clicked()
+            {
+                self.open(view, Form::StashAndSwitch(branch.clone()));
+                ui.close();
+            }
         }
     }
 
@@ -436,6 +487,19 @@ impl NavigationUi {
         l: Language,
         p: Palette,
     ) -> Option<NavigationIntent> {
+        if view.notice == Some(NavigationNotice::SwitchBlocked)
+            && let Some((identity, branch)) = self.switch_attempt.take()
+            && view.identity == identity
+            && view.worktree_dirty
+            && view.merge == Merge::None
+            && self.form.is_none()
+            && view
+                .refs
+                .iter()
+                .any(|now| *now == branch && !now.occupied && !now.current)
+        {
+            self.open(view, Form::StashAndSwitch(branch));
+        }
         if self.stash_waiting && self.form.is_none() {
             return self.stash_dialog(ui, view, l, p);
         }
@@ -463,6 +527,7 @@ impl NavigationUi {
             form,
             Form::DropStash { .. }
                 | Form::Delete(_)
+                | Form::ForceDelete(_)
                 | Form::DeleteTag(_)
                 | Form::Abort { .. }
                 | Form::AbortSequencer(_)
@@ -563,6 +628,9 @@ impl NavigationUi {
             Form::Create(base) => Command::Create(self.input.trim().to_owned(), base),
             Form::Rename(branch) => Command::Rename(branch, self.input.trim().to_owned()),
             Form::Delete(branch) => Command::Delete(branch),
+            Form::ForceDelete(branch) => Command::ForceDelete(branch),
+            Form::CheckoutDetached(id) => Command::CheckoutDetached(id),
+            Form::StashAndSwitch(branch) => Command::StashAndSwitch(branch),
             Form::Merge(branch) => Command::Merge(branch, self.author.clone()),
             Form::Squash(branch) => Command::Squash(branch, self.author.clone()),
             Form::Rebase(branch) => Command::Rebase(branch),
@@ -778,6 +846,7 @@ impl NavigationUi {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // Keep the navigation form variants together.
     fn form_content(
         &mut self,
         ui: &mut Ui,
@@ -797,6 +866,27 @@ impl NavigationUi {
                     "{} {}",
                     l.local("Delete the integrated branch", "Excluir a branch integrada"),
                     branch.label
+                ));
+            }
+            Form::ForceDelete(branch) => {
+                ui.strong(&branch.label);
+                ui.colored_label(
+                    p.warning,
+                    l.local(
+                        "Delete this local branch even if it has unmerged commits?",
+                        "Excluir esta branch local mesmo se houver commits fora da branch atual?",
+                    ),
+                );
+            }
+            Form::CheckoutDetached(id) => {
+                ui.monospace(id);
+                ui.label(l.local("Check out this commit in detached HEAD. Create a branch to keep any new commits.", "Abra este commit em HEAD destacado. Crie uma branch para guardar novos commits."));
+            }
+            Form::StashAndSwitch(branch) => {
+                ui.strong(&branch.label);
+                ui.label(l.local(
+                    "Save tracked and untracked changes in a stash and switch to this branch. The stash stays available if checkout fails.",
+                    "Guarde alterações rastreadas e não rastreadas em um stash e troque de branch. O stash fica disponível se a troca falhar.",
                 ));
             }
             Form::Merge(branch) => {
@@ -919,6 +1009,9 @@ fn form_heading(form: &Form, l: Language) -> &'static str {
         Form::Create(_) => l.local("Create branch", "Criar branch"),
         Form::Rename(_) => l.local("Rename branch", "Renomear branch"),
         Form::Delete(_) => l.local("Delete integrated branch", "Excluir branch integrada"),
+        Form::ForceDelete(_) => l.local("Force delete branch", "Forçar exclusão da branch"),
+        Form::CheckoutDetached(_) => l.local("Check out detached HEAD", "Abrir HEAD destacado"),
+        Form::StashAndSwitch(_) => l.local("Stash & Switch", "Guardar e trocar"),
         Form::Merge(_) => l.local("Review merge", "Revisar merge"),
         Form::Squash(_) => l.local("Confirm squash merge", "Confirmar merge com squash"),
         Form::Rebase(_) => l.local("Confirm rebase", "Confirmar rebase"),
@@ -1050,6 +1143,8 @@ fn notice_text(notice: NavigationNotice, l: Language) -> &'static str {
             "Working changes saved in a local stash",
             "Alterações guardadas em um stash local",
         ),
+        N::StashedAndSwitched => l.local("Changes stashed and branch switched.", "Alterações guardadas e branch trocada."),
+        N::StashedSwitchBlocked => l.local("Changes were stashed. Check the current branch before retrying checkout.", "As alterações foram guardadas. Confira a branch atual antes de tentar a troca de novo."),
         N::StashApplied => l.local(
             "Stash applied to the working tree.",
             "Stash aplicado na árvore de trabalho.",
@@ -1147,6 +1242,7 @@ fn actionable_notice(notice: NavigationNotice) -> bool {
             | NavigationNotice::FastForward
             | NavigationNotice::SquashStaged
             | NavigationNotice::Stashed
+            | NavigationNotice::StashedAndSwitched
             | NavigationNotice::StashApplied
             | NavigationNotice::StashPopped
             | NavigationNotice::StashDropped

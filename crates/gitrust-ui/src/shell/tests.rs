@@ -2267,3 +2267,86 @@ fn history_tag_badge_offers_creation_and_confirms_deletion() {
             && matches!(intent.command, NavigationCommand::DeleteTag(ref reviewed) if reviewed == &tag)
     ));
 }
+
+#[test]
+fn history_checkout_detached_dispatches_only_after_confirmation() {
+    use gitrust_core::navigation::NavigationCommand;
+
+    let ctx = Context::default();
+    let selected = "2".repeat(40);
+    let mut shell = setup_history_menu_fixture(&ctx, &selected);
+    let row = history_widget(&ctx, &mut shell, 0.1, "Merge · Join topic");
+    let _ = shell.take_repository_action();
+    history_click(&ctx, &mut shell, row, egui::PointerButton::Secondary, 0.2);
+    let _ = shell.take_repository_action();
+    let checkout = history_widget(&ctx, &mut shell, 0.3, "Check out commit…");
+    history_click(
+        &ctx,
+        &mut shell,
+        checkout,
+        egui::PointerButton::Primary,
+        0.4,
+    );
+    assert!(!matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Navigate(intent)) if matches!(intent.command, NavigationCommand::CheckoutDetached(_))
+    ));
+    let _ = render(&ctx, &mut shell, input(0.5));
+    let confirm = history_widget(&ctx, &mut shell, 0.6, "Check out detached HEAD");
+    history_click(&ctx, &mut shell, confirm, egui::PointerButton::Primary, 0.7);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Navigate(intent)) if intent.version == 17
+            && matches!(&intent.command, NavigationCommand::CheckoutDetached(id) if id == &selected)
+    ));
+}
+
+#[test]
+fn branch_force_delete_is_confirmed_and_dirty_checkout_offers_a_stash() {
+    use gitrust_core::navigation::{NavigationCommand, Reference};
+
+    let ctx = Context::default();
+    let mut shell = setup_history_menu_fixture(&ctx, &"2".repeat(40));
+    let branch = Reference {
+        name: (&b"refs/heads/topic"[..]).into(),
+        label: "topic".into(),
+        commit: "3".repeat(40),
+        upstream: None,
+        divergence: None,
+        remote: false,
+        current: false,
+        occupied: false,
+    };
+    let view = shell
+        .managed
+        .as_mut()
+        .expect("managed workspace")
+        .view
+        .navigation
+        .as_mut()
+        .expect("navigation view");
+    view.refs = [branch.clone()].into();
+    view.worktree_dirty = true;
+    shell.open_popup = Some(commands::BRANCH_POPUP);
+    let _ = render(&ctx, &mut shell, input(0.1));
+    let row = history_widget(&ctx, &mut shell, 0.2, "topic");
+    let _ = shell.take_repository_action();
+    history_click(&ctx, &mut shell, row, egui::PointerButton::Secondary, 0.3);
+    let _ = shell.take_repository_action();
+    let _ = history_widget(&ctx, &mut shell, 0.4, "Stash & Switch…");
+    let force = history_widget(&ctx, &mut shell, 0.5, "Force delete…");
+    history_click(&ctx, &mut shell, force, egui::PointerButton::Primary, 0.6);
+    assert!(!matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Navigate(intent)) if matches!(intent.command, NavigationCommand::ForceDelete(_))
+    ));
+    let _ = render(&ctx, &mut shell, input(0.7));
+    let _ = history_widget(&ctx, &mut shell, 0.8, "Cancel");
+    let confirm = history_widget(&ctx, &mut shell, 0.9, "Force delete branch");
+    history_click(&ctx, &mut shell, confirm, egui::PointerButton::Primary, 1.0);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Navigate(intent)) if intent.version == 17
+            && matches!(&intent.command, NavigationCommand::ForceDelete(tip) if tip == &branch)
+    ));
+}

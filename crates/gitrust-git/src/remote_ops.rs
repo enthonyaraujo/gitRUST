@@ -315,13 +315,28 @@ impl Runner<'_> {
         {
             return Err(GitError::StaleSnapshot);
         }
+        self.execute_remote_action(repo, width, request, &snapshot)
+    }
+
+    fn execute_remote_action(
+        &mut self,
+        repo: &TrustedRepository,
+        width: usize,
+        request: &RemoteRequest,
+        snapshot: &RemoteSnapshot,
+    ) -> Result<TaskValue, GitError> {
         let result = match &request.action {
             RemoteAction::Fetch(names, auth) => {
-                self.fetch_all(repo, request, &snapshot, names, auth)?
+                self.fetch_all(repo, request, snapshot, names, auth)?
             }
             RemoteAction::FetchTags(name, auth) | RemoteAction::PushTags(name, auth) => {
-                self.transfer_tags(repo, request, selected(&snapshot, name)?, auth)?
+                self.transfer_tags(repo, request, selected(snapshot, name)?, auth)?
             }
+            RemoteAction::DeleteRemoteBranch {
+                remote,
+                branch,
+                auth,
+            } => self.delete_remote_branch(repo, width, request, remote, branch, auth)?,
             RemoteAction::Pull(name, integration, auth) => {
                 self.pull(repo, width, request, name, *integration, auth)?
             }
@@ -376,7 +391,7 @@ impl Runner<'_> {
                         "operation in progress",
                     ));
                 }
-                self.edit_remote(repo, &snapshot, operation)?;
+                self.edit_remote(repo, snapshot, operation)?;
                 RemoteResult::new(RemoteNotice::Updated)
             }
         };
@@ -722,6 +737,81 @@ impl Runner<'_> {
             false,
         )?;
         Ok(())
+    }
+
+    fn delete_remote_branch(
+        &mut self,
+        repo: &TrustedRepository,
+        width: usize,
+        request: &RemoteRequest,
+        name: &str,
+        branch: &gitrust_core::navigation::Reference,
+        auth: &Auth,
+    ) -> Result<RemoteResult, GitError> {
+        remote_name(name)?;
+        let location = repo.repository().location();
+        let remote = selected(&request.expected, name)?;
+        let endpoint = endpoint(remote.push.as_deref())?;
+        let prefix = format!("refs/remotes/{name}/");
+        let short = branch
+            .name
+            .strip_prefix(prefix.as_bytes())
+            .ok_or(GitError::InvalidReference)?;
+        if !branch.remote || short == b"HEAD" {
+            return Err(GitError::InvalidReference);
+        }
+        let mut target = b"refs/heads/".to_vec();
+        target.extend_from_slice(short);
+        ReferenceName::new(&target)?;
+        let tip = crate::RefTip {
+            name: ReferenceName::new(&branch.name)?,
+            id: ObjectId::new(&branch.commit)?,
+        };
+        let refs = self.branches(repo, width)?;
+        let reviewed = navigation::tip_in(&refs, &tip)?;
+        if !reviewed.remote_tracking || reviewed.symbolic {
+            return Err(GitError::InvalidReference);
+        }
+        self.validate_tracking_refs(repo, name)?;
+        repo.validate_reflogs(self.control)?;
+
+        let mut lease = b"--force-with-lease=".to_vec();
+        lease.extend_from_slice(&target);
+        lease.push(b':');
+        lease.extend_from_slice(tip.id.as_str().as_bytes());
+        target.insert(0, b':');
+        let command = GitCommandSpec::new(Builtin::Push)
+            .args([
+                "--porcelain",
+                "--no-verify",
+                "--no-follow-tags",
+                "--recurse-submodules=no",
+            ])
+            .arg(path_from_bytes(&lease)?.into_os_string())
+            .args(["--", endpoint.as_str()])
+            .arg(path_from_bytes(&target)?.into_os_string());
+        self.transfer(location, command, &endpoint, auth, request, true)?;
+
+        let tracking = GitCommandSpec::new(Builtin::UpdateRef)
+            .args(["--no-deref", "-d", "--"])
+            .arg(path_from_bytes(tip.name.as_bytes())?.into_os_string())
+            .arg(tip.id.as_str());
+        let updated = self.checked_local(location, tracking).is_ok()
+            || self
+                .run(
+                    Some(location),
+                    GitCommandSpec::new(Builtin::ShowRef)
+                        .args(["--verify", "--quiet", "--"])
+                        .arg(path_from_bytes(tip.name.as_bytes())?.into_os_string()),
+                    &[],
+                    self.limits,
+                )
+                .is_ok_and(|out| out.status.code() == Some(1));
+        Ok(RemoteResult::new(if updated {
+            RemoteNotice::BranchDeleted
+        } else {
+            RemoteNotice::BranchDeletedRefreshRequired
+        }))
     }
 
     fn transfer_tags(

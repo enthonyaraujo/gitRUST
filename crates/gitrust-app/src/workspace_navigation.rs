@@ -178,10 +178,17 @@ impl Coordinator {
                 source(base).map(|base| RefMutation::Create(name, base))
             }
             NavigationCommand::Switch(branch) => tip(&branch).map(RefMutation::Switch),
+            NavigationCommand::CheckoutDetached(id) => {
+                ObjectId::new(&id).map(RefMutation::CheckoutDetached)
+            }
+            NavigationCommand::StashAndSwitch(branch) => {
+                tip(&branch).map(RefMutation::StashAndSwitch)
+            }
             NavigationCommand::Rename(branch, name) => {
                 tip(&branch).map(|branch| RefMutation::Rename(branch, name))
             }
             NavigationCommand::Delete(branch) => tip(&branch).map(RefMutation::Delete),
+            NavigationCommand::ForceDelete(branch) => tip(&branch).map(RefMutation::ForceDelete),
             NavigationCommand::CreateTag {
                 name,
                 commit,
@@ -367,6 +374,11 @@ impl Coordinator {
         view.version = self.navigation.version;
         view.identity = self.navigation.identity;
         view.busy = false;
+        view.worktree_dirty = self
+            .changes
+            .status
+            .as_ref()
+            .is_some_and(|status| !status.entries.is_empty());
         let upstream = summary
             .refs
             .branches
@@ -637,6 +649,8 @@ fn notice(outcome: NavigationOutcome) -> NavigationNotice {
         NavigationOutcome::SquashStaged => NavigationNotice::SquashStaged,
         NavigationOutcome::SquashConflicts => NavigationNotice::SquashConflicts,
         NavigationOutcome::Stashed => NavigationNotice::Stashed,
+        NavigationOutcome::StashedAndSwitched => NavigationNotice::StashedAndSwitched,
+        NavigationOutcome::StashedSwitchBlocked => NavigationNotice::StashedSwitchBlocked,
         NavigationOutcome::StashApplied => NavigationNotice::StashApplied,
         NavigationOutcome::StashPopped => NavigationNotice::StashPopped,
         NavigationOutcome::StashDropped => NavigationNotice::StashDropped,

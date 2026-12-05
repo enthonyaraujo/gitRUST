@@ -59,6 +59,8 @@ pub enum RemoteNotice {
     Fetched,
     Pushed,
     PushedWithoutTracking,
+    BranchDeleted,
+    BranchDeletedRefreshRequired,
     UpToDate,
     Integrated,
     MergePending,
@@ -131,6 +133,11 @@ pub enum RemoteAction {
     Fetch(Vec<String>, Auth),
     FetchTags(String, Auth),
     PushTags(String, Auth),
+    DeleteRemoteBranch {
+        remote: String,
+        branch: crate::navigation::Reference,
+        auth: Auth,
+    },
     Pull(String, Integration, Auth),
     Push {
         remote: String,

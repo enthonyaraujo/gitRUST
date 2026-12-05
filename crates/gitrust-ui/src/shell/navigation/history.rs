@@ -232,7 +232,7 @@ impl NavigationUi {
                                 {
                                     action = Some(selected);
                                 }
-                                self.tag_actions(ui, view, entry, writable, l);
+                                self.commit_actions(ui, view, entry, writable, l);
                             });
                         });
                     }
@@ -241,7 +241,7 @@ impl NavigationUi {
         action
     }
 
-    fn tag_actions(
+    fn commit_actions(
         &mut self,
         ui: &mut Ui,
         view: &NavigationView,
@@ -253,6 +253,13 @@ impl NavigationUi {
         let enabled = writable && !view.busy && view.merge == Merge::None;
         ui.add_enabled_ui(enabled, |ui| {
             let id = &entry.revision.id;
+            if ui
+                .button(l.local("Check out commit…", "Abrir commit…"))
+                .clicked()
+            {
+                self.open(view, Form::CheckoutDetached(id.clone()));
+                ui.close();
+            }
             if ui.button(l.local("Create tag…", "Criar tag…")).clicked() {
                 self.open(view, Form::CreateTag(id.clone()));
                 ui.close();

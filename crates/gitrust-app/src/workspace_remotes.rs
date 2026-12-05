@@ -121,6 +121,7 @@ impl Coordinator {
                 Some((Some(name), false))
             }
             RemoteAction::PushTags(remote, auth)
+            | RemoteAction::DeleteRemoteBranch { remote, auth, .. }
             | RemoteAction::Push { remote, auth, .. }
             | RemoteAction::ForcePushWithLease { remote, auth, .. }
                 if matches!(auth.credential, Credential::LinkedAccount) =>
