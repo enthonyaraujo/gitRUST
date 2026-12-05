@@ -403,6 +403,8 @@ pub enum ChangesCommand {
     },
     /// Open a specific repository-relative file in the configured external editor.
     OpenInEditor(PathBuf),
+    /// Select a repository-relative file in the system file manager.
+    RevealFile(PathBuf),
 }
 
 /// An edit of the root ignore file.

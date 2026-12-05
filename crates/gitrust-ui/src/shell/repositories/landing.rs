@@ -146,7 +146,7 @@ fn suggestion(
                             }),
                         );
                         ui.visuals_mut().hyperlink_color = p.accent;
-                        if ui.link(l.local("Options", "Opções")).clicked() {
+                        if c::link(ui, l.local("Options", "Opções")).clicked() {
                             clicked = Some(Command::Settings);
                         }
                     });

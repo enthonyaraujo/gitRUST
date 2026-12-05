@@ -19,9 +19,10 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use eframe::wgpu::rwh::{HasDisplayHandle as _, RawDisplayHandle};
+use gitrust_core::workspaces::WorkspaceLayout;
 use gitrust_core::{
-    AppMetadata, AppState, DEFAULT_WINDOW_SIZE, GraphicsDiagnostics, HostDiagnostics,
-    MIN_WINDOW_SIZE, PACKAGE_NAME, WindowSessionProtocol,
+    AppMetadata, AppState, GraphicsDiagnostics, HostDiagnostics, MIN_WINDOW_SIZE, PACKAGE_NAME,
+    WindowSessionProtocol,
 };
 use gitrust_ui::{Desktop, DiagnosticView, Language, UiOptions};
 
@@ -320,6 +321,8 @@ struct GitRustApp {
     focus: bool,
     last_preferences: gitrust_core::workspaces::Preferences,
     preference_overrides: [bool; 3],
+    layout: WorkspaceLayout,
+    restore_position: Option<[u16; 2]>,
 }
 
 impl GitRustApp {
@@ -329,6 +332,7 @@ impl GitRustApp {
         smoke_test: Option<SmokeTestOptions>,
         ui_options: UiOptions,
         oauth: Option<browser_oauth::Inbox>,
+        layout: WorkspaceLayout,
     ) -> Self {
         let protocol = detect_verified_session_protocol(cc);
         let host = HostDiagnostics::from_protocol(protocol);
@@ -348,6 +352,7 @@ impl GitRustApp {
         let mut view = Desktop::new(&cc.egui_ctx, ui_options);
         let workspaces = (ui_options.diagnostics.is_none() && smoke_test.is_none()).then(|| {
             view.enable_repository_management();
+            view.restore_layout(layout);
             workspaces::Workspaces::start(&cc.egui_ctx, oauth)
         });
         let last_preferences = view.preferences();
@@ -364,6 +369,10 @@ impl GitRustApp {
             focus: false,
             last_preferences,
             preference_overrides,
+            layout,
+            restore_position: (protocol != WindowSessionProtocol::Wayland)
+                .then_some(layout.position)
+                .flatten(),
         }
     }
 
@@ -432,6 +441,63 @@ impl GitRustApp {
     }
 }
 
+impl GitRustApp {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn record_layout(&mut self, ctx: &egui::Context) {
+        let (rect, outer, monitor, maximized, fullscreen) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (
+                viewport.inner_rect,
+                viewport.outer_rect,
+                viewport.monitor_size,
+                viewport.maximized,
+                viewport.fullscreen,
+            )
+        });
+        if let Some(monitor) = monitor
+            && let Some([x, y]) = self.restore_position.take()
+            && maximized != Some(true)
+        {
+            let position = egui::pos2(
+                f32::from(x).min((monitor.x - 96.0).max(0.0)),
+                f32::from(y).min((monitor.y - 64.0).max(0.0)),
+            );
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+        }
+        if let Some(maximized) = maximized {
+            self.layout.maximized = maximized;
+        }
+        if !self.layout.maximized
+            && fullscreen != Some(true)
+            && let Some(rect) = rect
+        {
+            self.layout.width = rect.width().round() as u16;
+            self.layout.height = rect.height().round() as u16;
+            if self.state.host.session_protocol != WindowSessionProtocol::Wayland
+                && let Some(outer) = outer
+            {
+                self.layout.position =
+                    Some([outer.min.x.round() as u16, outer.min.y.round() as u16]);
+            }
+        }
+        let (sidebar, split) = self.view.current_layout();
+        self.layout.sidebar = sidebar;
+        self.layout.split_diff = split;
+        self.layout = self.layout.clamped();
+    }
+}
+
+impl Drop for GitRustApp {
+    fn drop(&mut self) {
+        if self.workspaces.is_some()
+            && let Ok(store) = gitrust_storage::Store::discover()
+            && store.save_layout(self.layout).is_err()
+        {
+            tracing::warn!("Could not save workspace layout");
+        }
+    }
+}
+
 fn interactive_preference_overrides(
     args: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> [bool; 3] {
@@ -476,6 +542,9 @@ impl eframe::App for GitRustApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let events = self.view.show(ui, &self.state);
+        if self.workspaces.is_some() {
+            self.record_layout(ui.ctx());
+        }
         if let Some(workspaces) = &self.workspaces {
             if let Some(action) = self.view.take_repository_action() {
                 workspaces.send(action);
@@ -523,7 +592,10 @@ impl eframe::App for GitRustApp {
     }
 }
 
-fn build_native_options(initial_size_override: Option<[f32; 2]>) -> eframe::NativeOptions {
+fn build_native_options(
+    initial_size_override: Option<[f32; 2]>,
+    layout: WorkspaceLayout,
+) -> eframe::NativeOptions {
     let metadata = AppMetadata::new(CARGO_VERSION);
 
     let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
@@ -534,7 +606,8 @@ fn build_native_options(initial_size_override: Option<[f32; 2]>) -> eframe::Nati
             .unwrap_or(eframe::wgpu::PowerPreference::LowPower);
     }
 
-    let initial_size = initial_size_override.unwrap_or(DEFAULT_WINDOW_SIZE);
+    let initial_size =
+        initial_size_override.unwrap_or([f32::from(layout.width), f32::from(layout.height)]);
     let viewport = egui::ViewportBuilder::default()
         .with_title(metadata.window_title())
         .with_decorations(true)
@@ -546,6 +619,7 @@ fn build_native_options(initial_size_override: Option<[f32; 2]>) -> eframe::Nati
                 size[1].min(MIN_WINDOW_SIZE[1]),
             ]
         }))
+        .with_maximized(layout.maximized)
         .with_resizable(true);
 
     eframe::NativeOptions {
@@ -584,6 +658,61 @@ fn run_internal_helper() -> Option<ExitCode> {
     gitrust_git::ssh_bridge()
 }
 
+fn run_interactive(metadata: AppMetadata, options: UiOptions) -> ExitCode {
+    init_logging();
+    let instance = if options.diagnostics.is_some() {
+        None
+    } else {
+        match browser_oauth::start() {
+            Ok(Some(instance)) => Some(instance),
+            Ok(None) => {
+                #[cfg(target_os = "linux")]
+                if !browser_oauth::focus_existing() {
+                    return ExitCode::FAILURE;
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(_) => {
+                tracing::warn!("GitHub browser callback is unavailable in this session");
+                None
+            }
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let oauth = instance.as_ref().map(browser_oauth::Instance::inbox);
+    #[cfg(not(target_os = "linux"))]
+    let oauth = instance.and(None);
+    let layout = if options.diagnostics.is_none() {
+        gitrust_storage::Store::discover()
+            .and_then(|store| store.load_layout())
+            .unwrap_or_default()
+    } else {
+        WorkspaceLayout::default()
+    };
+    let native_options = build_native_options(None, layout);
+    #[cfg(target_os = "linux")]
+    let primary = instance.as_ref();
+    match eframe::run_native(
+        PACKAGE_NAME,
+        native_options,
+        Box::new(move |cc| {
+            #[cfg(target_os = "linux")]
+            if let Some(primary) = primary {
+                primary.bind_viewport(&cc.egui_ctx);
+            }
+            Ok(Box::new(GitRustApp::new(
+                cc, metadata, None, options, oauth, layout,
+            )))
+        }),
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to run gitRUST desktop window");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     install_panic_hook(gitrust_storage::Store::discover().ok());
     if let Some(code) = run_internal_helper() {
@@ -608,45 +737,12 @@ fn main() -> ExitCode {
             print_help(&metadata);
             ExitCode::SUCCESS
         }
-        LaunchMode::Interactive(options) => {
-            init_logging();
-            let instance = if options.diagnostics.is_some() {
-                None
-            } else {
-                match browser_oauth::start() {
-                    Ok(Some(instance)) => Some(instance),
-                    Ok(None) => return ExitCode::SUCCESS,
-                    Err(_) => {
-                        tracing::warn!("GitHub browser callback is unavailable in this session");
-                        None
-                    }
-                }
-            };
-            #[cfg(target_os = "linux")]
-            let oauth = instance.as_ref().map(browser_oauth::Instance::inbox);
-            #[cfg(not(target_os = "linux"))]
-            let oauth = instance.and(None);
-            let native_options = build_native_options(None);
-            match eframe::run_native(
-                PACKAGE_NAME,
-                native_options,
-                Box::new(move |cc| {
-                    Ok(Box::new(GitRustApp::new(
-                        cc, metadata, None, options, oauth,
-                    )))
-                }),
-            ) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(err) => {
-                    tracing::error!(error = %err, "Failed to run gitRUST desktop window");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        LaunchMode::Interactive(options) => run_interactive(metadata, options),
         LaunchMode::SmokeTest(smoke_opts, options) => {
             init_logging();
             // Wayland compositors may decline programmatic resize requests.
-            let native_options = build_native_options(smoke_opts.initial_size);
+            let native_options =
+                build_native_options(smoke_opts.initial_size, WorkspaceLayout::default());
             match eframe::run_native(
                 PACKAGE_NAME,
                 native_options,
@@ -657,6 +753,7 @@ fn main() -> ExitCode {
                         Some(smoke_opts),
                         options,
                         None,
+                        WorkspaceLayout::default(),
                     )))
                 }),
             ) {

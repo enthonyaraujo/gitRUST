@@ -385,7 +385,7 @@ impl RemoteUi {
             if ui
                 .add_enabled(
                     remote.fetch.is_some(),
-                    Button::new(format!("Fetch {}", remote.name)),
+                    Button::new(format!("{} {}", l.text(Text::Fetch), remote.name)),
                 )
                 .clicked()
             {
@@ -1323,5 +1323,39 @@ mod tests {
         let auth = form.take(false);
         assert!(matches!(auth.credential, Credential::Password { .. }));
         assert!(form.password.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod workspace_switch_tests {
+    use gitrust_core::workspaces::{Checkout, RepositorySafety, RepositoryView, Workspace};
+
+    #[test]
+    fn switching_repositories_clears_the_checked_remote_batch() {
+        let mut shell = crate::Desktop::new(&egui::Context::default(), crate::UiOptions::default());
+        shell.enable_repository_management();
+        let view = |path: &str| RepositoryView {
+            active: Some(Workspace {
+                path: path.into(),
+                checkout: Checkout::Branch("main".into()),
+                has_remote: true,
+                changes: None,
+                safety: RepositorySafety::default(),
+            }),
+            ..RepositoryView::default()
+        };
+        shell.set_repository_view(view("/first"));
+        shell
+            .managed
+            .as_mut()
+            .expect("managed")
+            .remotes
+            .batch
+            .insert("origin".into());
+        shell.set_repository_view(view("/second"));
+        assert_eq!(
+            shell.managed.as_ref().expect("managed").remotes.batch.len(),
+            0
+        );
     }
 }

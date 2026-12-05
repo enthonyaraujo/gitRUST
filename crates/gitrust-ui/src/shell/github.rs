@@ -4,7 +4,8 @@ use egui::{Button, ColorImage, ComboBox, RichText, ScrollArea, TextEdit, Texture
 use gitrust_core::{
     github::{
         Account, AccountId, Action, AuthMethod, Avatar, BrowserState, Connection, CreatePull,
-        CreateRepository, Notice, Publish, PullFilter, Repository, RepositoryKey, View,
+        CreateRepository, Notice, Publish, PullFilter, PullRequest, Repository, RepositoryKey,
+        View,
     },
     workspaces::RepositoryAction,
 };
@@ -36,6 +37,33 @@ enum Form {
     Disconnect(AccountId),
 }
 
+struct ListProjection<T, K> {
+    source: Arc<[T]>,
+    key: K,
+    visible: Arc<[usize]>,
+}
+
+fn projected_rows<T, K: Eq>(
+    cache: &mut Option<ListProjection<T, K>>,
+    source: &Arc<[T]>,
+    key: K,
+    project: impl FnOnce(&[T], &K) -> Vec<usize>,
+) -> Arc<[usize]> {
+    if let Some(cache) = cache
+        && Arc::ptr_eq(&cache.source, source)
+        && cache.key == key
+    {
+        return cache.visible.clone();
+    }
+    let visible: Arc<[usize]> = project(source, &key).into();
+    *cache = Some(ListProjection {
+        source: source.clone(),
+        key,
+        visible: visible.clone(),
+    });
+    visible
+}
+
 #[derive(Default)]
 pub(super) struct GithubUi {
     tab: Tab,
@@ -48,6 +76,8 @@ pub(super) struct GithubUi {
     pull_repo: Option<RepositoryKey>,
     installation: Option<u64>,
     filter: String,
+    repository_rows: Option<ListProjection<Repository, (String, Visibility, Sort)>>,
+    pull_rows: Option<ListProjection<PullRequest, (String, RepositoryKey)>>,
     public_query: String,
     visible: Visibility,
     sort: Sort,
@@ -308,7 +338,7 @@ impl GithubUi {
                     if ui.add_enabled_ui(!self.client.trim().is_empty(), |ui| c::primary(ui, label, p)).inner.clicked() {
                         start = true;
                     }
-                    if ui.link(l.local("GitHub App setup", "Configurar o GitHub App")).clicked() {
+                    if c::link(ui, l.local("GitHub App setup", "Configurar o GitHub App")).clicked() {
                         self.send(Action::Open("https://github.com/enthonyaraujo/gitRUST/blob/main/docs/GITHUB_APP_SETUP.md".into()));
                     }
                 });
@@ -399,7 +429,7 @@ impl GithubUi {
             ui.separator();
             ui.strong(l.local("Authorized installations", "Instalações autorizadas"));
             for org in view.organizations.iter() {
-                if ui.link(&org.login).clicked() {
+                if c::link(ui, &org.login).clicked() {
                     self.send(Action::Open(format!("https://github.com/{}", org.login)));
                 }
             }
@@ -596,27 +626,35 @@ impl GithubUi {
             l.local("Search current page", "Buscar na página atual"),
             &mut self.filter,
         );
-        let filter = self.filter.to_lowercase();
-        let mut entries: Vec<_> = view
-            .repositories
-            .iter()
-            .filter(|repo| {
-                (self.visible == Visibility::All
-                    || repo.private == (self.visible == Visibility::Private))
-                    && repo.key.slug().to_lowercase().contains(&filter)
-            })
-            .collect();
-        if self.sort == Sort::Name {
-            entries.sort_by_key(|repo| &repo.key);
-        } else {
-            entries.sort_by(|left, right| right.updated.cmp(&left.updated));
-        }
+        let entries = projected_rows(
+            &mut self.repository_rows,
+            &view.repositories,
+            (self.filter.clone(), self.visible, self.sort),
+            |repos, (query, visibility, sort)| {
+                let needle = query.to_lowercase();
+                let mut rows: Vec<_> = repos
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, repo)| {
+                        (*visibility == Visibility::All
+                            || repo.private == (*visibility == Visibility::Private))
+                            && repo.key.slug().to_lowercase().contains(&needle)
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                match sort {
+                    Sort::Name => rows.sort_by_key(|&i| &repos[i].key),
+                    Sort::Updated => rows.sort_by(|&a, &b| repos[b].updated.cmp(&repos[a].updated)),
+                }
+                rows
+            },
+        );
         ScrollArea::vertical()
             .id_salt("github-repositories")
             .max_height((ui.available_height() * 0.42).max(72.0))
             .show_rows(ui, 25.0, entries.len(), |ui, range| {
                 for index in range {
-                    let repo = entries[index];
+                    let repo = &view.repositories[entries[index]];
                     let label = format!(
                         "{} · {}{}",
                         repo.key.slug(),
@@ -691,7 +729,7 @@ impl GithubUi {
         if let Some(repo) = &view.result {
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                if ui.link(repo.slug()).clicked() {
+                if c::link(ui, repo.slug()).clicked() {
                     self.send(Action::Open(repo.browser()));
                 }
                 if ui
@@ -728,7 +766,7 @@ impl GithubUi {
                 ui.label(l.local("Archived", "Arquivado"));
             }
             if repo.fork {
-                ui.label("Fork");
+                ui.label(l.text(Text::Fork));
             }
             ui.label(if repo.can_push {
                 l.local("Write access", "Acesso de escrita")
@@ -736,7 +774,7 @@ impl GithubUi {
                 l.local("Read access", "Acesso de leitura")
             });
             if let Some(parent) = &repo.parent
-                && ui.link(parent.slug()).clicked()
+                && c::link(ui, parent.slug()).clicked()
             {
                 self.send(Action::Open(parent.browser()));
             }
@@ -919,23 +957,35 @@ impl GithubUi {
             l.local("Search current page", "Buscar na página atual"),
             &mut self.filter,
         );
-        let query = self.filter.to_lowercase();
-        let entries: Vec<_> = view
-            .pulls
-            .iter()
-            .filter(|pull| {
-                view.pull_repository.as_ref() == Some(&repo)
-                    && format!("{} {} {}", pull.number, pull.title, pull.author)
-                        .to_lowercase()
-                        .contains(&query)
-            })
-            .collect();
+        let entries = if view.pull_repository.as_ref() == Some(&repo) {
+            projected_rows(
+                &mut self.pull_rows,
+                &view.pulls,
+                (self.filter.clone(), repo.clone()),
+                |pulls, (query, _)| {
+                    let query = query.to_lowercase();
+                    pulls
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, pull)| {
+                            query.is_empty()
+                                || format!("{} {} {}", pull.number, pull.title, pull.author)
+                                    .to_lowercase()
+                                    .contains(&query)
+                        })
+                        .map(|(index, _)| index)
+                        .collect()
+                },
+            )
+        } else {
+            Arc::default()
+        };
         ScrollArea::vertical()
             .id_salt("github-pull-list")
             .max_height((ui.available_height() * 0.39).max(66.0))
             .show_rows(ui, 25.0, entries.len(), |ui, range| {
                 for index in range {
-                    let pull = entries[index];
+                    let pull = &view.pulls[entries[index]];
                     let current = view.workspace_branch.as_deref() == Some(&pull.head)
                         && pull.head_repository.as_ref() == view.workspace_repo.as_ref();
                     if ui
@@ -991,7 +1041,8 @@ impl GithubUi {
             }
         });
         if let Some(pull) = entries
-            .into_iter()
+            .iter()
+            .map(|&index| &view.pulls[index])
             .find(|pull| Some(pull.number) == self.pull)
         {
             ui.label(format!(
@@ -1000,7 +1051,11 @@ impl GithubUi {
                 pull.state,
                 pull.head,
                 pull.base,
-                if pull.draft { " · Draft" } else { "" }
+                if pull.draft {
+                    format!(" · {}", l.text(Text::Draft))
+                } else {
+                    String::new()
+                }
             ));
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -1051,25 +1106,41 @@ impl GithubUi {
             if checks.is_empty() {
                 ui.label(l.local("No checks reported.", "Nenhum check informado."));
             }
-            ScrollArea::vertical()
-                .id_salt("github-checks")
-                .show(ui, |ui| {
-                    for check in checks.iter() {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(format!(
+            self.check_rows(ui, checks, l);
+        }
+    }
+
+    pub(super) fn check_rows(
+        &mut self,
+        ui: &mut Ui,
+        checks: &[gitrust_core::github::Check],
+        l: Language,
+    ) {
+        ScrollArea::vertical().id_salt("github-checks").show_rows(
+            ui,
+            24.0,
+            checks.len(),
+            |ui, visible| {
+                for index in visible {
+                    let check = &checks[index];
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(format!(
                                 "{} · {}",
                                 check.name,
                                 check.conclusion.as_deref().unwrap_or(&check.state)
-                            ));
-                            if let Some(url) = &check.details
-                                && ui.link(l.local("Details", "Detalhes")).clicked()
-                            {
-                                self.send(Action::Open(url.clone()));
-                            }
-                        });
-                    }
-                });
-        }
+                            ))
+                            .truncate(),
+                        );
+                        if let Some(url) = &check.details
+                            && c::link(ui, l.local("Details", "Detalhes")).clicked()
+                        {
+                            self.send(Action::Open(url.clone()));
+                        }
+                    });
+                }
+            },
+        );
     }
 
     pub(super) fn publish_workspace(&mut self, view: &View) {

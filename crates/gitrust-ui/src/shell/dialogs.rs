@@ -319,6 +319,14 @@ impl Desktop {
                                 .clicked();
                         }
                         (SettingsPage::Advanced, Some(_)) => {
+                            ui.checkbox(
+                                &mut self.options.reduce_motion,
+                                l.local("Reduce motion", "Reduzir movimento"),
+                            );
+                            ui.checkbox(
+                                &mut self.options.underline_links,
+                                l.local("Underline links", "Sublinhar links"),
+                            );
                             if ui
                                 .button(l.local("View runtime log", "Ver log de execução"))
                                 .clicked()

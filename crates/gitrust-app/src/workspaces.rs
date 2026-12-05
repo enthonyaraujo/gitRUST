@@ -694,6 +694,14 @@ impl Coordinator {
         }
     }
 
+    pub(super) fn reveal_workspace_file(&mut self, worktree: &Path, relative: &Path) {
+        if let Some(file) = workspace_file(worktree, relative) {
+            self.queue_reveal(file);
+        } else {
+            self.folder_action_failed();
+        }
+    }
+
     pub(super) fn open_editor_file(&mut self, worktree: &Path, target: &Path) {
         let allowed = worktree
             .canonicalize()
@@ -1042,6 +1050,7 @@ impl Coordinator {
 
     fn forget(&mut self, path: &Path) {
         self.view.recent.forget(path);
+        self.prune_github_workspace(path);
         self.approvals.remove(path);
         self.view.unavailable.retain(|entry| entry != path);
         self.trusted.remove(path);
@@ -1208,14 +1217,38 @@ fn counts(status: &RepositoryStatus) -> ChangeCounts {
     counts
 }
 
+fn workspace_file(worktree: &Path, relative: &Path) -> Option<PathBuf> {
+    let root = worktree.canonicalize().ok()?;
+    let path = root.join(relative).canonicalize().ok()?;
+    (path.starts_with(&root) && path.is_file()).then_some(path)
+}
+
 fn reveal(path: &Path, cancel: &Receiver<()>) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     let path = std::fs::canonicalize(path)?;
-    if !path.is_dir() {
-        return Err(std::io::ErrorKind::NotADirectory.into());
+    let mut argument = path.clone().into_os_string();
+    if !path.is_dir() && !path.is_file() {
+        return Err(std::io::ErrorKind::NotFound.into());
     }
     #[cfg(target_os = "linux")]
-    let mut command = {
+    let mut command = if path.is_file() {
+        if let Some(manager) = ["/usr/bin/nautilus", "/usr/bin/dolphin"]
+            .into_iter()
+            .find(|manager| Path::new(manager).is_file())
+        {
+            let mut command = Command::new(manager);
+            command.args(["--select", "--"]);
+            command
+        } else {
+            path.parent()
+                .ok_or(std::io::ErrorKind::NotFound)?
+                .as_os_str()
+                .clone_into(&mut argument);
+            let mut command = Command::new("/usr/bin/gio");
+            command.args(["open", "--"]);
+            command
+        }
+    } else {
         let mut command = Command::new("/usr/bin/gio");
         command.args(["open", "--"]);
         command
@@ -1223,6 +1256,9 @@ fn reveal(path: &Path, cancel: &Receiver<()>) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     let mut command = {
         let mut command = Command::new("/usr/bin/open");
+        if path.is_file() {
+            command.arg("-R");
+        }
         command.arg("--");
         command
     };
@@ -1234,8 +1270,13 @@ fn reveal(path: &Path, cancel: &Receiver<()>) -> std::io::Result<()> {
             .ok_or(std::io::ErrorKind::NotFound)?
             .join("explorer.exe"),
     );
+    #[cfg(windows)]
+    if path.is_file() {
+        argument = std::ffi::OsString::from("/select,");
+        argument.push(path);
+    }
     let child = command
-        .arg(path)
+        .arg(argument)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1251,6 +1292,26 @@ fn reveal(path: &Path, cancel: &Receiver<()>) -> std::io::Result<()> {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reveal_only_resolves_regular_files_inside_the_workspace() {
+        let temp = tempfile::tempdir().expect("fixture");
+        let root = temp.path().join("repository");
+        std::fs::create_dir(&root).expect("workspace directory");
+        std::fs::write(root.join("tracked.txt"), "tracked").expect("workspace file");
+        let outside = temp.path().join("outside");
+        std::fs::write(&outside, "outside").expect("outside file");
+        assert_eq!(
+            workspace_file(&root, Path::new("tracked.txt")),
+            root.join("tracked.txt").canonicalize().ok()
+        );
+        assert!(workspace_file(&root, Path::new("../outside")).is_none());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("link")).expect("symlink");
+            assert!(workspace_file(&root, Path::new("link")).is_none());
+        }
+    }
 
     #[test]
     fn coordinator_publishes_worker_failures_and_keeps_no_ops_silent() {

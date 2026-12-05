@@ -19,9 +19,9 @@
   - [x] `P0-07`: Guided conflict resolution (`Use Ours` / `Use Theirs` incl. modify/delete, marker counts, `Open in Editor`, progress). *(Wave 1: `1759fa9`)*
   - [x] `P0-08`: On-disk recovery of interrupted `MERGE_HEAD`, `rebase-merge`, `CHERRY_PICK_HEAD`, `REVERT_HEAD` across restarts and external CLI runs. *(Wave 1: `0c24dc7`)*
   - [x] `P0-09`: GPG and SSH commit signing with portable binary discovery and scoped agent/pinentry environment forwarding. *(Wave 1: `af99971`)*
-  - [ ] `P0-10`: Persistent Git author identity (`user.name`/`user.email` global/local) and `init.defaultBranch` via safe non-executing config reader/writer.
-  - [ ] `P0-11`: Multi-tab Settings + cross-platform configurable external Editors & Terminals (including `ptyxis`, `alacritty`, `kitty`, `ghostty`, VS Code, Codium, Zed, JetBrains, Flatpak, custom path/args) and accurate Clean Workspace landing.
-  - [ ] `P0-12`: Native context menus (Changes, History, Diff, Repos) and `Up`/`Down`/`Home`/`End`/`Space` keyboard navigation on real lists.
+  - [x] `P0-10`: Persistent Git author identity (`user.name`/`user.email` global/local) and `init.defaultBranch` via safe non-executing config reader/writer.
+  - [x] `P0-11`: Multi-tab Settings + cross-platform configurable external Editors & Terminals (including `ptyxis`, `alacritty`, `kitty`, `ghostty`, VS Code, Codium, Zed, JetBrains, Flatpak, custom path/args) and accurate Clean Workspace landing.
+  - [x] `P0-12`: Native context menus (Changes, History, Diff, Repos) and `Up`/`Down`/`Home`/`End`/`Space` keyboard navigation on real lists.
   - [x] `P0-13`: Standardized destructive modals (Cancel focused, `danger` confirm style) + all Wave 2 security fixes (`SEC-04`, `SEC-06`, `SEC-07`, `SEC-09`, `SEC-10`, `SEC-11`, `SEC-13`, `SEC-14`, `SEC-16`). *(T2.2–T2.4 Linux gates)*
   - [ ] `P0-14`: Secretless **GitHub App Device Flow** (primary) + **PAT** (advanced), native OS vaults (Linux/Windows/macOS), clear local-disconnect vs. expiration vs. guided remote revocation (`SEC-05`), and real disposable-account E2E verification.
   - [ ] `P0-15`: Cross-platform HTTPS credential helper & OpenSSH discovery, interactive SSH TOFU host-key confirmation (`known_hosts`), controlled passphrase handling.
@@ -38,10 +38,8 @@
   - [x] `P1-05` and `P1-06`: Safe root ignore editing, untracked-file context actions, optional templates and initial commit, and nested destination detection. *(T3.3)*
   - [x] `P1-07` through `P1-09`: Whitespace and context controls, in-diff search, visible bidi controls, WCAG AA Rust syntax highlighting, binary details, and four image comparison modes. *(T3.4 Linux workspace gate and Wayland/XWayland smoke tests)*
   - [x] `P1-10` through `P1-12`: Reviewed partial worktree discard, synchronized selection, commit composer controls, and repository-wide History search. *(T3.5 disposable Git, coordinator, and headless UI tests)*
-  - [x] `P0-10`: Persistent local and global Git identity and a safe default branch for new repositories. *(T4.1 isolated configuration and Git tests)*
-  - [x] `P0-11`: Tabbed Settings, native external editor and terminal selection, and clean-workspace controls driven by the resolved applications. *(T4.2)*
-  - [x] `P0-12`: Context actions in Changes, History, Diff and the repository list, with keyboard navigation in the real file and commit lists. *(T4.3)*
-  - [ ] `P1-13`..`P1-20`: GitHub `/user/orgs`, Branch PR tab + CI badge, safe URLs, actionable remote error recovery + `safe.directory`, Toasts + single-instance Focus + per-file Reveal, Window/Sidebar/DiffMode persistence + repo grouping, Accessibility (`Reduce motion`, `Underline links`, `--diagnostics` gate, i18n parity), Remaining perf optimizations (`PERF-04`, `PERF-07`..`PERF-10`), Sanitized panic hook + rotating log (`<= 2 MiB`), Opt-in auto-fetch (default OFF).
+  - [ ] `P1-13`, `P1-14`, and `P1-20`: GitHub organization and pull request workflows, remote recovery, guided safe-directory handling, and opt-in auto-fetch.
+  - [x] `P1-15` through `P1-18`: Toasts, single-instance focus on Linux, file reveal, layout persistence, repository state isolation, accessibility controls, translation fixes, and large-list performance. *(T4.4)*
   - [ ] `P1-21`: Automated test coverage gaps closed across all 6 crates.
   - [x] `P1-22`: Safe detection & read-only status reporting for **Git LFS** and **Submodules** (preventing corruption; full support scheduled for `v1.1`). *(Wave 1: `498f55a`)*
   - [x] `P1-23`: Pre-commit and pre-push warning for Git blobs over 100 MiB, with explicit approval required to proceed. *(T3.3)*
@@ -89,6 +87,8 @@ The full local Cargo gate and all four `cargo-deny` checks passed for Wave 2 on 
 - T2.5 measured the optimized Linux executable at **25,658,448 bytes**. The final engine benchmark met the 100 ms p50 target for 100,000 files. Its absolute p50 exceeded the historical result in a run where the native Git control also slowed. See the [Wave 2 follow-up measurements](audits/PERFORMANCE_AUDIT.md#6-wave-2-follow-up-measurements-2026-12-04).
 
 - T3.4 measured 0.061 ms p95 in `profile_virtualized_views` with 100,000 Rust diff lines and syntax highlighting enabled.
+
+- T4.4 release list profiling measured p95 of 0.060 ms for 1,024 branches, 0.054 ms for 512 GitHub checks, and 0.019 ms for 1,024 discard-review files. The 100,000-line highlighted Rust diff measured 0.067 ms p95.
 
 - [ ] **Tier A (Headless):** `cargo bench --locked -p gitrust-git --bench engine` (`engine_status_100000 <= 100 ms` p50, measurable improvement over `2026-12-02` baseline) and `profile_virtualized_views` (`<= 1.0 ms` p95 at 100k lines with syntax highlighting enabled).
 - [ ] **Tier B (Isolated Virtual Monitor, Wayland & XWayland):**

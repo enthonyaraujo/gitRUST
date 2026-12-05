@@ -83,6 +83,9 @@ catalog! {
     History => "History", "Histórico";
     Remote => "Remote", "Remoto";
     Fetch => "Fetch", "Buscar";
+    MergeBranches => "Merge branches", "Mesclar branches";
+    Draft => "Draft", "Rascunho";
+    Fork => "Fork", "Derivação";
     Pull => "Pull", "Baixar (pull)";
     Push => "Push", "Enviar (push)";
     NoGit => "Git integration unavailable", "Integração com Git indisponível";
@@ -208,6 +211,19 @@ impl FileStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_commands_have_english_and_portuguese_labels() {
+        for (item, en, pt) in [
+            (Text::Draft, "Draft", "Rascunho"),
+            (Text::Fetch, "Fetch", "Buscar"),
+            (Text::MergeBranches, "Merge branches", "Mesclar branches"),
+            (Text::Fork, "Fork", "Derivação"),
+        ] {
+            assert_eq!(Language::English.text(item), en);
+            assert_eq!(Language::Portuguese.text(item), pt);
+        }
+    }
 
     #[test]
     fn locale_fallback_and_accented_text() {

@@ -83,6 +83,10 @@ pub struct Preferences {
     pub locale: Locale,
     /// Interface scale, normally between 100 and 200.
     pub scale_percent: u16,
+    /// Use reduced motion for interface controls.
+    pub reduce_motion: bool,
+    /// Underline links even when they are not hovered.
+    pub underline_links: bool,
 }
 
 impl Default for Preferences {
@@ -91,7 +95,51 @@ impl Default for Preferences {
             appearance: Appearance::System,
             locale: Locale::English,
             scale_percent: 100,
+            reduce_motion: false,
+            underline_links: false,
         }
+    }
+}
+
+/// Restorable window and workspace layout in logical points.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkspaceLayout {
+    /// Last non-maximized inner width.
+    pub width: u16,
+    /// Last non-maximized inner height.
+    pub height: u16,
+    /// Restores maximization where supported.
+    pub maximized: bool,
+    /// Last reported desktop position when the compositor exposes it.
+    pub position: Option<[u16; 2]>,
+    /// Explicit sidebar width, or the default when unset.
+    pub sidebar: Option<u16>,
+    /// Whether the default diff layout is split.
+    pub split_diff: bool,
+}
+
+impl Default for WorkspaceLayout {
+    fn default() -> Self {
+        Self {
+            width: 1024,
+            height: 644,
+            maximized: false,
+            position: None,
+            sidebar: None,
+            split_diff: false,
+        }
+    }
+}
+
+impl WorkspaceLayout {
+    /// Clamp input from disk or viewport callbacks before use.
+    #[must_use]
+    pub fn clamped(mut self) -> Self {
+        self.width = self.width.clamp(1024, 7680);
+        self.height = self.height.clamp(644, 4320);
+        self.sidebar = self.sidebar.map(|width| width.clamp(150, 450));
+        self.position = self.position.map(|[x, y]| [x.min(7680), y.min(4320)]);
+        self
     }
 }
 

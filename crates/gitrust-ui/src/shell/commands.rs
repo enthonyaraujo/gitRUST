@@ -273,7 +273,7 @@ impl Command {
         matches!(self, Undo | Redo | Cut | CopyText | Paste | SelectAll)
     }
 
-    fn available(self, shell: &Desktop) -> bool {
+    pub(super) fn available(self, shell: &Desktop) -> bool {
         let managed = shell.managed.as_ref();
         let workspace = managed.and_then(|managed| managed.view.active.as_ref());
         let changes = managed.and_then(|managed| managed.view.changes.as_ref());
@@ -296,6 +296,7 @@ impl Command {
             Fetch => managed.is_some_and(super::ManagerUi::can_fetch),
             Push | Pull => managed.is_some_and(|managed| managed.remote_dialog(self).is_some()),
             Forget => workspace.is_some() && managed.is_some_and(super::ManagerUi::usable),
+            Diagnostics => shell.options.diagnostics.is_some(),
             Terminal => {
                 workspace.is_some()
                     && managed.is_some_and(|ui| ui.view.integrations.terminal.is_some())
@@ -521,13 +522,14 @@ impl Desktop {
             Expand | Contract => {
                 self.sidebar_delta = if command == Expand { 30.0 } else { -30.0 };
             }
-            Diagnostics => {
+            Diagnostics if self.options.diagnostics.is_some() => {
                 self.screen = if self.screen == Screen::Gallery {
                     Screen::Workspace
                 } else {
                     Screen::Gallery
                 };
             }
+            Diagnostics => {}
             GithubWorkspace => self.screen = Screen::Github,
             Overview => {
                 self.screen = Screen::Workspace;

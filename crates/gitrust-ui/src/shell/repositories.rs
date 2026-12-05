@@ -155,6 +155,8 @@ pub(super) fn single_pane(ui: &Ui) -> bool {
 pub(super) struct ManagerUi {
     pub(super) view: RepositoryView,
     pub(super) sidebar_width: Option<f32>,
+    pub(super) saved_sidebar: Option<f32>,
+    shared_diff: crate::diff::DiffMode,
     pub(super) fetch: super::fetch::FetchState,
     pub(super) reduce_motion: bool,
     query: String,
@@ -577,7 +579,10 @@ impl ManagerUi {
             language: l,
             palette: p,
         };
-        match self.navigation.tab {
+        let shown_tab = self.navigation.tab;
+        self.changes.diff_mode = self.shared_diff;
+        self.navigation.mode = self.shared_diff;
+        match shown_tab {
             Tab::Overview => {
                 self.action = priority;
                 return false;
@@ -639,6 +644,11 @@ impl ManagerUi {
                 }
             }
         }
+        self.shared_diff = if shown_tab == Tab::Changes {
+            self.changes.diff_mode
+        } else {
+            self.navigation.mode
+        };
         if priority.is_some() {
             *command = None;
             self.action = priority;
@@ -652,6 +662,7 @@ impl ManagerUi {
     }
 
     fn sync_sidebar_width(&mut self, ui: &Ui, width: Option<f32>) {
+        self.saved_sidebar = width.or(self.saved_sidebar);
         if self.sidebar_width.zip(width).map_or(
             self.sidebar_width.is_some() != width.is_some(),
             |(previous, current)| (previous - current).abs() > 0.5,
@@ -888,61 +899,68 @@ impl ManagerUi {
             + 2.0 * ui.spacing().button_padding.x;
         ScrollArea::vertical().max_height(height).show(ui, |ui| {
             let mut matches = 0;
-            for path in &self.view.recent.paths {
-                let name = filename(path);
-                let full = path.to_string_lossy();
-                if !search.is_empty()
-                    && !name.to_lowercase().contains(search)
-                    && !full.to_lowercase().contains(search)
-                {
-                    continue;
-                }
-                matches += 1;
-                ui.horizontal(|ui| {
-                    let width = (ui.available_width() - remove_width - ui.spacing().item_spacing.x)
-                        .max(0.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(width, 0.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_width(width);
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                            let selected = active == Some(path);
-                            let label = if selected {
-                                format!("{name} · {}", l.local("Active", "Ativo"))
-                            } else if self.view.unavailable.contains(path) {
-                                format!("{name} · {}", l.local("Unavailable", "Indisponível"))
-                            } else {
-                                name
-                            };
-                            ui.add_enabled_ui(enabled, |ui| {
-                                let response = c::menu_choice(ui, &label, selected, p)
-                                    .on_hover_text(full.as_ref());
-                                if response.clicked() {
-                                    clicked = Some(RepositoryAction::Open(path.clone()));
-                                    ui.close_kind(egui::UiKind::Menu);
-                                }
-                                clicked =
-                                    recent_context_menu(&response, path, l).or(clicked.take());
-                            });
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(full.as_ref()).small().color(p.muted),
-                                )
-                                .truncate(),
-                            );
-                        },
-                    );
-                    if ui
-                        .small_button(remove)
-                        .on_hover_text(
-                            l.local("Remove only the saved entry", "Remover apenas da lista"),
-                        )
-                        .clicked()
+            for (group, paths) in repository_groups(&self.view.recent.paths) {
+                let mut heading = Some(group);
+                for path in paths {
+                    let name = filename(path);
+                    let full = path.to_string_lossy();
+                    if !search.is_empty()
+                        && !name.to_lowercase().contains(search)
+                        && !full.to_lowercase().contains(search)
                     {
-                        clicked = Some(RepositoryAction::Forget(path.clone()));
+                        continue;
                     }
-                });
+                    matches += 1;
+                    if let Some(group) = heading.take() {
+                        ui.label(RichText::new(group).small().color(p.muted));
+                    }
+                    ui.horizontal(|ui| {
+                        let width =
+                            (ui.available_width() - remove_width - ui.spacing().item_spacing.x)
+                                .max(0.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(width);
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                let selected = active == Some(path);
+                                let label = if selected {
+                                    format!("{name} · {}", l.local("Active", "Ativo"))
+                                } else if self.view.unavailable.contains(path) {
+                                    format!("{name} · {}", l.local("Unavailable", "Indisponível"))
+                                } else {
+                                    name
+                                };
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    let response = c::menu_choice(ui, &label, selected, p)
+                                        .on_hover_text(full.as_ref());
+                                    if response.clicked() {
+                                        clicked = Some(RepositoryAction::Open(path.clone()));
+                                        ui.close_kind(egui::UiKind::Menu);
+                                    }
+                                    clicked =
+                                        recent_context_menu(&response, path, l).or(clicked.take());
+                                });
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(full.as_ref()).small().color(p.muted),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                        if ui
+                            .small_button(remove)
+                            .on_hover_text(
+                                l.local("Remove only the saved entry", "Remover apenas da lista"),
+                            )
+                            .clicked()
+                        {
+                            clicked = Some(RepositoryAction::Forget(path.clone()));
+                        }
+                    });
+                }
             }
             if matches == 0 {
                 ui.label(l.local("No matching repositories", "Nenhum repositório encontrado"));
@@ -1230,6 +1248,25 @@ impl ManagerUi {
     }
 }
 
+fn repository_groups(paths: &[PathBuf]) -> Vec<(String, Vec<&PathBuf>)> {
+    let mut groups: Vec<(&Path, Vec<&PathBuf>)> = Vec::new();
+    for path in paths {
+        let parent = path.parent().unwrap_or(path);
+        if let Some((_, entries)) = groups
+            .iter_mut()
+            .find(|(directory, _)| *directory == parent)
+        {
+            entries.push(path);
+        } else {
+            groups.push((parent, vec![path]));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(parent, entries)| (filename(parent), entries))
+        .collect()
+}
+
 fn recent_context_menu(
     response: &egui::Response,
     path: &Path,
@@ -1387,9 +1424,35 @@ impl Desktop {
                 != view.active.as_ref().map(|workspace| &workspace.path)
             {
                 managed.fetch = super::fetch::FetchState::Idle;
+                managed.remotes = super::remotes::RemoteUi::default();
             }
+            self.toast.observe(&managed.view, &view);
             managed.view = view;
         }
+    }
+
+    /// Restore layout choices before the first workspace is shown.
+    pub fn restore_layout(&mut self, layout: gitrust_core::workspaces::WorkspaceLayout) {
+        if let Some(managed) = &mut self.managed {
+            managed.saved_sidebar = layout.sidebar.map(f32::from);
+            managed.shared_diff = if layout.split_diff {
+                crate::diff::DiffMode::Split
+            } else {
+                crate::diff::DiffMode::Unified
+            };
+        }
+    }
+
+    /// Snapshot the sidebar width and default diff layout for persistence.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn current_layout(&self) -> (Option<u16>, bool) {
+        self.managed.as_ref().map_or((None, false), |ui| {
+            (
+                ui.saved_sidebar.map(|width| width.round() as u16),
+                ui.shared_diff == crate::diff::DiffMode::Split,
+            )
+        })
     }
 
     /// Fill the destination from the native picker without losing path bytes.
@@ -1446,6 +1509,8 @@ impl Desktop {
                 Locale::Portuguese => Language::Portuguese,
             };
         }
+        self.options.reduce_motion |= saved.reduce_motion;
+        self.options.underline_links = saved.underline_links;
         if !zoom {
             self.options.zoom = f32::from(saved.scale_percent) / 100.0;
             ctx.set_zoom_factor(self.options.zoom);
@@ -1469,6 +1534,8 @@ impl UiOptions {
                 Language::Portuguese => Locale::Portuguese,
             },
             scale_percent: (self.zoom * 100.0).round().clamp(100.0, 200.0) as u16,
+            reduce_motion: self.reduce_motion,
+            underline_links: self.underline_links,
         }
     }
 }

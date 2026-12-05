@@ -559,6 +559,22 @@ pub(crate) fn adjust_panel(ui: &Ui, name: &'static str, delta: f32) {
     }
 }
 
+pub(crate) fn set_underlined_links(ctx: &egui::Context, enabled: bool) {
+    ctx.data_mut(|data| data.insert_temp(Id::unique("underlined-links"), enabled));
+}
+
+pub(crate) fn link(ui: &mut Ui, label: impl Into<egui::RichText>) -> Response {
+    let text = label.into();
+    if ui
+        .data(|data| data.get_temp::<bool>(Id::unique("underlined-links")))
+        .unwrap_or(false)
+    {
+        ui.link(text.underline())
+    } else {
+        ui.link(text)
+    }
+}
+
 pub(crate) fn repository_sidebar(
     ui: &mut Ui,
     p: Palette,
@@ -575,7 +591,11 @@ pub(crate) fn repository_sidebar(
     adjust_panel(ui, "repository-sidebar", delta);
     Panel::left("repository-sidebar")
         .resizable(true)
-        .default_size(250.0_f32.clamp(min, max))
+        .default_size(
+            ui.data(|data| data.get_temp::<f32>(Id::unique("restored-sidebar")))
+                .unwrap_or(250.0)
+                .clamp(min, max),
+        )
         .size_range(min..=max)
         .frame(panel(p.surface, size::SM))
         .show(ui, body)
@@ -1230,5 +1250,39 @@ mod tests {
         assert_eq!(draw([17, 43, 9]), Some(43));
         assert_eq!(draw([43, 9, 17]), Some(43));
         assert!(ctx.memory(|memory| memory.has_focus(id.with(43_usize))));
+    }
+}
+
+#[cfg(test)]
+mod link_style_tests {
+    use super::*;
+
+    #[test]
+    fn links_apply_accessibility_underline_at_rest() {
+        fn style(shape: &egui::Shape) -> Option<bool> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == "Fixture link" => Some(
+                    text.galley
+                        .job
+                        .sections
+                        .iter()
+                        .any(|section| section.format.underline.width > 0.0),
+                ),
+                egui::Shape::Vec(items) => items.iter().find_map(style),
+                _ => None,
+            }
+        }
+        let ctx = egui::Context::default();
+        for enabled in [false, true] {
+            set_underlined_links(&ctx, enabled);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                link(ui, "Fixture link");
+            });
+            output.textures_delta.clear();
+            assert_eq!(
+                output.shapes.iter().find_map(|shape| style(&shape.shape)),
+                Some(enabled)
+            );
+        }
     }
 }

@@ -2758,3 +2758,111 @@ fn recent_repository_context_menu_exposes_folder_actions() {
     history_click(&ctx, &mut shell, row, egui::PointerButton::Secondary, 0.2);
     let _ = history_widget(&ctx, &mut shell, 0.3, "Copy path");
 }
+
+#[test]
+#[ignore = "instrumented CPU benchmark; run in release with --ignored --nocapture"]
+fn profile_large_workspace_lists() {
+    use gitrust_core::{
+        changes::{
+            ChangeKey, ChangePreview, ChangeSide, DiffOptions, DiscardReview, PartialActions,
+        },
+        github::Check,
+        navigation::{NavigationView, Reference},
+    };
+    use std::{sync::OnceLock, time::Instant};
+
+    fn sample(label: &str, mut show: impl FnMut(&mut Ui)) {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let mut times = Vec::with_capacity(100);
+        for frame in 0..110 {
+            let start = Instant::now();
+            let mut output = ctx.run_ui(input(f64::from(frame) / 60.0), |ui| show(ui));
+            let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+            output.textures_delta.clear();
+            if frame >= 10 {
+                times.push(start.elapsed());
+            }
+        }
+        times.sort_unstable();
+        eprintln!(
+            "{label}: median {:.3} ms; p95 {:.3} ms",
+            times[50].as_secs_f64() * 1_000.0,
+            times[94].as_secs_f64() * 1_000.0
+        );
+        assert!(times[94] < Duration::from_millis(5));
+    }
+
+    let p = Palette::for_theme(Theme::Dark);
+    let l = Language::English;
+    let branches = NavigationView {
+        refs: (0..1_024)
+            .map(|index| Reference {
+                name: format!("refs/heads/branch-{index}").into_bytes().into(),
+                label: format!("branch-{index}"),
+                commit: "1".repeat(40),
+                upstream: None,
+                divergence: None,
+                remote: false,
+                current: index == 0,
+                occupied: false,
+            })
+            .collect(),
+        ..NavigationView::default()
+    };
+    let mut navigation = navigation::NavigationUi::default();
+    sample("1,024 branches", |ui| {
+        navigation.branch_picker(ui, &branches, true, l, p);
+    });
+    let checks: Vec<_> = (0..512)
+        .map(|index| Check {
+            name: format!("CI check {index}"),
+            state: "completed".into(),
+            conclusion: Some("success".into()),
+            details: Some("https://example.invalid/check".into()),
+        })
+        .collect();
+    let mut github = github::GithubUi::default();
+    sample("512 GitHub checks", |ui| github.check_rows(ui, &checks, l));
+    let review = DiscardReview {
+        id: 1,
+        files: (0..1_024)
+            .map(|index| ChangePreview {
+                key: ChangeKey {
+                    path: format!("file-{index}.rs").into(),
+                    side: ChangeSide::Unstaged,
+                },
+                text: "diff".into(),
+                binary: false,
+                media: None,
+                options: DiffOptions::default(),
+                has_bidi: false,
+                metadata: Vec::new(),
+                unified: Vec::new(),
+                split: OnceLock::new(),
+                columns: 0,
+                partial: PartialActions::None,
+                hunks: Vec::new(),
+            })
+            .collect(),
+        trash_failed: false,
+    };
+    sample("1,024 files in discard review", |ui| {
+        changes::discard_files(ui, &review, l, p);
+    });
+}
+
+#[test]
+fn gallery_is_available_only_for_opt_in_diagnostics() {
+    let ctx = Context::default();
+    let shell = Desktop::new(&ctx, UiOptions::default());
+    assert!(!commands::Command::Diagnostics.available(&shell));
+    let opted_in = Desktop::new(
+        &ctx,
+        UiOptions {
+            diagnostics: Some(DiagnosticView::Gallery),
+            ..UiOptions::default()
+        },
+    );
+    assert!(commands::Command::Diagnostics.available(&opted_in));
+}

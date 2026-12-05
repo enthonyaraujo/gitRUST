@@ -59,7 +59,7 @@ pub(super) struct ChangesUi {
     selected: HashSet<ChangeKey>,
     current: Option<ChangeKey>,
     list_focus: Option<(Id, ChangeKey)>,
-    diff_mode: DiffMode,
+    pub(super) diff_mode: DiffMode,
     diff: DiffView,
     partial: BTreeSet<PatchSelection>,
     draft: CommitDraft,
@@ -317,8 +317,10 @@ impl ChangesUi {
                 self.counts[side_index(row.key.side)] += 1;
             }
             self.query_dirty = true;
-            self.selected
-                .retain(|key| view.rows.iter().any(|row| row.key == *key));
+            if !self.selected.is_empty() {
+                let keys: HashSet<_> = view.rows.iter().map(|row| &row.key).collect();
+                self.selected.retain(|key| keys.contains(key));
+            }
             self.current = self
                 .current
                 .take()
@@ -464,7 +466,6 @@ impl ChangesUi {
         row: &ChangedPath,
         l: Language,
     ) -> Option<ChangesCommand> {
-        use gitrust_core::changes::{IgnoreEdit, IgnoreKind};
         let mut action = None;
         response.context_menu(|ui| {
             let keys = if self.selected.contains(&row.key) {
@@ -526,36 +527,19 @@ impl ChangesUi {
                 action = Some(ChangesCommand::OpenInEditor(row.key.path.clone()));
                 ui.close();
             }
+            if row.status != 'D'
+                && ui
+                    .button(l.local(
+                        "Show file in file manager",
+                        "Mostrar arquivo no gerenciador",
+                    ))
+                    .clicked()
+            {
+                action = Some(ChangesCommand::RevealFile(row.key.path.clone()));
+                ui.close();
+            }
             if row.key.side == ChangeSide::Untracked {
-                ui.separator();
-                for (kind, available, label) in [
-                    (
-                        IgnoreKind::File,
-                        true,
-                        l.local("Ignore file", "Ignorar arquivo"),
-                    ),
-                    (
-                        IgnoreKind::Extension,
-                        row.key.path.extension().is_some(),
-                        l.local("Ignore *.ext", "Ignorar *.ext"),
-                    ),
-                    (
-                        IgnoreKind::Folder,
-                        row.key.path.components().count() > 1,
-                        l.local("Ignore folder", "Ignorar pasta"),
-                    ),
-                ] {
-                    if ui
-                        .add_enabled(available, egui::Button::new(label))
-                        .clicked()
-                    {
-                        action = Some(ChangesCommand::Ignore(IgnoreEdit::Append {
-                            path: row.key.path.clone(),
-                            kind,
-                        }));
-                        ui.close();
-                    }
-                }
+                action = untracked_menu(ui, row, l).or(action.take());
             }
         });
         action
@@ -1531,13 +1515,7 @@ fn discard_dialog(
                 },
             );
             }
-            ScrollArea::vertical()
-                .max_height((ui.ctx().content_rect().height() - 185.0).clamp(55.0, 270.0))
-                .show(ui, |ui| {
-                    for file in &review.files {
-                        discard_file_entry(ui, file, review.trash_failed, l, p);
-                    }
-                });
+            discard_files(ui, review, l, p);
         },
     );
     if modal.inner.0 {
@@ -1552,23 +1530,53 @@ fn discard_dialog(
     }
 }
 
-fn discard_file_entry(
-    ui: &mut Ui,
-    file: &gitrust_core::changes::ChangePreview,
-    trash_failed: bool,
-    l: Language,
-    p: Palette,
-) {
-    ui.collapsing(file.key.path.to_string_lossy(), |ui| {
-        if file.binary {
-            ui.label(l.text(Text::Binary));
+pub(super) fn discard_files(ui: &mut Ui, review: &DiscardReview, l: Language, p: Palette) {
+    let id = ui.make_persistent_id(("discard-selection", review.id));
+    let mut selected = ui.data(|data| data.get_temp::<usize>(id));
+    ScrollArea::vertical()
+        .id_salt("discard-file-list")
+        .max_height((ui.ctx().content_rect().height() - 250.0).clamp(55.0, 165.0))
+        .show_rows(ui, 24.0, review.files.len(), |ui, visible| {
+            for index in visible {
+                let file = &review.files[index];
+                if ui
+                    .add(
+                        egui::Button::selectable(
+                            selected == Some(index),
+                            file.key.path.to_string_lossy(),
+                        )
+                        .truncate(),
+                    )
+                    .clicked()
+                {
+                    selected = (selected != Some(index)).then_some(index);
+                }
+            }
+        });
+    ui.data_mut(|data| {
+        if let Some(index) = selected {
+            data.insert_temp(id, index);
+        } else {
+            data.remove::<usize>(id);
         }
-        ui.add(
-            egui::Label::new(RichText::new(&file.text).monospace())
-                .wrap()
-                .selectable(true),
-        );
     });
+    let Some(file) = selected.and_then(|index| review.files.get(index)) else {
+        return;
+    };
+    if file.binary {
+        ui.label(l.text(Text::Binary));
+    }
+    ScrollArea::vertical()
+        .id_salt("discard-file-preview")
+        .max_height(90.0)
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(&file.text).monospace())
+                    .wrap()
+                    .selectable(true),
+            );
+        });
+    let trash_failed = review.trash_failed;
     let version = match file.key.side {
         ChangeSide::Staged => l.local(
             "Restore index and working tree from HEAD.",
@@ -1621,6 +1629,41 @@ const fn side_index(side: ChangeSide) -> usize {
         ChangeSide::Untracked => 2,
         ChangeSide::Conflict => 3,
     }
+}
+
+fn untracked_menu(ui: &mut Ui, row: &ChangedPath, l: Language) -> Option<ChangesCommand> {
+    use gitrust_core::changes::{IgnoreEdit, IgnoreKind};
+    let mut action = None;
+    ui.separator();
+    for (kind, available, label) in [
+        (
+            IgnoreKind::File,
+            true,
+            l.local("Ignore file", "Ignorar arquivo"),
+        ),
+        (
+            IgnoreKind::Extension,
+            row.key.path.extension().is_some(),
+            l.local("Ignore *.ext", "Ignorar *.ext"),
+        ),
+        (
+            IgnoreKind::Folder,
+            row.key.path.components().count() > 1,
+            l.local("Ignore folder", "Ignorar pasta"),
+        ),
+    ] {
+        if ui
+            .add_enabled(available, egui::Button::new(label))
+            .clicked()
+        {
+            action = Some(ChangesCommand::Ignore(IgnoreEdit::Append {
+                path: row.key.path.clone(),
+                kind,
+            }));
+            ui.close();
+        }
+    }
+    action
 }
 
 fn side_name(side: ChangeSide, l: Language) -> &'static str {

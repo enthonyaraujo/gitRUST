@@ -72,15 +72,78 @@ enum Signing {
     Ssh,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum BranchRow {
+    Heading(usize),
+    Entry(usize),
+}
+
+#[derive(Debug, Default)]
+struct BranchRows {
+    refs: Arc<[Reference]>,
+    default: Option<Arc<[u8]>>,
+    query: String,
+    rows: Arc<[BranchRow]>,
+}
+
+impl BranchRows {
+    fn get(&mut self, view: &NavigationView, query: &str) -> Arc<[BranchRow]> {
+        if !Arc::ptr_eq(&self.refs, &view.refs)
+            || self.default != view.default_branch
+            || self.query != query
+        {
+            self.refs.clone_from(&view.refs);
+            self.default.clone_from(&view.default_branch);
+            query.clone_into(&mut self.query);
+            let needle = query.trim().to_lowercase();
+            let mut groups = [Vec::new(), Vec::new(), Vec::new()];
+            for (index, item) in self.refs.iter().enumerate() {
+                if !needle.is_empty() && !item.label.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                let group = if item.remote {
+                    2
+                } else {
+                    usize::from(self.default.as_ref() != Some(&item.name))
+                };
+                groups[group].push(BranchRow::Entry(index));
+            }
+            self.rows = groups
+                .into_iter()
+                .enumerate()
+                .filter(|(_, rows)| !rows.is_empty())
+                .flat_map(|(group, rows)| std::iter::once(BranchRow::Heading(group)).chain(rows))
+                .collect();
+        }
+        self.rows.clone()
+    }
+}
+
+#[derive(Debug)]
+struct BranchChoices {
+    refs: Arc<[Reference]>,
+    query: String,
+    command: MenuCommand,
+    rows: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct DiffStats {
+    source: Arc<Details>,
+    totals: Option<(u64, u64)>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct NavigationUi {
     pub tab: Tab,
     pane: Pane,
     branch_query: String,
+    branch_rows: BranchRows,
     branch_context: Option<(egui::Id, egui::Pos2)>,
     switch_attempt: Option<(u64, u64, Reference)>,
     pub(super) remote_delete: Option<Reference>,
     choose_query: String,
+    choices: Option<BranchChoices>,
     compare_waiting: bool,
     compare_file: Option<PathBuf>,
     preview_requested: Option<u64>,
@@ -100,9 +163,10 @@ pub(super) struct NavigationUi {
     selected: Option<String>,
     list_focus: Option<(Id, String)>,
     diff: DiffView,
-    mode: DiffMode,
+    pub(super) mode: DiffMode,
     anchor: Option<(u64, String, bool)>,
     previewed: Option<Arc<Details>>,
+    diff_stats: Option<DiffStats>,
 }
 
 impl NavigationUi {
@@ -233,79 +297,80 @@ impl NavigationUi {
         l: Language,
         p: Palette,
     ) -> Option<NavigationIntent> {
-        let query = self.branch_query.trim().to_lowercase();
+        let rows = self.branch_rows.get(view, &self.branch_query);
+        if rows.is_empty() {
+            ui.label(l.local("No matching branches", "Nenhuma branch encontrada"));
+            return None;
+        }
+        let headings = [
+            l.local("Default branch", "Branch padrão"),
+            l.local("Local branches", "Branches locais"),
+            l.local("Remote-tracking references", "Referências remotas locais"),
+        ];
         let mut switch = None;
         ScrollArea::vertical()
             .max_height((ui.ctx().content_rect().height() * 0.42).clamp(56.0, 340.0))
-            .show(ui, |ui| {
-                let mut any = false;
-                for (group, label) in [
-                    ((false, true), l.local("Default branch", "Branch padrão")),
-                    ((false, false), l.local("Local branches", "Branches locais")),
-                    (
-                        (true, false),
-                        l.local("Remote-tracking references", "Referências remotas locais"),
-                    ),
-                ] {
-                    let entries = view.refs.iter().filter(|item| {
-                        let is_default =
-                            !item.remote && view.default_branch.as_ref() == Some(&item.name);
-                        (item.remote, is_default) == group
-                            && (query.is_empty() || item.label.to_lowercase().contains(&query))
-                    });
-                    for (index, entry) in entries.enumerate() {
-                        any = true;
-                        if index == 0 {
-                            ui.strong(label);
-                        }
-                        let response =
-                            c::branch_choice(ui, &entry.label, entry.current, entry.current, p);
-                        if let Some(upstream) = &entry.upstream {
-                            let tracking = entry.divergence.map_or_else(
-                                || upstream.clone(),
-                                |(ahead, behind)| format!("{upstream} · ↑ {ahead} ↓ {behind}"),
+            .show_rows(ui, 28.0, rows.len(), |ui, visible| {
+                for index in visible {
+                    let entry = match rows[index] {
+                        BranchRow::Heading(group) => {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), 28.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.strong(headings[group]);
+                                },
                             );
-                            response.clone().on_hover_text(tracking);
-                        }
-                        if response.secondary_clicked() {
-                            self.branch_context = response
-                                .interact_pointer_pos()
-                                .map(|pos| (response.id, pos));
-                        }
-                        let mut context_open =
-                            self.branch_context.is_some_and(|(id, _)| id == response.id);
-                        let menu = egui::Popup::menu(&response)
-                            .anchor(
-                                self.branch_context
-                                    .map_or(response.rect.center(), |(_, pos)| pos),
-                            )
-                            .open_bool(&mut context_open)
-                            .show(|ui| {
-                                self.branch_context_actions(ui, view, entry, enabled, l);
-                            });
-                        if !context_open
-                            && self.branch_context.is_some_and(|(id, _)| id == response.id)
-                        {
-                            self.branch_context = None;
-                        }
-                        if menu.is_some() {
                             continue;
                         }
-                        if response.clicked() && enabled {
-                            if entry.remote {
-                                self.open(view, Form::Create(BranchBase::Ref(entry.clone())));
-                                ui.close();
-                            } else if !entry.current && !entry.occupied {
-                                self.switch_attempt =
-                                    Some((view.identity, view.version, entry.clone()));
-                                switch = Some(intent(view, Command::Switch(entry.clone())));
-                                ui.close();
-                            }
+                        BranchRow::Entry(index) => &view.refs[index],
+                    };
+                    let response = ui
+                        .push_id(entry.name.as_ref(), |ui| {
+                            c::branch_choice(ui, &entry.label, entry.current, entry.current, p)
+                        })
+                        .inner;
+                    if let Some(upstream) = &entry.upstream {
+                        let tracking = entry.divergence.map_or_else(
+                            || upstream.clone(),
+                            |(ahead, behind)| format!("{upstream} · ↑ {ahead} ↓ {behind}"),
+                        );
+                        response.clone().on_hover_text(tracking);
+                    }
+                    if response.secondary_clicked() {
+                        self.branch_context = response
+                            .interact_pointer_pos()
+                            .map(|pos| (response.id, pos));
+                    }
+                    let mut context_open =
+                        self.branch_context.is_some_and(|(id, _)| id == response.id);
+                    let menu = egui::Popup::menu(&response)
+                        .anchor(
+                            self.branch_context
+                                .map_or(response.rect.center(), |(_, pos)| pos),
+                        )
+                        .open_bool(&mut context_open)
+                        .show(|ui| {
+                            self.branch_context_actions(ui, view, entry, enabled, l);
+                        });
+                    if !context_open && self.branch_context.is_some_and(|(id, _)| id == response.id)
+                    {
+                        self.branch_context = None;
+                    }
+                    if menu.is_some() {
+                        continue;
+                    }
+                    if response.clicked() && enabled {
+                        if entry.remote {
+                            self.open(view, Form::Create(BranchBase::Ref(entry.clone())));
+                            ui.close();
+                        } else if !entry.current && !entry.occupied {
+                            self.switch_attempt =
+                                Some((view.identity, view.version, entry.clone()));
+                            switch = Some(intent(view, Command::Switch(entry.clone())));
+                            ui.close();
                         }
                     }
-                }
-                if !any {
-                    ui.label(l.local("No matching branches", "Nenhuma branch encontrada"));
                 }
             });
         switch
@@ -455,6 +520,7 @@ impl NavigationUi {
                         .clicked()
                     {
                         self.open(view, Form::Finish(source.clone()));
+                        self.input = l.text(Text::MergeBranches).into();
                     }
                     if ui
                         .add_enabled(
@@ -485,7 +551,6 @@ impl NavigationUi {
 
     fn open(&mut self, view: &NavigationView, form: Form) {
         self.input = match &form {
-            Form::Finish(_) => "Merge branches".into(),
             Form::Rename(branch) => branch.label.clone(),
             _ => String::new(),
         };
@@ -875,13 +940,39 @@ impl NavigationUi {
                 p,
                 &mut self.choose_query,
             );
-            let query = self.choose_query.to_lowercase();
+            if self.choices.as_ref().is_none_or(|cache| {
+                !Arc::ptr_eq(&cache.refs, &view.refs)
+                    || cache.command != command
+                    || cache.query != self.choose_query
+            }) {
+                let needle = self.choose_query.to_lowercase();
+                let rows = view
+                    .refs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, branch)| {
+                        eligible_branch(branch, command)
+                            && (needle.is_empty() || branch.label.to_lowercase().contains(&needle))
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                self.choices = Some(BranchChoices {
+                    refs: view.refs.clone(),
+                    query: self.choose_query.clone(),
+                    command,
+                    rows,
+                });
+            }
+            let rows = &self.choices.as_ref()?.rows;
             ScrollArea::vertical()
+                .id_salt("branch-choices")
                 .max_height((ui.ctx().content_rect().height() - 150.0).clamp(54.0, 310.0))
-                .show(ui, |ui| {
-                    candidates(view, command)
-                        .filter(|reference| reference.label.to_lowercase().contains(&query))
-                        .find(|reference| ui.button(&reference.label).clicked())
+                .show_rows(ui, 24.0, rows.len(), |ui, visible| {
+                    visible
+                        .map(|index| &view.refs[rows[index]])
+                        .find(|reference| {
+                            ui.add(Button::new(&reference.label).truncate()).clicked()
+                        })
                         .cloned()
                 })
                 .inner
@@ -1308,14 +1399,18 @@ fn merge_preview_content(
 }
 
 fn candidates(view: &NavigationView, command: MenuCommand) -> impl Iterator<Item = &Reference> {
-    view.refs.iter().filter(move |branch| {
-        !branch.current
-            && match command {
-                MenuCommand::Compare | MenuCommand::Merge => true,
-                MenuCommand::Delete => !branch.remote && !branch.occupied,
-                _ => !branch.remote,
-            }
-    })
+    view.refs
+        .iter()
+        .filter(move |branch| eligible_branch(branch, command))
+}
+
+fn eligible_branch(branch: &Reference, command: MenuCommand) -> bool {
+    !branch.current
+        && match command {
+            MenuCommand::Compare | MenuCommand::Merge => true,
+            MenuCommand::Delete => !branch.remote && !branch.occupied,
+            _ => !branch.remote,
+        }
 }
 
 fn intent(view: &NavigationView, command: Command) -> NavigationIntent {

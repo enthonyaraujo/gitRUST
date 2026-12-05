@@ -286,14 +286,8 @@ impl Coordinator {
                 return self
                     .read_changes(Request::Inspect(trust, Inspection::CommitDraft { amend }));
             }
-            ChangesCommand::OpenInEditor(relative) => {
-                let Some(worktree) = trust.repository().worktree() else {
-                    return;
-                };
-                if let Ok(safe) = RepoPath::new(relative) {
-                    let target = worktree.join(safe.as_path());
-                    self.open_editor_file(worktree, &target);
-                }
+            command @ (ChangesCommand::OpenInEditor(_) | ChangesCommand::RevealFile(_)) => {
+                self.worktree_file_action(&trust, command);
                 return;
             }
             command => match prepare_changes_write(&mut self.changes, command, &status) {
@@ -320,6 +314,28 @@ impl Coordinator {
             self.changes.requested_push = requested_push;
         }
         self.mark_changes_busy();
+    }
+
+    fn worktree_file_action(
+        &mut self,
+        trust: &gitrust_git::TrustedRepository,
+        command: ChangesCommand,
+    ) {
+        let Some(worktree) = trust.repository().worktree() else {
+            return;
+        };
+        let (relative, reveal) = match command {
+            ChangesCommand::OpenInEditor(path) => (path, false),
+            ChangesCommand::RevealFile(path) => (path, true),
+            _ => return,
+        };
+        if let Ok(safe) = RepoPath::new(relative) {
+            if reveal {
+                self.reveal_workspace_file(worktree, safe.as_path());
+            } else {
+                self.open_editor_file(worktree, &worktree.join(safe.as_path()));
+            }
+        }
     }
 
     fn commit_push_request(&self, action: &MutationAction) -> PushRequest {

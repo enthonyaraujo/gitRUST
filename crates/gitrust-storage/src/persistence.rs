@@ -11,7 +11,7 @@ use gitrust_core::{
     github::{AccountId, AuthMethod},
     workspaces::{
         Appearance, IntegrationPreferences, Locale, MAX_RECENT_REPOSITORIES, Preferences,
-        RecentRepositories,
+        RecentRepositories, WorkspaceLayout,
     },
 };
 
@@ -177,8 +177,13 @@ impl Store {
         let Some(bytes) = read(&self.preferences)? else {
             return Ok(Preferences::default());
         };
-        let [appearance, language, first, second] = body(&bytes, b'P')? else {
+        let [appearance, language, first, second, flags @ ..] = body(&bytes, b'P')? else {
             return Err(StorageError::Invalid);
+        };
+        let (reduce_motion, underline_links) = match flags {
+            [] => (false, false),
+            [motion @ (0 | 1), links @ (0 | 1)] => (*motion == 1, *links == 1),
+            _ => return Err(StorageError::Invalid),
         };
         let appearance = match appearance {
             0 => Appearance::System,
@@ -199,6 +204,8 @@ impl Store {
             appearance,
             locale,
             scale_percent,
+            reduce_motion,
+            underline_links,
         })
     }
 
@@ -221,7 +228,60 @@ impl Store {
             Locale::Portuguese => 1,
         });
         bytes.extend(value.scale_percent.to_le_bytes());
+        bytes.extend([
+            u8::from(value.reduce_motion),
+            u8::from(value.underline_links),
+        ]);
         write_atomic(&self.preferences, &bytes)
+    }
+
+    /// Load clamped layout values for the previous interactive window.
+    ///
+    /// # Errors
+    /// Rejects unsupported or malformed records.
+    pub fn load_layout(&self) -> Result<WorkspaceLayout, StorageError> {
+        let Some(bytes) = read(&self.preferences.with_file_name("layout.bin"))? else {
+            return Ok(WorkspaceLayout::default());
+        };
+        let mut raw = body(&bytes, b'L')?;
+        let width = take_u16(&mut raw)?;
+        let height = take_u16(&mut raw)?;
+        let sidebar = take_u16(&mut raw)?;
+        let [maximized @ (0 | 1), split @ (0 | 1), position @ ..] = raw else {
+            return Err(StorageError::Invalid);
+        };
+        let position = match position {
+            [] => None,
+            [a, b, c, d] => Some([u16::from_le_bytes([*a, *b]), u16::from_le_bytes([*c, *d])]),
+            _ => return Err(StorageError::Invalid),
+        };
+        Ok(WorkspaceLayout {
+            width,
+            height,
+            sidebar: (sidebar != 0).then_some(sidebar),
+            maximized: *maximized == 1,
+            position,
+            split_diff: *split == 1,
+        }
+        .clamped())
+    }
+
+    /// Atomically save the last interactive window and workspace layout.
+    ///
+    /// # Errors
+    /// Returns a profile or filesystem error.
+    pub fn save_layout(&self, layout: WorkspaceLayout) -> Result<(), StorageError> {
+        let layout = layout.clamped();
+        let mut bytes = header(b'L');
+        bytes.extend(layout.width.to_le_bytes());
+        bytes.extend(layout.height.to_le_bytes());
+        bytes.extend(layout.sidebar.unwrap_or(0).to_le_bytes());
+        bytes.extend([u8::from(layout.maximized), u8::from(layout.split_diff)]);
+        if let Some([x, y]) = layout.position {
+            bytes.extend(x.to_le_bytes());
+            bytes.extend(y.to_le_bytes());
+        }
+        write_atomic(&self.preferences.with_file_name("layout.bin"), &bytes)
     }
 
     /// Load external tool overrides. Profiles created before integrations use discovery.
@@ -707,6 +767,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workspace_layout_round_trips_clamped_sizes_and_modes() {
+        let root = tempfile::tempdir().expect("profile");
+        let store = Store::at(root.path(), root.path());
+        assert_eq!(
+            store.load_layout().expect("default"),
+            WorkspaceLayout::default()
+        );
+        let layout = WorkspaceLayout {
+            width: 1,
+            height: u16::MAX,
+            maximized: true,
+            position: Some([120, 80]),
+            sidebar: Some(900),
+            split_diff: true,
+        };
+        store.save_layout(layout).expect("saved geometry");
+        assert_eq!(
+            store.load_layout().expect("restored geometry"),
+            WorkspaceLayout {
+                width: 1024,
+                height: 4320,
+                maximized: true,
+                position: Some([120, 80]),
+                sidebar: Some(450),
+                split_diff: true,
+            }
+        );
+    }
+
+    #[test]
     fn integration_overrides_round_trip_alongside_old_preferences() {
         let root = tempfile::tempdir().expect("profile");
         let store = Store::at(root.path(), root.path());
@@ -820,6 +910,8 @@ mod tests {
             appearance: Appearance::Dark,
             locale: Locale::Portuguese,
             scale_percent: 150,
+            reduce_motion: true,
+            underline_links: true,
         };
         let mut recent = RecentRepositories::default();
         for path in ["one", "two", "one"] {

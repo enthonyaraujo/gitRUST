@@ -636,6 +636,20 @@ impl NavigationUi {
         let Some(detail) = &view.details else {
             return self.details(ui, view, writable, l);
         };
+        if self
+            .diff_stats
+            .as_ref()
+            .is_none_or(|stats| !Arc::ptr_eq(&stats.source, detail))
+        {
+            let stats =
+                detail.files.iter().filter_map(|file| file.lines).reduce(
+                    |(a, r), (plus, minus)| (a.saturating_add(plus), r.saturating_add(minus)),
+                );
+            self.diff_stats = Some(super::DiffStats {
+                source: detail.clone(),
+                totals: stats,
+            });
+        }
         let metadata = self.inspector_header(ui, view, detail, writable, l, p);
         let files = Panel::left("history-files")
             .resizable(true)
@@ -729,14 +743,9 @@ impl NavigationUi {
                     {
                         ui.ctx().copy_text(detail.revision.id.clone());
                     }
-                    let (added, removed) = detail
-                        .files
-                        .iter()
-                        .filter_map(|file| file.lines)
-                        .fold((0_u64, 0_u64), |(a, r), (plus, minus)| {
-                            (a.saturating_add(plus), r.saturating_add(minus))
-                        });
-                    if detail.files.iter().any(|file| file.lines.is_some()) {
+                    if let Some((added, removed)) =
+                        self.diff_stats.as_ref().and_then(|stats| stats.totals)
+                    {
                         ui.label(RichText::new(format!("+{added}")).small().color(p.success));
                         ui.label(RichText::new(format!("−{removed}")).small().color(p.error));
                     }

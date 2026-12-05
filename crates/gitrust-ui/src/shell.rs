@@ -6,6 +6,7 @@ mod github;
 mod navigation;
 mod remotes;
 mod repositories;
+mod toast;
 mod toolbar;
 mod welcome;
 
@@ -72,6 +73,8 @@ pub struct UiOptions {
     pub zoom: f32,
     /// Use a static indicator during fetches.
     pub reduce_motion: bool,
+    /// Underline links at rest.
+    pub underline_links: bool,
     /// Optional opt-in diagnostics screen.
     pub diagnostics: Option<DiagnosticView>,
 }
@@ -83,6 +86,7 @@ impl Default for UiOptions {
             language: Language::English,
             zoom: 1.0,
             reduce_motion: false,
+            underline_links: false,
             diagnostics: None,
         }
     }
@@ -213,6 +217,7 @@ pub struct Desktop {
     settings_page: dialogs::SettingsPage,
     settings_integrations: dialogs::IntegrationForm,
     show_runtime_log: bool,
+    toast: toast::Toast,
 }
 
 impl Desktop {
@@ -243,6 +248,7 @@ impl Desktop {
             settings_page: dialogs::SettingsPage::default(),
             settings_integrations: dialogs::IntegrationForm::default(),
             show_runtime_log: false,
+            toast: toast::Toast::default(),
         };
         match options.diagnostics {
             Some(DiagnosticView::Gallery) => view.screen = Screen::Gallery,
@@ -345,7 +351,12 @@ impl Desktop {
         let p = Palette::for_theme(ui.ctx().theme());
         let l = self.options.language;
         let compact = rect.width() < size::COMPACT;
+        c::set_underlined_links(ui.ctx(), self.options.underline_links);
         if let Some(managed) = &mut self.managed {
+            managed.reduce_motion = self.options.reduce_motion;
+            if let Some(width) = managed.saved_sidebar {
+                ui.data_mut(|data| data.insert_temp(Id::unique("restored-sidebar"), width));
+            }
             managed.settle_fetch(ui.ctx());
         }
         self.accelerators(ui, &mut events);
@@ -366,6 +377,7 @@ impl Desktop {
             self.toolbar(ui, p, l);
         }
         self.workspace(ui, p, l, compact, &mut events);
+        self.toast.show(ui, l, p);
         self.dialogs(ui, state, p, l);
         events.show_logs |= std::mem::take(&mut self.show_runtime_log);
         if let Some(managed) = &mut self.managed {

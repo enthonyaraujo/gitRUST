@@ -28,6 +28,7 @@ pub(super) struct State {
     thread: Option<thread::JoinHandle<()>>,
     cancellation: Option<Cancellation>,
     bindings: GithubBindings,
+    local_catalog: std::collections::BTreeMap<PathBuf, RepositoryKey>,
     before: Option<(PathBuf, u64)>,
     authorizing_remote: bool,
     cloned: Option<CloneResult>,
@@ -182,14 +183,36 @@ impl Coordinator {
             .navigation
             .as_ref()
             .and_then(|nav| nav.head.clone());
-        if let Some(repo) = &repo
-            && !self.view.github.local_repositories.contains(repo)
-        {
-            let mut repositories = self.view.github.local_repositories.to_vec();
-            repositories.push(repo.clone());
-            self.view.github.local_repositories = repositories.into();
+        if let Some(path) = &self.view.github.workspace {
+            if let Some(repo) = &repo {
+                self.github.local_catalog.insert(path.clone(), repo.clone());
+            } else {
+                self.github.local_catalog.remove(path);
+            }
         }
+        self.sync_local_catalog();
         self.view.github.workspace_repo = repo;
+    }
+
+    fn sync_local_catalog(&mut self) {
+        self.github.local_catalog.retain(|path, _| {
+            self.view
+                .active
+                .as_ref()
+                .is_some_and(|active| active.path == *path)
+                || self.view.recent.paths.contains(path)
+        });
+        let unique: std::collections::BTreeSet<_> =
+            self.github.local_catalog.values().cloned().collect();
+        self.view.github.local_repositories = unique.into_iter().collect();
+    }
+
+    pub(super) fn prune_github_workspace(&mut self, path: &Path) {
+        self.github.local_catalog.remove(path);
+        self.sync_local_catalog();
+        if self.github.bindings.remove(path).is_some() {
+            self.save_github();
+        }
     }
 
     pub(super) fn github_action(&mut self, action: Action) {
@@ -601,6 +624,45 @@ pub(crate) fn launch_browser(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgetting_a_workspace_prunes_its_binding_and_resolved_repository() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().expect("profile");
+        let store = Store::at(dir.path(), dir.path());
+        let (events, _) = crossbeam_channel::bounded(1);
+        let (watch, _) = crossbeam_channel::bounded(1);
+        let (completion, _) = crossbeam_channel::bounded(1);
+        let mut coordinator = Coordinator::new(
+            Some(store),
+            Arc::new(Mutex::new(super::super::ViewUpdate::default())),
+            egui::Context::default(),
+            events,
+            watch,
+            completion,
+        );
+        let path = dir.path().join("repo");
+        let key = RepositoryKey::new("fixture", "sample").expect("repository key");
+        let id = AccountId {
+            method: gitrust_core::github::AuthMethod::Device,
+            number: 1,
+        };
+        coordinator.view.recent.paths.push(path.clone());
+        coordinator.github.bindings.insert(path.clone(), id);
+        coordinator.github.local_catalog.insert(path.clone(), key);
+        coordinator.sync_local_catalog();
+        assert_eq!(coordinator.view.github.local_repositories.len(), 1);
+        coordinator.prune_github_workspace(&path);
+        assert_eq!(coordinator.view.github.local_repositories.len(), 0);
+        assert!(!coordinator.github.bindings.contains_key(&path));
+        let (_, _, saved) = coordinator
+            .store
+            .as_ref()
+            .expect("store")
+            .load_github()
+            .expect("saved bindings");
+        assert!(!saved.contains_key(&path));
+    }
 
     #[test]
     fn opens_official_authorization_page_once_per_active_prompt() {

@@ -11,7 +11,7 @@ use gitrust_providers::github::{BrowserAttempt, Callback, Cancellation};
 #[path = "oauth_linux.rs"]
 mod linux;
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{Instance, forward, register, start};
+pub(crate) use linux::{Instance, focus_existing, forward, register, start};
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) struct Instance;

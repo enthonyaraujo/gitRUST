@@ -56,7 +56,7 @@ impl Desktop {
                         }
                         ui.add_space(12.0);
                         if !view.busy
-                            && ui.link(l.local("Create a GitHub account", "Criar conta no GitHub")).clicked()
+                            && c::link(ui, l.local("Create a GitHub account", "Criar conta no GitHub")).clicked()
                         {
                             managed.github.send(Action::Open("https://github.com/signup".into()));
                         }
