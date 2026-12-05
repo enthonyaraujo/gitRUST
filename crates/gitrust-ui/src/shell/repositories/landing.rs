@@ -101,15 +101,16 @@ pub(super) fn clean_workspace(
                     .show(ui, |ui| {
                         ui.set_width((width - 2.0).max(0.0));
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        for (index, (action, title, available)) in [
-                            (Command::Editor, l.local("Open the repository in your external editor", "Abrir o repositório no seu editor externo"), cfg!(target_os = "linux")),
-                            (Command::FileManager, l.local("Browse the repository in your file manager", "Ver os arquivos do repositório no gerenciador de arquivos"), true),
-                            (Command::Github, l.local("Open the repository page on GitHub in your browser", "Abrir a página do repositório no GitHub no navegador"), view.github.workspace_repo.is_some()),
+                        for (index, (action, title, available, tool)) in [
+                            (Command::Editor, l.local("Open the repository in your external editor", "Abrir o repositório no seu editor externo"), view.integrations.editor.is_some(), view.integrations.editor.as_deref()),
+                            (Command::Terminal, l.local("Open a terminal in this repository", "Abrir um terminal neste repositório"), view.integrations.terminal.is_some(), view.integrations.terminal.as_deref()),
+                            (Command::FileManager, l.local("Browse the repository in your file manager", "Ver os arquivos do repositório no gerenciador de arquivos"), true, None),
+                            (Command::Github, l.local("Open the repository page on GitHub in your browser", "Abrir a página do repositório no GitHub no navegador"), view.github.workspace_repo.is_some(), None),
                         ].into_iter().enumerate() {
                             if index > 0 {
                                 ui.add(egui::Separator::default().spacing(1.0));
                             }
-                            if let Some(command) = suggestion(ui, action, title, available, l, p) {
+                            if let Some(command) = suggestion(ui, action, title, (available, tool), l, p) {
                                 clicked = Some(command);
                             }
                         }
@@ -125,7 +126,7 @@ fn suggestion(
     ui: &mut Ui,
     action: Command,
     title: &str,
-    available: bool,
+    (available, tool): (bool, Option<&str>),
     l: Language,
     p: Palette,
 ) -> Option<Command> {
@@ -136,11 +137,13 @@ fn suggestion(
             let mut clicked = None;
             let mut copy = |ui: &mut Ui| {
                 ui.label(RichText::new(title).family(weight()));
-                if action == Command::Editor {
+                if matches!(action, Command::Editor | Command::Terminal) {
                     ui.horizontal_wrapped(|ui| {
                         ui.colored_label(
                             p.muted,
-                            l.local("Editor: Visual Studio Code", "Editor: Visual Studio Code"),
+                            tool.unwrap_or_else(|| {
+                                l.local("Application not detected", "Aplicativo não detectado")
+                            }),
                         );
                         ui.visuals_mut().hyperlink_color = p.accent;
                         if ui.link(l.local("Options", "Opções")).clicked() {
@@ -164,7 +167,7 @@ fn suggestion(
             };
             let pressed = if ui.available_width() >= 448.0 {
                 let width = ui.available_width();
-                let height = if action == Command::Editor {
+                let height = if matches!(action, Command::Editor | Command::Terminal) {
                     64.0
                 } else {
                     50.0
@@ -279,5 +282,62 @@ impl ManagerUi {
             ui.ctx()
                 .request_discard("center the empty repository workspace");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_landing_displays_the_detected_editor_and_terminal() {
+        fn contains(shape: &egui::Shape, needle: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.job.text.contains(needle),
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| contains(shape, needle)),
+                _ => false,
+            }
+        }
+        let ctx = egui::Context::default();
+        let view = RepositoryView {
+            integrations: gitrust_core::workspaces::IntegrationView {
+                editor: Some("Configured editor".into()),
+                terminal: Some("Configured terminal".into()),
+                ..gitrust_core::workspaces::IntegrationView::default()
+            },
+            ..RepositoryView::default()
+        };
+        let mut matches = [false; 2];
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(1000.0, 700.0),
+                    )),
+                    ..egui::RawInput::default()
+                },
+                |ui| {
+                    clean_workspace(
+                        ui,
+                        Palette::for_theme(egui::Theme::Dark),
+                        Language::English,
+                        &view,
+                        None,
+                    );
+                },
+            );
+            for (found, label) in matches
+                .iter_mut()
+                .zip(["Configured editor", "Configured terminal"])
+            {
+                *found |= output
+                    .shapes
+                    .iter()
+                    .any(|shape| contains(&shape.shape, label));
+            }
+            output.textures_delta.clear();
+        }
+        assert_eq!(matches, [true, true]);
     }
 }

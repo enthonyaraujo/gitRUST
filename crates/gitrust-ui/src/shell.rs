@@ -210,6 +210,9 @@ pub struct Desktop {
     initial_compose_focus: Option<Id>,
     managed: Option<ManagerUi>,
     settings_identity: dialogs::IdentityForm,
+    settings_page: dialogs::SettingsPage,
+    settings_integrations: dialogs::IntegrationForm,
+    show_runtime_log: bool,
 }
 
 impl Desktop {
@@ -237,6 +240,9 @@ impl Desktop {
             initial_compose_focus: None,
             managed: None,
             settings_identity: dialogs::IdentityForm::default(),
+            settings_page: dialogs::SettingsPage::default(),
+            settings_integrations: dialogs::IntegrationForm::default(),
+            show_runtime_log: false,
         };
         match options.diagnostics {
             Some(DiagnosticView::Gallery) => view.screen = Screen::Gallery,
@@ -361,6 +367,7 @@ impl Desktop {
         }
         self.workspace(ui, p, l, compact, &mut events);
         self.dialogs(ui, state, p, l);
+        events.show_logs |= std::mem::take(&mut self.show_runtime_log);
         if let Some(managed) = &mut self.managed {
             managed.dialogs(ui, p, l);
         }

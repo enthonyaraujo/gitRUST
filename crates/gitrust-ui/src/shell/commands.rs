@@ -296,7 +296,14 @@ impl Command {
             Fetch => managed.is_some_and(super::ManagerUi::can_fetch),
             Push | Pull => managed.is_some_and(|managed| managed.remote_dialog(self).is_some()),
             Forget => workspace.is_some() && managed.is_some_and(super::ManagerUi::usable),
-            Terminal | Editor => workspace.is_some() && cfg!(target_os = "linux"),
+            Terminal => {
+                workspace.is_some()
+                    && managed.is_some_and(|ui| ui.view.integrations.terminal.is_some())
+            }
+            Editor => {
+                workspace.is_some()
+                    && managed.is_some_and(|ui| ui.view.integrations.editor.is_some())
+            }
             FileManager | RepositorySettings | Overview => workspace.is_some(),
             Github | Issue => github.is_some_and(|view| view.workspace_repo.is_some()),
             GithubCompare | GithubBranch | PullPreview => github.is_some_and(|view| {

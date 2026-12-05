@@ -316,6 +316,15 @@ impl Coordinator {
         let (complete, completions) = bounded(1);
         let mut service = Self::new(store, mailbox, wake, events, watch_events, complete);
         let preferences = service.load_profile();
+        let integrations = service
+            .store
+            .as_ref()
+            .map(Store::load_integrations)
+            .transpose();
+        match integrations {
+            Ok(value) => service.set_integrations(value.unwrap_or_default()),
+            Err(_) => service.view.storage_issue = true,
+        }
         service.discover_git();
         service.initialize_github(oauth);
         service.initialize_welcome();
@@ -505,12 +514,9 @@ impl Coordinator {
         ) {
             return;
         }
-        if let RepositoryAction::GitIdentity(scope, edit) = action {
-            self.edit_identity(scope, edit);
-            return;
-        }
         match action {
-            RepositoryAction::GitIdentity(..) => unreachable!(),
+            RepositoryAction::GitIdentity(scope, edit) => self.edit_identity(scope, edit),
+            RepositoryAction::SaveIntegrations(preferences) => self.save_integrations(preferences),
             RepositoryAction::DismissWelcome => {
                 self.cancel_github();
                 self.complete_welcome();
@@ -585,6 +591,32 @@ impl Coordinator {
         }
     }
 
+    fn set_integrations(&mut self, preferences: gitrust_core::workspaces::IntegrationPreferences) {
+        let editor =
+            crate::integrations::tool_name(DesktopTool::Editor, preferences.editor.as_deref());
+        let terminal =
+            crate::integrations::tool_name(DesktopTool::Terminal, preferences.terminal.as_deref());
+        self.view.integrations = gitrust_core::workspaces::IntegrationView {
+            preferences,
+            editor,
+            terminal,
+        };
+        self.view.dirty = true;
+    }
+
+    fn save_integrations(&mut self, preferences: gitrust_core::workspaces::IntegrationPreferences) {
+        if self
+            .store
+            .as_ref()
+            .is_some_and(|store| store.save_integrations(&preferences).is_ok())
+        {
+            self.set_integrations(preferences);
+        } else {
+            self.view.storage_issue = true;
+            self.view.dirty = true;
+        }
+    }
+
     fn edit_identity(
         &mut self,
         scope: gitrust_core::workspaces::IdentityScope,
@@ -635,9 +667,13 @@ impl Coordinator {
                     .as_ref()
                     .is_some_and(|active| active.path == path)
                 {
-                    self.view.issue = launch_desktop_tool(tool, &path)
-                        .err()
-                        .map(|_| WorkspaceIssue::DesktopToolFailed);
+                    self.view.issue = crate::integrations::launch(
+                        tool,
+                        &path,
+                        self.view.integrations.preferences.path(tool),
+                    )
+                    .err()
+                    .map(|_| WorkspaceIssue::DesktopToolFailed);
                     self.view.issue_detail = None;
                 }
             }
@@ -669,7 +705,13 @@ impl Coordinator {
             self.view.issue_detail = None;
             return;
         };
-        if launch_desktop_tool(DesktopTool::Editor, &file).is_err() {
+        if crate::integrations::launch(
+            DesktopTool::Editor,
+            &file,
+            self.view.integrations.preferences.editor.as_deref(),
+        )
+        .is_err()
+        {
             self.view.issue = Some(WorkspaceIssue::DesktopToolFailed);
             self.view.issue_detail = None;
         }
@@ -1164,54 +1206,6 @@ fn counts(status: &RepositoryStatus) -> ChangeCounts {
         }
     }
     counts
-}
-
-#[cfg(target_os = "linux")]
-fn launch_desktop_tool(tool: DesktopTool, path: &Path) -> std::io::Result<()> {
-    use std::process::Command;
-
-    let path = path.canonicalize()?;
-    if !(path.is_dir() || (tool == DesktopTool::Editor && path.is_file())) {
-        return Err(std::io::ErrorKind::NotADirectory.into());
-    }
-    let candidates: &[&str] = match tool {
-        DesktopTool::Editor => &["/usr/bin/code", "/usr/local/bin/code", "/usr/bin/codium"],
-        DesktopTool::Terminal => &[
-            "/usr/bin/gnome-terminal",
-            "/usr/bin/kgx",
-            "/usr/bin/konsole",
-            "/usr/bin/xfce4-terminal",
-        ],
-    };
-    let executable = candidates
-        .iter()
-        .find(|candidate| Path::new(candidate).is_file())
-        .ok_or(std::io::ErrorKind::NotFound)?;
-    let mut command = Command::new(executable);
-    match tool {
-        DesktopTool::Editor => {
-            if path.is_dir() {
-                command.args(["--new-window", "--"]).arg(&path);
-            } else {
-                command.arg("--").arg(&path);
-            }
-        }
-        DesktopTool::Terminal => {
-            command
-                .arg(if *executable == "/usr/bin/konsole" {
-                    "--workdir"
-                } else {
-                    "--working-directory"
-                })
-                .arg(&path);
-        }
-    }
-    crate::desktop_processes::launch(&mut command)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn launch_desktop_tool(_tool: DesktopTool, _path: &Path) -> std::io::Result<()> {
-    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 fn reveal(path: &Path, cancel: &Receiver<()>) -> std::io::Result<()> {

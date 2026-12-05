@@ -9,7 +9,10 @@ use std::{
 use directories::ProjectDirs;
 use gitrust_core::{
     github::{AccountId, AuthMethod},
-    workspaces::{Appearance, Locale, MAX_RECENT_REPOSITORIES, Preferences, RecentRepositories},
+    workspaces::{
+        Appearance, IntegrationPreferences, Locale, MAX_RECENT_REPOSITORIES, Preferences,
+        RecentRepositories,
+    },
 };
 
 const MAGIC: &[u8; 4] = b"GTRS";
@@ -219,6 +222,57 @@ impl Store {
         });
         bytes.extend(value.scale_percent.to_le_bytes());
         write_atomic(&self.preferences, &bytes)
+    }
+
+    /// Load external tool overrides. Profiles created before integrations use discovery.
+    ///
+    /// # Errors
+    /// Rejects malformed paths or an unsupported profile.
+    pub fn load_integrations(&self) -> Result<IntegrationPreferences, StorageError> {
+        let Some(bytes) = read(&self.preferences.with_file_name("integrations.bin"))? else {
+            return Ok(IntegrationPreferences::default());
+        };
+        let mut raw = body(&bytes, b'I')?;
+        let mut take = || {
+            let len = usize::from(take_u16(&mut raw)?);
+            let (data, rest) = raw.split_at_checked(len).ok_or(StorageError::Invalid)?;
+            raw = rest;
+            if data.is_empty() {
+                return Ok(None);
+            }
+            let path = decode_path(data)?;
+            if !path.is_absolute() || data.len() > MAX_PATH_BYTES {
+                return Err(StorageError::Invalid);
+            }
+            Ok(Some(path))
+        };
+        let editor = take()?;
+        let terminal = take()?;
+        if !raw.is_empty() {
+            return Err(StorageError::Invalid);
+        }
+        Ok(IntegrationPreferences { editor, terminal })
+    }
+
+    /// Atomically save explicit desktop integrations alongside appearance preferences.
+    ///
+    /// # Errors
+    /// Rejects relative, oversized or invalid application paths.
+    pub fn save_integrations(&self, value: &IntegrationPreferences) -> Result<(), StorageError> {
+        let mut bytes = header(b'I');
+        for path in [&value.editor, &value.terminal] {
+            if let Some(path) = path {
+                if !path.is_absolute() {
+                    return Err(StorageError::Invalid);
+                }
+                let encoded = encode_path(path)?;
+                decode_path(&encoded)?;
+                push_github_path(&mut bytes, &encoded)?;
+            } else {
+                bytes.extend([0, 0]);
+            }
+        }
+        write_atomic(&self.preferences.with_file_name("integrations.bin"), &bytes)
     }
 
     /// Read public client identifiers and method-specific workspace associations.
@@ -651,6 +705,44 @@ fn decode_path(bytes: &[u8]) -> Result<PathBuf, StorageError> {
 mod tests {
     #![allow(clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn integration_overrides_round_trip_alongside_old_preferences() {
+        let root = tempfile::tempdir().expect("profile");
+        let store = Store::at(root.path(), root.path());
+        let prefs = Preferences {
+            appearance: Appearance::Dark,
+            ..Preferences::default()
+        };
+        store
+            .save_preferences(prefs)
+            .expect("legacy preference data");
+        assert_eq!(
+            store.load_integrations().expect("migration"),
+            IntegrationPreferences::default()
+        );
+        let overrides = IntegrationPreferences {
+            editor: Some(root.path().join("editor with spaces")),
+            terminal: None,
+        };
+        store
+            .save_integrations(&overrides)
+            .expect("persist overrides");
+        assert_eq!(store.load_integrations().expect("overrides"), overrides);
+        assert_eq!(
+            store
+                .load_preferences()
+                .expect("preserved legacy appearance"),
+            prefs
+        );
+        assert!(matches!(
+            store.save_integrations(&IntegrationPreferences {
+                editor: Some("relative".into()),
+                terminal: None,
+            }),
+            Err(StorageError::Invalid)
+        ));
+    }
 
     #[test]
     fn runtime_log_rotates_at_two_mib_and_replaces_the_previous_archive() {

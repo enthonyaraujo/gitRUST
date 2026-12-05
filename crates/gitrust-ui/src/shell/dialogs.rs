@@ -11,9 +11,94 @@ use crate::components as c;
 use crate::i18n::{Language, Text};
 use crate::theme::{Palette, size, weight};
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum SettingsPage {
+    #[default]
+    Appearance,
+    Git,
+    Integrations,
+    Accounts,
+    Advanced,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct IntegrationForm {
+    last: Option<gitrust_core::workspaces::IntegrationPreferences>,
+    editor: String,
+    terminal: String,
+}
+
+impl IntegrationForm {
+    fn show(&mut self, ui: &mut Ui, managed: &mut super::repositories::ManagerUi, l: Language) {
+        use gitrust_core::workspaces::IntegrationPreferences;
+        let view = &managed.view.integrations;
+        let path_text = |path: Option<&std::path::Path>| {
+            path.map_or_else(String::new, |path| path.to_string_lossy().into_owned())
+        };
+        if self.last.as_ref() != Some(&view.preferences) {
+            self.editor = path_text(view.preferences.editor.as_deref());
+            self.terminal = path_text(view.preferences.terminal.as_deref());
+            self.last = Some(view.preferences.clone());
+        }
+        ui.label(l.local(
+            "Leave a path empty to detect an installed application.",
+            "Deixe um caminho vazio para detectar um aplicativo instalado.",
+        ));
+        identity_field(
+            ui,
+            "editor",
+            l.local("Editor executable", "Executável do editor"),
+            &mut self.editor,
+        );
+        if let Some(name) = &view.editor {
+            ui.label(name);
+        }
+        identity_field(
+            ui,
+            "terminal",
+            l.local("Terminal executable", "Executável do terminal"),
+            &mut self.terminal,
+        );
+        if let Some(name) = &view.terminal {
+            ui.label(name);
+        }
+        let configured = |text: &str, current: &Option<std::path::PathBuf>| {
+            if text == path_text(current.as_deref()) {
+                current.clone()
+            } else {
+                (!text.is_empty()).then(|| std::path::PathBuf::from(text))
+            }
+        };
+        let preferences = IntegrationPreferences {
+            editor: configured(&self.editor, &view.preferences.editor),
+            terminal: configured(&self.terminal, &view.preferences.terminal),
+        };
+        let valid = [&preferences.editor, &preferences.terminal]
+            .into_iter()
+            .flatten()
+            .all(|path| path.is_absolute());
+        if !valid {
+            ui.label(l.local(
+                "Use an absolute application path.",
+                "Use um caminho absoluto para o aplicativo.",
+            ));
+        }
+        let enabled =
+            valid && preferences != view.preferences && managed.view.activity == Activity::Idle;
+        if ui
+            .add_enabled(
+                enabled,
+                Button::new(l.local("Save integrations", "Salvar integrações")),
+            )
+            .clicked()
+        {
+            managed.send(RepositoryAction::SaveIntegrations(preferences));
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct IdentityForm {
-    visible: bool,
     local: bool,
     requested: Option<IdentityScope>,
     response: Option<IdentityResult>,
@@ -199,39 +284,55 @@ impl Desktop {
     }
     fn settings_dialog(&mut self, ui: &mut Ui, l: Language, p: Palette) {
         let r = c::modal(ui, "settings", p, l.text(Text::Settings), |ui| {
-            let max_height = (ui.ctx().content_rect().height() - 100.0).max(size::CONTROL);
-            ScrollArea::vertical()
+            if self.managed.is_some() {
+                c::tabs(
+                    ui,
+                    &mut self.settings_page,
+                    &[
+                        (SettingsPage::Appearance, l.local("Appearance", "Aparência")),
+                        (SettingsPage::Git, "Git"),
+                        (
+                            SettingsPage::Integrations,
+                            l.local("Integrations", "Integrações"),
+                        ),
+                        (SettingsPage::Accounts, l.local("Accounts", "Contas")),
+                        (SettingsPage::Advanced, l.local("Advanced", "Avançado")),
+                    ],
+                    p,
+                );
+            }
+            let max_height = (ui.ctx().content_rect().height() - 130.0).max(size::CONTROL);
+            let accounts = ScrollArea::vertical()
+                .id_salt(self.settings_page as u8)
                 .max_height(max_height)
                 .show(ui, |ui| {
-                    if let Some(managed) = &mut self.managed {
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(
-                                &mut self.settings_identity.visible,
-                                false,
-                                l.local("Appearance", "Aparência"),
-                            );
-                            ui.selectable_value(
-                                &mut self.settings_identity.visible,
-                                true,
-                                l.local("Git identity", "Identidade Git"),
-                            );
-                        });
-                        if self.settings_identity.visible {
+                    match (self.settings_page, &mut self.managed) {
+                        (SettingsPage::Git, Some(managed)) => {
                             self.settings_identity.show(ui, managed, l);
-                            return;
                         }
+                        (SettingsPage::Integrations, Some(managed)) => {
+                            self.settings_integrations.show(ui, managed, l);
+                        }
+                        (SettingsPage::Accounts, Some(_)) => {
+                            return ui
+                                .button(l.local("GitHub Accounts", "Contas do GitHub"))
+                                .clicked();
+                        }
+                        (SettingsPage::Advanced, Some(_)) => {
+                            if ui
+                                .button(l.local("View runtime log", "Ver log de execução"))
+                                .clicked()
+                            {
+                                self.show_runtime_log = true;
+                            }
+                        }
+                        _ => preferences(ui, &mut self.options),
                     }
-                    preferences(ui, &mut self.options);
-                });
+                    false
+                })
+                .inner;
             ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                let accounts = self.managed.is_some()
-                    && ui
-                        .button(l.local("GitHub Accounts", "Contas do GitHub"))
-                        .clicked();
-                (ui.button(l.text(Text::Close)).clicked(), accounts)
-            })
-            .inner
+            (ui.button(l.text(Text::Close)).clicked(), accounts)
         });
         if r.inner.1 {
             if let Some(managed) = &mut self.managed {
@@ -363,5 +464,64 @@ pub(crate) fn preferences(ui: &mut Ui, options: &mut UiOptions) {
     }
     if (previous.zoom - options.zoom).abs() > f32::EPSILON {
         ui.ctx().set_zoom_factor(options.zoom);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gitrust_core::workspaces::RepositoryView;
+
+    #[test]
+    fn settings_tabs_open_real_integration_fields() {
+        fn contains(shape: &egui::Shape, needle: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.job.text.contains(needle),
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| contains(shape, needle)),
+                _ => false,
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut desktop = Desktop::new(&ctx, UiOptions::default());
+        desktop.enable_repository_management();
+        desktop.set_repository_view(RepositoryView::default());
+        desktop.settings_page = SettingsPage::Integrations;
+        let mut render = || {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 800.0),
+                    )),
+                    ..egui::RawInput::default()
+                },
+                |ui| {
+                    desktop.settings_dialog(
+                        ui,
+                        Language::English,
+                        Palette::for_theme(egui::Theme::Dark),
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let _ = render();
+        let shapes = render();
+        let labels = [
+            "Appearance",
+            "Git",
+            "Integrations",
+            "Accounts",
+            "Advanced",
+            "Editor executable",
+            "Terminal executable",
+        ];
+        for label in labels {
+            assert!(
+                shapes.iter().any(|shape| contains(&shape.shape, label)),
+                "missing {label}"
+            );
+        }
     }
 }

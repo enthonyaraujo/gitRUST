@@ -307,6 +307,8 @@ pub struct RepositoryView {
     pub git_available: bool,
     /// Most recent Settings identity operation.
     pub identity: Option<IdentityResult>,
+    /// Resolved desktop integrations.
+    pub integrations: IntegrationView,
     /// Preferences or recents could not be loaded or saved.
     pub storage_issue: bool,
     /// Native watcher is active. Focus and manual refresh remain available.
@@ -315,12 +317,43 @@ pub struct RepositoryView {
     pub progress: Option<TransferProgress>,
 }
 
+/// Per-user external tool overrides. An unset path selects automatic discovery.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct IntegrationPreferences {
+    /// Absolute path to the editor executable or application bundle.
+    pub editor: Option<PathBuf>,
+    /// Absolute path to the terminal executable or application bundle.
+    pub terminal: Option<PathBuf>,
+}
+
+impl IntegrationPreferences {
+    /// Access the configured path for a tool.
+    #[must_use]
+    pub fn path(&self, tool: DesktopTool) -> Option<&Path> {
+        match tool {
+            DesktopTool::Editor => self.editor.as_deref(),
+            DesktopTool::Terminal => self.terminal.as_deref(),
+        }
+    }
+}
+
+/// The preferences and resolved application names available to the UI.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct IntegrationView {
+    /// Explicit per-user overrides.
+    pub preferences: IntegrationPreferences,
+    /// Detected editor display name.
+    pub editor: Option<String>,
+    /// Detected terminal display name.
+    pub terminal: Option<String>,
+}
+
 /// Native application to launch for the active workspace.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DesktopTool {
     /// The system terminal at the active workspace.
     Terminal,
-    /// Visual Studio Code at the active workspace.
+    /// The configured editor at the active workspace.
     Editor,
 }
 
@@ -377,6 +410,8 @@ pub enum RepositoryAction {
     Cancel,
     /// Save changed local appearance preferences.
     SavePreferences(Preferences),
+    /// Save explicit editor and terminal preferences.
+    SaveIntegrations(IntegrationPreferences),
     /// Read or edit the selected Git configuration scope.
     GitIdentity(IdentityScope, Option<Box<IdentityEdit>>),
 }
@@ -404,6 +439,7 @@ impl std::fmt::Debug for RepositoryAction {
             Self::Cancel => "Cancel",
             Self::RetryGit => "RetryGit",
             Self::SavePreferences(_) => "SavePreferences",
+            Self::SaveIntegrations(_) => "SaveIntegrations",
             Self::GitIdentity(..) => "GitIdentity",
         };
         f.write_str(action)

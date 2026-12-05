@@ -6,6 +6,7 @@ mod browser_oauth;
 mod desktop_processes;
 mod github_actor;
 mod ime;
+mod integrations;
 mod workspaces;
 
 use std::fs::File;

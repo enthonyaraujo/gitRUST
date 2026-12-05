@@ -825,8 +825,10 @@ fn clean_workspace_shortcuts_dispatch_the_advertised_actions() {
         }),
         ..Default::default()
     };
+    view.integrations.editor = Some("Configured editor".into());
     view.github.workspace_repo = RepositoryKey::new("fixture", "example");
     shell.set_repository_view(view);
+    let _ = render(&ctx, &mut shell, input(0.0));
     let modifiers = Modifiers::CTRL
         .plus(Modifiers::COMMAND)
         .plus(Modifiers::SHIFT);
@@ -841,13 +843,11 @@ fn clean_workspace_shortcuts_dispatch_the_advertised_actions() {
         );
         shell.take_repository_action()
     };
-    if cfg!(target_os = "linux") {
-        assert!(matches!(
-            press(Key::A),
-            Some(RepositoryAction::OpenDesktopTool { tool: DesktopTool::Editor, path: actual })
-                if actual == path
-        ));
-    }
+    assert!(matches!(
+        press(Key::A),
+        Some(RepositoryAction::OpenDesktopTool { tool: DesktopTool::Editor, path: actual })
+            if actual == path
+    ));
     assert!(matches!(press(Key::F), Some(RepositoryAction::Reveal(actual)) if actual == path));
     assert!(matches!(
         press(Key::G),
