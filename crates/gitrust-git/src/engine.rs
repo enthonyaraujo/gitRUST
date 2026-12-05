@@ -24,13 +24,14 @@ use std::{
 pub use remote_ops::{RebaseProof, RemoteRequest, RemoteResult, RemoteSnapshot};
 
 pub use navigation::{
-    AbortProof, BranchSource, CommitDetails, CommitFile, HeadCommitSummary, MergeState,
-    NavigationOutcome, NavigationResult, NavigationSnapshot, RefMutation, RefTip,
+    AbortProof, BranchSource, CommitDetails, CommitFile, ComparisonDetails, HeadCommitSummary,
+    MergePreview, MergeState, NavigationOutcome, NavigationResult, NavigationSnapshot, RefMutation,
+    RefTip,
 };
 
 use crate::{
-    BranchList, DiffTarget, GitError, GitExecutable, HeadState, History, HistoryPage, Inspection,
-    ObjectId, OperationSafetyClass, ProcessOutput, RepositoryCandidate, RepositoryDiff,
+    BranchList, CommitInfo, DiffTarget, GitError, GitExecutable, HeadState, History, HistoryPage,
+    Inspection, ObjectId, OperationSafetyClass, ProcessOutput, RepositoryCandidate, RepositoryDiff,
     RepositoryIdentity, RepositoryInfo, RepositoryStatus, Request, TrustedRepository,
     command::{Builtin, GitCommandSpec},
     history::{commits, object, terminated_lines},
@@ -132,6 +133,10 @@ pub enum TaskValue {
     Branches(BranchList),
     /// Distinct commit counts relative to the captured HEAD.
     BranchComparison(u64, u64),
+    /// Bounded divergent commit lists and file statistics for a branch comparison.
+    CompareDetails(crate::ComparisonDetails),
+    /// Result of a merge simulation in a private object directory.
+    MergePreview(crate::MergePreview),
     /// Stashes available in this repository.
     Stashes(Vec<gitrust_core::navigation::StashEntry>),
     /// Sanitized remote configuration and upstream.
@@ -666,9 +671,10 @@ impl Runner<'_> {
                 ))))
             }
             Inspection::Stashes => self.stashes(trusted, width).map(TaskValue::Stashes),
-            Inspection::CompareBranches(head, tip) => {
-                self.compare_branches(trusted, width, head, tip)
-            }
+            Inspection::CompareBranches(..)
+            | Inspection::CompareDetails(..)
+            | Inspection::ComparePatch { .. }
+            | Inspection::MergePreview(..) => self.inspect_comparison(trusted, width, operation),
             Inspection::CommitDetails(id, parent) => self
                 .details(location, id, parent.as_ref(), width)
                 .map(TaskValue::CommitDetails),
@@ -1019,27 +1025,35 @@ impl Runner<'_> {
         }
         let next_offset = (ids.len() > limit).then_some(page.skip + u32::from(page.limit));
         ids.truncate(limit);
-        let parsed = if ids.is_empty() {
-            Vec::new()
-        } else {
-            let mut input = Vec::with_capacity(ids.len() * (width + 1));
-            for id in &ids {
-                input.extend(id.as_str().as_bytes());
-                input.push(b'\n');
-            }
-            let data = self.record(
-                cwd,
-                GitCommandSpec::new(Builtin::CatFile).arg("--batch"),
-                &input,
-                false,
-            )?;
-            commits(&data, ids)?
-        };
+        let parsed = self.read_commits(cwd, ids, width)?;
         Ok(History {
             root: Some(root),
             commits: parsed,
             next_offset,
         })
+    }
+
+    fn read_commits(
+        &mut self,
+        cwd: &Path,
+        ids: Vec<ObjectId>,
+        width: usize,
+    ) -> Result<Vec<CommitInfo>, GitError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut input = Vec::with_capacity(ids.len() * (width + 1));
+        for id in &ids {
+            input.extend(id.as_str().as_bytes());
+            input.push(b'\n');
+        }
+        let bytes = self.record(
+            cwd,
+            GitCommandSpec::new(Builtin::CatFile).arg("--batch"),
+            &input,
+            false,
+        )?;
+        commits(&bytes, ids)
     }
 
     fn record(

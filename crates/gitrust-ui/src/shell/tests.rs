@@ -2350,3 +2350,217 @@ fn branch_force_delete_is_confirmed_and_dirty_checkout_offers_a_stash() {
             && matches!(&intent.command, NavigationCommand::ForceDelete(tip) if tip == &branch)
     ));
 }
+
+#[test]
+fn remote_tracking_merge_waits_for_and_displays_the_reviewed_preview() {
+    use gitrust_core::navigation::{BranchMergePreview, NavigationCommand, Reference};
+
+    let ctx = Context::default();
+    let mut shell = setup_history_menu_fixture(&ctx, &"2".repeat(40));
+    let head = "1".repeat(40);
+    let current = Reference {
+        name: (&b"refs/heads/main"[..]).into(),
+        label: "main".into(),
+        commit: head.clone(),
+        upstream: None,
+        divergence: None,
+        remote: false,
+        current: true,
+        occupied: true,
+    };
+    let target = Reference {
+        name: (&b"refs/remotes/origin/topic"[..]).into(),
+        label: "origin/topic".into(),
+        commit: "3".repeat(40),
+        remote: true,
+        current: false,
+        occupied: false,
+        ..current.clone()
+    };
+    let view = shell
+        .managed
+        .as_mut()
+        .expect("workspace")
+        .view
+        .navigation
+        .as_mut()
+        .expect("navigation");
+    view.refs = [current, target.clone()].into();
+    shell.open_popup = Some(commands::BRANCH_POPUP);
+    let _ = render(&ctx, &mut shell, input(0.1));
+    let row = history_widget(&ctx, &mut shell, 0.2, "origin/topic");
+    let _ = shell.take_repository_action();
+    history_click(&ctx, &mut shell, row, egui::PointerButton::Secondary, 0.3);
+    let _ = shell.take_repository_action();
+    let merge = history_widget(&ctx, &mut shell, 0.4, "Preview and merge…");
+    history_click(&ctx, &mut shell, merge, egui::PointerButton::Primary, 0.5);
+    let mut requested = shell.take_repository_action();
+    if requested.is_none() {
+        let _ = render(&ctx, &mut shell, input(0.6));
+        requested = shell.take_repository_action();
+    }
+    assert!(matches!(
+        requested,
+        Some(RepositoryAction::Navigate(intent)) if intent.version == 17
+            && matches!(&intent.command, NavigationCommand::PreviewMerge(branch) if branch == &target)
+    ));
+    let _ = render(&ctx, &mut shell, input(0.7));
+    assert_fetch_label(&ctx, &mut shell, 0.8, "Merge reviewed branch", true);
+    let view = shell
+        .managed
+        .as_mut()
+        .expect("workspace")
+        .view
+        .navigation
+        .as_mut()
+        .expect("navigation");
+    view.merge_preview = Some(BranchMergePreview {
+        head: head.clone(),
+        branch: target.clone(),
+        clean: false,
+        conflicts: vec!["shared.txt".into()],
+    });
+    ctx.disable_accesskit();
+    ctx.enable_accesskit();
+    let tree = render(&ctx, &mut shell, input(0.9))
+        .platform_output
+        .accesskit_update
+        .expect("preview tree");
+    for label in ["Merge preview found conflicts", "shared.txt"] {
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.value().or(node.label()) == Some(label))
+        );
+    }
+    let confirm = history_widget(&ctx, &mut shell, 1.0, "Merge reviewed branch");
+    history_click(&ctx, &mut shell, confirm, egui::PointerButton::Primary, 1.1);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Navigate(intent)) if intent.version == 17
+            && matches!(&intent.command, NavigationCommand::MergeReviewed(id, branch, _)
+                if id == &head && branch == &target)
+    ));
+}
+
+#[test]
+fn branch_comparison_lists_both_directions_and_opens_the_selected_tip_patch() {
+    use gitrust_core::navigation::{BranchComparison, HistoryFile, NavigationCommand, Reference};
+
+    let ctx = Context::default();
+    let mut shell = setup_history_menu_fixture(&ctx, &"2".repeat(40));
+    let branch = Reference {
+        name: (&b"refs/heads/topic"[..]).into(),
+        label: "topic".into(),
+        commit: "3".repeat(40),
+        upstream: None,
+        divergence: None,
+        remote: false,
+        current: false,
+        occupied: false,
+    };
+    let manager = shell.managed.as_mut().expect("workspace");
+    let view = manager.view.navigation.as_mut().expect("navigation");
+    view.refs = [branch.clone()].into();
+    manager
+        .navigation
+        .open_menu(view, commands::Command::Compare);
+    let _ = render(&ctx, &mut shell, input(0.1));
+    let topic = history_widget(&ctx, &mut shell, 0.2, "topic");
+    history_click(&ctx, &mut shell, topic, egui::PointerButton::Primary, 0.3);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Navigate(intent)) if matches!(&intent.command, NavigationCommand::Compare(tip) if tip == &branch)
+    ));
+
+    let view = shell
+        .managed
+        .as_mut()
+        .expect("workspace")
+        .view
+        .navigation
+        .as_mut()
+        .expect("navigation");
+    let revision = view.history[0].revision.clone();
+    view.comparison = Some(BranchComparison {
+        branch,
+        head: "1".repeat(40),
+        ahead: 1,
+        behind: 1,
+        ahead_commits: vec![revision.clone()],
+        behind_commits: vec![revision],
+        files: vec![HistoryFile {
+            path: "new.txt".into(),
+            previous: Some("old.txt".into()),
+            lines: Some((0, 0)),
+        }],
+        patch: None,
+    });
+    let _ = render(&ctx, &mut shell, input(0.4));
+    let _ = history_widget(&ctx, &mut shell, 0.5, "Ahead · 1");
+    let _ = history_widget(&ctx, &mut shell, 0.6, "Behind · 1");
+    let file = history_widget(&ctx, &mut shell, 0.7, "new.txt");
+    history_click(&ctx, &mut shell, file, egui::PointerButton::Primary, 0.8);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Navigate(intent)) if matches!(&intent.command,
+            NavigationCommand::ComparePatch(path) if path == std::path::Path::new("new.txt"))
+    ));
+}
+
+#[test]
+fn blocked_branch_switch_prompts_with_the_same_reviewed_destination() {
+    use gitrust_core::navigation::{NavigationCommand, NavigationNotice, Reference};
+
+    let ctx = Context::default();
+    let mut shell = setup_history_menu_fixture(&ctx, &"2".repeat(40));
+    let branch = Reference {
+        name: (&b"refs/heads/topic"[..]).into(),
+        label: "topic".into(),
+        commit: "3".repeat(40),
+        upstream: None,
+        divergence: None,
+        remote: false,
+        current: false,
+        occupied: false,
+    };
+    let view = shell
+        .managed
+        .as_mut()
+        .expect("workspace")
+        .view
+        .navigation
+        .as_mut()
+        .expect("navigation");
+    view.refs = [branch.clone()].into();
+    view.worktree_dirty = true;
+    shell.open_popup = Some(commands::BRANCH_POPUP);
+    let _ = render(&ctx, &mut shell, input(0.1));
+    let row = history_widget(&ctx, &mut shell, 0.2, "topic");
+    let _ = shell.take_repository_action();
+    history_click(&ctx, &mut shell, row, egui::PointerButton::Primary, 0.3);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Navigate(intent)) if intent.version == 17
+            && matches!(&intent.command, NavigationCommand::Switch(tip) if tip == &branch)
+    ));
+
+    let view = shell
+        .managed
+        .as_mut()
+        .expect("workspace")
+        .view
+        .navigation
+        .as_mut()
+        .expect("navigation");
+    view.version = 18;
+    view.notice = Some(NavigationNotice::SwitchBlocked);
+    let _ = render(&ctx, &mut shell, input(0.4));
+    let confirm = history_widget(&ctx, &mut shell, 0.5, "Stash & Switch");
+    history_click(&ctx, &mut shell, confirm, egui::PointerButton::Primary, 0.6);
+    assert!(matches!(
+        shell.take_repository_action(),
+        Some(RepositoryAction::Navigate(intent)) if intent.version == 18
+            && matches!(&intent.command, NavigationCommand::StashAndSwitch(tip) if tip == &branch)
+    ));
+}

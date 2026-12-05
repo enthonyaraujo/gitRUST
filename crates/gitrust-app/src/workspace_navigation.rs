@@ -2,8 +2,9 @@ use std::{path::PathBuf, sync::Arc};
 
 use gitrust_core::{
     navigation::{
-        BranchBase, BranchComparison, Details, HistoryFile, HistoryRow, Merge, NavigationCommand,
-        NavigationIntent, NavigationNotice, Pagination, Person, Reference, Revision, SignatureKind,
+        BranchBase, BranchComparison, BranchMergePreview, Details, HistoryFile, HistoryRow, Merge,
+        NavigationCommand, NavigationIntent, NavigationNotice, Pagination, Person, Reference,
+        Revision, SignatureKind,
     },
     workspaces::Activity,
 };
@@ -26,6 +27,8 @@ pub(super) enum Read {
     Patch,
     Stashes,
     Compare(Reference, String),
+    ComparePatch,
+    MergePreview(Reference, String),
 }
 
 #[derive(Default)]
@@ -129,21 +132,11 @@ impl Coordinator {
                 view.notice = None;
                 Ok((Inspection::Stashes, Read::Stashes))
             }
-            NavigationCommand::Compare(branch) => {
-                view.comparison = None;
-                view.notice = None;
+            command @ (NavigationCommand::Compare(_)
+            | NavigationCommand::ComparePatch(_)
+            | NavigationCommand::PreviewMerge(_)) => {
                 self.view.dirty = true;
-                let Some(head) = view.head.clone() else {
-                    return;
-                };
-                ObjectId::new(&head).and_then(|id| {
-                    tip(&branch).map(|tip| {
-                        (
-                            Inspection::CompareBranches(id, tip),
-                            Read::Compare(branch, head),
-                        )
-                    })
-                })
+                comparison_read(view, command)
             }
             NavigationCommand::Details(id, parent) => {
                 view.patch = None;
@@ -203,6 +196,10 @@ impl Coordinator {
             NavigationCommand::Merge(branch, author) => {
                 tip(&branch).map(|branch| RefMutation::Merge(branch, author))
             }
+            NavigationCommand::MergeReviewed(head, branch, author) => ObjectId::new(&head)
+                .and_then(|head| {
+                    tip(&branch).map(|branch| RefMutation::MergeReviewed(head, branch, author))
+                }),
             NavigationCommand::Stash(message) => Ok(RefMutation::Stash(message)),
             NavigationCommand::StashApply { index, expected_id } => ObjectId::new(&expected_id)
                 .map(|expected_id| RefMutation::StashApply { index, expected_id }),
@@ -307,13 +304,16 @@ impl Coordinator {
                 };
             }
             Ok(TaskValue::Stashes(entries)) => view.stashes = Some(entries.into()),
-            Ok(TaskValue::BranchComparison(ahead, behind)) => {
-                if let Operation::NavigationRead(Read::Compare(branch, head)) = operation {
-                    view.comparison = Some(BranchComparison {
+            Ok(TaskValue::CompareDetails(details)) => {
+                set_comparison_details(view, details, operation);
+            }
+            Ok(TaskValue::MergePreview(preview)) => {
+                if let Operation::NavigationRead(Read::MergePreview(branch, head)) = operation {
+                    view.merge_preview = Some(BranchMergePreview {
                         branch,
                         head,
-                        ahead,
-                        behind,
+                        clean: preview.clean,
+                        conflicts: preview.conflicts,
                     });
                 }
             }
@@ -328,18 +328,19 @@ impl Coordinator {
                         CommitSignature::Other => SignatureKind::Other,
                     }),
                     parent: detail.parent.map(|id| id.as_str().to_owned()),
-                    files: detail
-                        .files
-                        .into_iter()
-                        .map(|file| HistoryFile {
-                            path: file.path,
-                            previous: file.previous,
-                            lines: file.lines,
-                        })
-                        .collect(),
+                    files: detail.files.into_iter().map(history_file).collect(),
                 }));
             }
-            Ok(TaskValue::Change(patch)) => view.patch = Some(Arc::new(patch.display())),
+            Ok(TaskValue::Change(patch)) => {
+                let patch = Some(Arc::new(patch.display()));
+                if matches!(operation, Operation::NavigationRead(Read::ComparePatch)) {
+                    if let Some(comparison) = &mut view.comparison {
+                        comparison.patch = patch;
+                    }
+                } else {
+                    view.patch = patch;
+                }
+            }
             Err(ref error) => {
                 view.notice = Some(failure(error));
                 if matches!(operation, Operation::NavigationRead(Read::Page)) {
@@ -434,6 +435,7 @@ impl Coordinator {
         }
         view.tags = Arc::new(tags);
         view.comparison = None;
+        view.merge_preview = None;
         view.author = summary.author;
         view.merge = match summary.merge {
             MergeState::Active(source, unresolved) => Merge::Active {
@@ -451,6 +453,88 @@ impl Coordinator {
         view.notice = self.navigation.message.take().or(view.notice);
         self.view.navigation = Some(view);
     }
+}
+
+fn comparison_read(
+    view: &mut gitrust_core::navigation::NavigationView,
+    command: NavigationCommand,
+) -> Result<(Inspection, Read), GitError> {
+    match command {
+        NavigationCommand::Compare(branch) => {
+            view.comparison = None;
+            view.notice = None;
+            let head = view.head.clone().ok_or(GitError::StaleSnapshot)?;
+            ObjectId::new(&head).and_then(|id| {
+                tip(&branch).map(|tip| {
+                    (
+                        Inspection::CompareDetails(id, tip),
+                        Read::Compare(branch, head),
+                    )
+                })
+            })
+        }
+        NavigationCommand::ComparePatch(path) => {
+            view.notice = None;
+            let comparison = view.comparison.as_mut().ok_or(GitError::StaleSnapshot)?;
+            comparison.patch = None;
+            comparison_patch(comparison, path).map(|inspection| (inspection, Read::ComparePatch))
+        }
+        NavigationCommand::PreviewMerge(branch) => {
+            view.merge_preview = None;
+            view.notice = None;
+            let head = view.head.clone().ok_or(GitError::StaleSnapshot)?;
+            ObjectId::new(&head).and_then(|id| {
+                tip(&branch).map(|tip| {
+                    (
+                        Inspection::MergePreview(id, tip),
+                        Read::MergePreview(branch, head),
+                    )
+                })
+            })
+        }
+        _ => Err(GitError::InvalidArgument("comparison command")),
+    }
+}
+
+fn set_comparison_details(
+    view: &mut gitrust_core::navigation::NavigationView,
+    details: gitrust_git::ComparisonDetails,
+    operation: Operation,
+) {
+    if let Operation::NavigationRead(Read::Compare(branch, head)) = operation {
+        view.comparison = Some(BranchComparison {
+            branch,
+            head,
+            ahead: details.ahead,
+            behind: details.behind,
+            ahead_commits: details.ahead_commits.iter().map(revision).collect(),
+            behind_commits: details.behind_commits.iter().map(revision).collect(),
+            files: details.files.into_iter().map(history_file).collect(),
+            patch: None,
+        });
+    }
+}
+
+fn history_file(file: gitrust_git::CommitFile) -> HistoryFile {
+    HistoryFile {
+        path: file.path,
+        previous: file.previous,
+        lines: file.lines,
+    }
+}
+
+fn comparison_patch(comparison: &BranchComparison, path: PathBuf) -> Result<Inspection, GitError> {
+    let file = comparison
+        .files
+        .iter()
+        .find(|file| file.path == path)
+        .ok_or(GitError::StaleSnapshot)?;
+    Ok(Inspection::ComparePatch {
+        head: ObjectId::new(&comparison.head)?,
+        tip: tip(&comparison.branch)?,
+        path: RepoPath::new(path)?,
+        previous_path: file.previous.clone().map(RepoPath::new).transpose()?,
+    })
 }
 
 fn default_branch(

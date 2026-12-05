@@ -17,11 +17,11 @@ pub use command::{DiffTarget, HistoryPage, Inspection, OperationSafetyClass, Rep
 pub use creation::{CloneRepository, CloneSource, CreateRepository};
 pub use diff::{DiffFile, DiffHunk, DiffLine, DiffLineKind, RepositoryDiff};
 pub use engine::{
-    AbortProof, BranchSource, CommitDetails, CommitFile, EngineOptions, GitEngine, GitTask,
-    GitTaskId, GitTaskState, HeadCommitSummary, MergeState, NavigationOutcome, NavigationResult,
-    NavigationSnapshot, RefMutation, RefTip, TaskReport, TaskValue,
+    AbortProof, BranchSource, CommitDetails, CommitFile, ComparisonDetails, EngineOptions,
+    GitEngine, GitTask, GitTaskId, GitTaskState, HeadCommitSummary, MergeState, NavigationOutcome,
+    NavigationResult, NavigationSnapshot, RefMutation, RefTip, TaskReport, TaskValue,
 };
-pub use engine::{RebaseProof, RemoteRequest, RemoteResult, RemoteSnapshot};
+pub use engine::{MergePreview, RebaseProof, RemoteRequest, RemoteResult, RemoteSnapshot};
 pub use executable::{GitExecutable, GitVersion};
 pub use history::{
     BranchInfo, BranchList, CommitInfo, CommitSignature, History, Signature, TagInfo,

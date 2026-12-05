@@ -6,8 +6,8 @@ use egui::{Button, Id, ScrollArea, TextEdit, Ui};
 use gitrust_core::{
     changes::{CommitAuthor, CommitDraft, CommitSigning},
     navigation::{
-        BranchBase, Details, HistoryRow, Merge, NavigationCommand as Command, NavigationIntent,
-        NavigationNotice, NavigationView, Reference, SequencerKind, Tag,
+        BranchBase, BranchMergePreview, Details, HistoryRow, Merge, NavigationCommand as Command,
+        NavigationIntent, NavigationNotice, NavigationView, Reference, SequencerKind, Tag,
     },
     workspaces::Checkout,
 };
@@ -78,10 +78,12 @@ pub(super) struct NavigationUi {
     pane: Pane,
     branch_query: String,
     branch_context: Option<(egui::Id, egui::Pos2)>,
-    switch_attempt: Option<(u64, Reference)>,
+    switch_attempt: Option<(u64, u64, Reference)>,
     pub(super) remote_delete: Option<Reference>,
     choose_query: String,
     compare_waiting: bool,
+    compare_file: Option<PathBuf>,
+    preview_requested: Option<u64>,
     stash_waiting: bool,
     search: history::Search,
     show_details: bool,
@@ -290,7 +292,8 @@ impl NavigationUi {
                                 self.open(view, Form::Create(BranchBase::Ref(entry.clone())));
                                 ui.close();
                             } else if !entry.current && !entry.occupied {
-                                self.switch_attempt = Some((view.identity, entry.clone()));
+                                self.switch_attempt =
+                                    Some((view.identity, view.version, entry.clone()));
                                 switch = Some(intent(view, Command::Switch(entry.clone())));
                                 ui.close();
                             }
@@ -363,6 +366,16 @@ impl NavigationUi {
         l: Language,
     ) {
         if branch.remote {
+            if ui
+                .add_enabled(
+                    enabled && view.refs.iter().any(|reference| reference.current),
+                    Button::new(l.local("Preview and merge…", "Revisar e fazer merge…")),
+                )
+                .clicked()
+            {
+                self.open(view, Form::Merge(branch.clone()));
+                ui.close();
+            }
             if ui
                 .add_enabled(
                     enabled,
@@ -473,10 +486,35 @@ impl NavigationUi {
             _ => String::new(),
         };
         self.body.clear();
+        self.preview_requested = None;
         self.author.clone_from(&view.author);
         self.signing = Signing::None;
         self.key.clear();
         self.form = Some((view.version, form));
+    }
+
+    fn offer_stash_after_blocked_switch(&mut self, view: &NavigationView) {
+        if self
+            .switch_attempt
+            .as_ref()
+            .is_some_and(|(identity, version, _)| {
+                *identity != view.identity || *version != view.version
+            })
+            && let Some((identity, _, branch)) = self.switch_attempt.take()
+            && view.identity == identity
+            && view.notice == Some(NavigationNotice::SwitchBlocked)
+            && view.worktree_dirty
+            && view.merge == Merge::None
+            && self.form.is_none()
+            && view.refs.iter().any(|now| {
+                now.name == branch.name
+                    && now.commit == branch.commit
+                    && !now.occupied
+                    && !now.current
+            })
+        {
+            self.open(view, Form::StashAndSwitch(branch));
+        }
     }
 
     pub(super) fn dialog(
@@ -487,25 +525,12 @@ impl NavigationUi {
         l: Language,
         p: Palette,
     ) -> Option<NavigationIntent> {
-        if view.notice == Some(NavigationNotice::SwitchBlocked)
-            && let Some((identity, branch)) = self.switch_attempt.take()
-            && view.identity == identity
-            && view.worktree_dirty
-            && view.merge == Merge::None
-            && self.form.is_none()
-            && view
-                .refs
-                .iter()
-                .any(|now| *now == branch && !now.occupied && !now.current)
-        {
-            self.open(view, Form::StashAndSwitch(branch));
-        }
+        self.offer_stash_after_blocked_switch(view);
         if self.stash_waiting && self.form.is_none() {
             return self.stash_dialog(ui, view, l, p);
         }
         if self.compare_waiting && self.form.is_none() {
-            self.comparison_dialog(ui, view, l, p);
-            return None;
+            return self.comparison_dialog(ui, view, l, p);
         }
         let (version, form) = self.form.take()?;
         if version != view.version {
@@ -514,14 +539,32 @@ impl NavigationUi {
         if let Form::Choose(command) = form {
             return self.choose_dialog(ui, view, l, p, command);
         }
+        let reviewed = if let Form::Merge(branch) = &form
+            && branch.remote
+        {
+            if self.preview_requested != Some(version) {
+                let request = intent(view, Command::PreviewMerge(branch.clone()));
+                self.preview_requested = Some(version);
+                self.form = Some((version, form));
+                return Some(request);
+            }
+            matching_merge_preview(view, branch)
+        } else {
+            None
+        };
+        let remote_merge = matches!(&form, Form::Merge(branch) if branch.remote);
         let heading = form_heading(&form, l);
         let mut content = |ui: &mut Ui| {
             ScrollArea::vertical()
                 .max_height((ui.ctx().content_rect().height() - 124.0).max(76.0))
                 .show(ui, |ui| {
+                    if remote_merge {
+                        merge_preview_content(ui, view, reviewed, l, p);
+                    }
                     self.form_content(ui, &form, checkout, l, p);
                 });
-            !matches!(form, Form::CreateTag(_)) || !self.input.trim().is_empty()
+            (!matches!(form, Form::CreateTag(_)) || !self.input.trim().is_empty())
+                && (!remote_merge || reviewed.is_some())
         };
         let dialog = if matches!(
             form,
@@ -558,7 +601,7 @@ impl NavigationUi {
             })
         };
         if dialog.inner.0 {
-            return Some(intent(view, self.form_command(form)));
+            return Some(intent(view, self.form_command(form, reviewed)));
         }
         if !dialog.inner.1 && !dialog.should_close() {
             self.form = Some((version, form));
@@ -623,7 +666,7 @@ impl NavigationUi {
         dispatched
     }
 
-    fn form_command(&self, form: Form) -> Command {
+    fn form_command(&self, form: Form, reviewed: Option<&BranchMergePreview>) -> Command {
         match form {
             Form::Create(base) => Command::Create(self.input.trim().to_owned(), base),
             Form::Rename(branch) => Command::Rename(branch, self.input.trim().to_owned()),
@@ -631,7 +674,13 @@ impl NavigationUi {
             Form::ForceDelete(branch) => Command::ForceDelete(branch),
             Form::CheckoutDetached(id) => Command::CheckoutDetached(id),
             Form::StashAndSwitch(branch) => Command::StashAndSwitch(branch),
-            Form::Merge(branch) => Command::Merge(branch, self.author.clone()),
+            Form::Merge(branch) => {
+                if let Some(preview) = reviewed {
+                    Command::MergeReviewed(preview.head.clone(), branch, self.author.clone())
+                } else {
+                    Command::Merge(branch, self.author.clone())
+                }
+            }
             Form::Squash(branch) => Command::Squash(branch, self.author.clone()),
             Form::Rebase(branch) => Command::Rebase(branch),
             Form::Stash => {
@@ -748,46 +797,62 @@ impl NavigationUi {
         None
     }
 
-    fn comparison_dialog(&mut self, ui: &Ui, view: &NavigationView, l: Language, p: Palette) {
+    fn comparison_dialog(
+        &mut self,
+        ui: &Ui,
+        view: &NavigationView,
+        l: Language,
+        p: Palette,
+    ) -> Option<NavigationIntent> {
         let dialog = c::modal(
             ui,
             "branch-comparison",
             p,
             l.local("Branch comparison", "Comparação de branches"),
             |ui| {
+                let close = ui.button(l.text(Text::Close)).clicked();
+                let mut file = None;
                 if let Some(result) = &view.comparison {
                     ui.strong(&result.branch.label);
-                    ui.label(format!(
-                        "HEAD {} ↔ {}",
-                        &result.head[..result.head.len().min(12)],
-                        &result.branch.commit[..result.branch.commit.len().min(12)]
-                    ));
-                    ui.label(format!(
-                        "{} {}",
-                        l.local("Only on current branch:", "Apenas na branch atual:"),
-                        result.ahead
-                    ));
-                    ui.label(format!(
-                        "{} {}",
-                        l.local("Only on selected branch:", "Apenas na branch selecionada:"),
-                        result.behind
-                    ));
-                } else if view.busy {
-                    c::loading(
-                        ui,
-                        l.local("Comparing local branches…", "Comparando branches locais…"),
-                        None,
-                    );
+                    if let Some(selected) = &self.compare_file {
+                        if ui
+                            .button(l.local("Back to comparison", "Voltar à comparação"))
+                            .clicked()
+                        {
+                            self.compare_file = None;
+                        } else if let Some(patch) = result
+                            .patch
+                            .as_ref()
+                            .filter(|patch| &patch.key.path == selected)
+                        {
+                            self.diff.show_commit(
+                                ui,
+                                Id::unique(("branch-tip-patch", selected)),
+                                patch,
+                                &mut self.mode,
+                                l,
+                                p,
+                            );
+                        } else {
+                            comparison_feedback(ui, view, l);
+                        }
+                    } else {
+                        file = comparison_summary(ui, result, l);
+                    }
                 } else {
-                    ui.label(view.notice.map_or(
-                        l.local("Comparison no longer available", "Comparação indisponível"),
-                        |notice| notice_text(notice, l),
-                    ));
+                    comparison_feedback(ui, view, l);
                 }
-                ui.button(l.text(Text::Close)).clicked()
+                (close, file)
             },
         );
-        self.compare_waiting = !dialog.inner && !dialog.should_close();
+        self.compare_waiting = !dialog.inner.0 && !dialog.should_close();
+        if self.compare_waiting
+            && let Some(path) = dialog.inner.1
+        {
+            self.compare_file = Some(path.clone());
+            return Some(intent(view, Command::ComparePatch(path)));
+        }
+        None
     }
 
     fn choose_dialog(
@@ -821,6 +886,7 @@ impl NavigationUi {
             match command {
                 MenuCommand::Compare => {
                     self.compare_waiting = true;
+                    self.compare_file = None;
                     return Some(intent(view, Command::Compare(branch)));
                 }
                 MenuCommand::Delete => self.open(view, Form::Delete(branch)),
@@ -1012,6 +1078,9 @@ fn form_heading(form: &Form, l: Language) -> &'static str {
         Form::ForceDelete(_) => l.local("Force delete branch", "Forçar exclusão da branch"),
         Form::CheckoutDetached(_) => l.local("Check out detached HEAD", "Abrir HEAD destacado"),
         Form::StashAndSwitch(_) => l.local("Stash & Switch", "Guardar e trocar"),
+        Form::Merge(branch) if branch.remote => {
+            l.local("Merge reviewed branch", "Fazer merge da branch revisada")
+        }
         Form::Merge(_) => l.local("Review merge", "Revisar merge"),
         Form::Squash(_) => l.local("Confirm squash merge", "Confirmar merge com squash"),
         Form::Rebase(_) => l.local("Confirm rebase", "Confirmar rebase"),
@@ -1091,11 +1160,154 @@ fn stash_row(
     action
 }
 
+fn comparison_feedback(ui: &mut Ui, view: &NavigationView, l: Language) {
+    if view.busy {
+        c::loading(
+            ui,
+            l.local("Comparing branch tips…", "Comparando pontas das branches…"),
+            None,
+        );
+    } else {
+        ui.label(view.notice.map_or(
+            l.local("Comparison no longer available", "Comparação indisponível"),
+            |notice| notice_text(notice, l),
+        ));
+    }
+}
+
+fn comparison_summary(
+    ui: &mut Ui,
+    result: &gitrust_core::navigation::BranchComparison,
+    l: Language,
+) -> Option<PathBuf> {
+    ScrollArea::vertical()
+        .max_height((ui.ctx().content_rect().height() - 162.0).max(80.0))
+        .show(ui, |ui| {
+            ui.monospace(format!(
+                "HEAD {} ↔ {}",
+                &result.head[..result.head.len().min(12)],
+                &result.branch.commit[..result.branch.commit.len().min(12)]
+            ));
+            for (label, count, commits) in [
+                (
+                    l.local("Ahead", "À frente"),
+                    result.ahead,
+                    &result.ahead_commits,
+                ),
+                (
+                    l.local("Behind", "Atrás"),
+                    result.behind,
+                    &result.behind_commits,
+                ),
+            ] {
+                ui.collapsing(format!("{label} · {count}"), |ui| {
+                    for commit in commits {
+                        ui.label(format!(
+                            "{} · {}",
+                            &commit.id[..commit.id.len().min(12)],
+                            commit.subject
+                        ));
+                    }
+                    if count > commits.len() as u64 {
+                        ui.label(l.local(
+                            "Showing the first 100 commits",
+                            "Exibindo os primeiros 100 commits",
+                        ));
+                    }
+                });
+            }
+            ui.heading(l.local("Diff between tips", "Diff entre as pontas"));
+            if result.files.is_empty() {
+                ui.label(l.local(
+                    "The two tips contain the same files.",
+                    "As duas pontas têm os mesmos arquivos.",
+                ));
+            }
+            let row_height = ui.spacing().interact_size.y;
+            let mut selected = None;
+            ScrollArea::vertical()
+                .id_salt("branch-tip-files")
+                .max_height(160.0)
+                .show_rows(ui, row_height, result.files.len(), |ui, range| {
+                    for file in &result.files[range] {
+                        if ui
+                            .add(Button::new(file.path.to_string_lossy()).truncate())
+                            .clicked()
+                        {
+                            selected = Some(file.path.clone());
+                        }
+                    }
+                });
+            selected
+        })
+        .inner
+}
+
+fn matching_merge_preview<'a>(
+    view: &'a NavigationView,
+    branch: &Reference,
+) -> Option<&'a BranchMergePreview> {
+    view.merge_preview.as_ref().filter(|preview| {
+        preview.branch.name == branch.name
+            && preview.branch.commit == branch.commit
+            && view.head.as_deref() == Some(preview.head.as_str())
+    })
+}
+
+fn merge_preview_content(
+    ui: &mut Ui,
+    view: &NavigationView,
+    preview: Option<&BranchMergePreview>,
+    l: Language,
+    p: Palette,
+) {
+    if let Some(preview) = preview {
+        if preview.clean {
+            ui.strong(l.local(
+                "Merge preview found no conflicts.",
+                "A prévia do merge não encontrou conflitos.",
+            ));
+        } else {
+            ui.colored_label(
+                p.warning,
+                l.local(
+                    "Merge preview found conflicts",
+                    "A prévia do merge encontrou conflitos",
+                ),
+            );
+            for path in preview.conflicts.iter().take(12) {
+                ui.label(path.to_string_lossy());
+            }
+            if preview.conflicts.len() > 12 {
+                ui.label(format!(
+                    "{} {}",
+                    preview.conflicts.len(),
+                    l.local("conflicted paths in total", "arquivos em conflito no total")
+                ));
+            }
+        }
+    } else if view.busy {
+        c::loading(
+            ui,
+            l.local(
+                "Checking merge conflicts…",
+                "Verificando conflitos do merge…",
+            ),
+            None,
+        );
+    } else {
+        ui.label(view.notice.map_or(
+            l.local("Merge preview unavailable", "Prévia de merge indisponível"),
+            |notice| notice_text(notice, l),
+        ));
+    }
+}
+
 fn candidates(view: &NavigationView, command: MenuCommand) -> impl Iterator<Item = &Reference> {
     view.refs.iter().filter(move |branch| {
         !branch.current
             && match command {
-                MenuCommand::Compare => true,
+                MenuCommand::Compare | MenuCommand::Merge => true,
                 MenuCommand::Delete => !branch.remote && !branch.occupied,
                 _ => !branch.remote,
             }

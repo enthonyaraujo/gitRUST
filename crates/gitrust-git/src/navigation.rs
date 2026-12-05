@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeSet,
     ffi::OsString,
-    fmt,
+    fmt::{self, Write as _},
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
@@ -14,9 +14,9 @@ use gitrust_core::{
 };
 
 use crate::{
-    BranchInfo, BranchList, ChangePatch, CommitInfo, GitError, HeadState, ObjectId, ReferenceName,
-    RepoPath, RepositoryDiff, RepositoryStatus, TagInfo, TaskValue, TrustedRepository, change_rows,
-    history::object, model::decimal,
+    BranchInfo, BranchList, ChangePatch, CommitInfo, GitError, HeadState, Inspection, ObjectId,
+    ReferenceName, RepoPath, RepositoryDiff, RepositoryStatus, TagInfo, TaskValue,
+    TrustedRepository, change_rows, history::object, model::decimal,
 };
 
 use super::{
@@ -63,6 +63,8 @@ pub enum RefMutation {
     ForceDelete(RefTip),
     /// Apply a merge with fast-forward allowed and commit creation deferred.
     Merge(RefTip, CommitAuthor),
+    /// Merge the remote-tracking tip previously previewed against exact HEAD.
+    MergeReviewed(ObjectId, RefTip, CommitAuthor),
     /// Stage a squash merge for a later regular commit.
     Squash(RefTip, CommitAuthor),
     /// Save tracked and untracked work under refs/stash with an optional custom message.
@@ -118,6 +120,7 @@ impl RefMutation {
                 | RefMutation::CheckoutDetached(_)
                 | RefMutation::StashAndSwitch(_)
                 | RefMutation::Merge(..)
+                | RefMutation::MergeReviewed(..)
                 | RefMutation::Squash(..)
                 | RefMutation::Finish(..)
                 | RefMutation::Abort(_)
@@ -227,6 +230,30 @@ pub enum NavigationOutcome {
     SequencerAborted,
 }
 
+/// Bounded divergent histories and changed files from HEAD to the selected tip.
+#[derive(Debug)]
+pub struct ComparisonDetails {
+    /// Total commits reachable only from HEAD.
+    pub ahead: u64,
+    /// Total commits reachable only from the selected tip.
+    pub behind: u64,
+    /// First 100 HEAD-only commits in topological order.
+    pub ahead_commits: Vec<CommitInfo>,
+    /// First 100 selected-tip-only commits in topological order.
+    pub behind_commits: Vec<CommitInfo>,
+    /// Files in the diff between the two tips.
+    pub files: Vec<CommitFile>,
+}
+
+/// Conflict prediction for two anchored commits.
+#[derive(Debug, Eq, PartialEq)]
+pub struct MergePreview {
+    /// Git produced a clean merge tree.
+    pub clean: bool,
+    /// Conflicted paths, in Git's native filename encoding.
+    pub conflicts: Vec<PathBuf>,
+}
+
 /// Result of a local branch or merge operation.
 #[derive(Debug)]
 pub struct NavigationResult {
@@ -323,15 +350,38 @@ impl Runner<'_> {
         head: &ObjectId,
         tip: &RefTip,
     ) -> Result<TaskValue, GitError> {
+        self.comparison_tip(repo, width, head, tip)?;
+        let (ahead, behind) =
+            self.comparison_counts(repo.repository().location(), head, &tip.id)?;
+        Ok(TaskValue::BranchComparison(ahead, behind))
+    }
+
+    fn comparison_tip(
+        &mut self,
+        repo: &TrustedRepository,
+        width: usize,
+        head: &ObjectId,
+        tip: &RefTip,
+    ) -> Result<(), GitError> {
         let list = self.branches(repo, width)?;
-        if !matches!(list.head, HeadState::Attached(_, ref id) | HeadState::Detached(ref id) if id == head)
-        {
+        if head_id(&list.head)? != head {
             return Err(GitError::StaleSnapshot);
         }
-        let other = &tip_in(&list, tip)?.id;
+        if tip_in(&list, tip)?.symbolic {
+            return Err(GitError::InvalidReference);
+        }
+        Ok(())
+    }
+
+    fn comparison_counts(
+        &mut self,
+        cwd: &Path,
+        head: &ObjectId,
+        other: &ObjectId,
+    ) -> Result<(u64, u64), GitError> {
         let range = format!("{}...{}", head.as_str(), other.as_str());
         let output = self.record(
-            repo.repository().location(),
+            cwd,
             GitCommandSpec::new(Builtin::RevList).args(["--left-right", "--count", &range, "--"]),
             &[],
             false,
@@ -341,10 +391,158 @@ impl Runner<'_> {
         else {
             return Err(GitError::MalformedOutput("branch comparison"));
         };
-        Ok(TaskValue::BranchComparison(
+        Ok((
             decimal(ahead, "ahead count")?,
             decimal(behind, "behind count")?,
         ))
+    }
+
+    pub(super) fn inspect_comparison(
+        &mut self,
+        trusted: &TrustedRepository,
+        width: usize,
+        operation: &Inspection,
+    ) -> Result<TaskValue, GitError> {
+        match operation {
+            Inspection::CompareBranches(head, tip) => {
+                self.compare_branches(trusted, width, head, tip)
+            }
+            Inspection::CompareDetails(head, tip) => {
+                self.compare_details(trusted, width, head, tip)
+            }
+            Inspection::ComparePatch {
+                head,
+                tip,
+                path,
+                previous_path,
+            } => self
+                .compare_patch(trusted, width, head, tip, (path, previous_path.as_ref()))
+                .map(TaskValue::Change),
+            Inspection::MergePreview(head, tip) => self
+                .merge_preview(trusted, width, head, tip)
+                .map(TaskValue::MergePreview),
+            _ => Err(GitError::InvalidArgument("comparison inspection")),
+        }
+    }
+
+    pub(super) fn compare_details(
+        &mut self,
+        repo: &TrustedRepository,
+        width: usize,
+        head: &ObjectId,
+        tip: &RefTip,
+    ) -> Result<TaskValue, GitError> {
+        self.comparison_tip(repo, width, head, tip)?;
+        let cwd = repo.repository().location();
+        let (ahead, behind) = self.comparison_counts(cwd, head, &tip.id)?;
+        Ok(TaskValue::CompareDetails(ComparisonDetails {
+            ahead,
+            behind,
+            ahead_commits: self.divergent_commits(cwd, width, head, &tip.id)?,
+            behind_commits: self.divergent_commits(cwd, width, &tip.id, head)?,
+            files: self.tree_files(cwd, head, &tip.id)?,
+        }))
+    }
+
+    fn divergent_commits(
+        &mut self,
+        cwd: &Path,
+        width: usize,
+        include: &ObjectId,
+        exclude: &ObjectId,
+    ) -> Result<Vec<CommitInfo>, GitError> {
+        let excluded = format!("^{}", exclude.as_str());
+        let output = self.record(
+            cwd,
+            GitCommandSpec::new(Builtin::RevList).args([
+                "--topo-order",
+                "--max-count=100",
+                include.as_str(),
+                &excluded,
+                "--",
+            ]),
+            &[],
+            false,
+        )?;
+        let ids = super::terminated_lines(&output)?
+            .map(|line| object(line, width))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.read_commits(cwd, ids, width)
+    }
+
+    pub(super) fn compare_patch(
+        &mut self,
+        repo: &TrustedRepository,
+        width: usize,
+        head: &ObjectId,
+        tip: &RefTip,
+        paths: (&RepoPath, Option<&RepoPath>),
+    ) -> Result<ChangePatch, GitError> {
+        self.comparison_tip(repo, width, head, tip)?;
+        self.tree_patch(
+            repo.repository().location(),
+            head,
+            &tip.id,
+            paths.0,
+            paths.1,
+            width,
+        )
+    }
+
+    pub(super) fn merge_preview(
+        &mut self,
+        repo: &TrustedRepository,
+        width: usize,
+        head: &ObjectId,
+        tip: &RefTip,
+    ) -> Result<MergePreview, GitError> {
+        self.comparison_tip(repo, width, head, tip)?;
+        let directory = tempfile::Builder::new()
+            .prefix("gitrust-merge-preview-")
+            .tempdir()
+            .map_err(GitError::io)?;
+        let primary = repo.repository().identity().common_dir().join("objects");
+        let alternate = quote_alternate(&primary);
+        let output = self.run_policy(
+            Some(repo.repository().location()),
+            GitCommandSpec::new(Builtin::MergeTree).args([
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                "-z",
+                "--",
+                head.as_str(),
+                tip.id.as_str(),
+            ]),
+            &[],
+            self.limits,
+            process::Policy::PreviewObjects(directory.path(), &alternate),
+            &[],
+        )?;
+        let clean = match output.status.code() {
+            Some(0) => true,
+            Some(1) => false,
+            _ => return Err(GitError::InvalidArgument("merge preview")),
+        };
+        let mut fields = crate::model::records(&output.stdout)?;
+        object(
+            fields
+                .next()
+                .ok_or(GitError::MalformedOutput("merge preview"))?,
+            width,
+        )?;
+        let mut conflicts = std::collections::BTreeSet::new();
+        for path in fields {
+            self.control.check()?;
+            conflicts.insert(RepoPath::new(path_from_bytes(path)?)?.as_path().to_owned());
+        }
+        if clean && !conflicts.is_empty() {
+            return Err(GitError::MalformedOutput("merge preview conflicts"));
+        }
+        Ok(MergePreview {
+            clean,
+            conflicts: conflicts.into_iter().collect(),
+        })
     }
 
     pub(super) fn navigation(
@@ -432,6 +630,7 @@ impl Runner<'_> {
         Ok(TaskValue::NavigationResult(result))
     }
 
+    #[allow(clippy::too_many_lines)] // Keep the typed navigation mutation dispatch together.
     fn apply_navigation(
         &mut self,
         repo: &TrustedRepository,
@@ -453,6 +652,25 @@ impl Runner<'_> {
                     MergeMode::Standard
                 };
                 self.merge_object(repo, width, head, source, status, author, mode)?
+            }
+            RefMutation::MergeReviewed(reviewed_head, tip, author) => {
+                if !matches!(&snapshot.refs.head, HeadState::Attached(_, head) if head == reviewed_head)
+                {
+                    return Err(GitError::StaleSnapshot);
+                }
+                let target = tip_in(&snapshot.refs, tip)?;
+                if !target.remote_tracking || target.symbolic {
+                    return Err(GitError::InvalidReference);
+                }
+                self.merge_object(
+                    repo,
+                    width,
+                    reviewed_head,
+                    &target.id,
+                    status,
+                    author,
+                    MergeMode::Standard,
+                )?
             }
             RefMutation::CheckoutDetached(id) => {
                 self.require_commit(cwd, id, width)?;
@@ -1326,6 +1544,7 @@ fn navigation_operation_allowed(merge: &MergeState, operation: &RefMutation) -> 
             | RefMutation::Delete(_)
             | RefMutation::ForceDelete(_)
             | RefMutation::Merge(..)
+            | RefMutation::MergeReviewed(..)
             | RefMutation::Squash(..)
             | RefMutation::CherryPick(_)
             | RefMutation::Revert(_)
@@ -1346,6 +1565,19 @@ fn navigation_operation_allowed(merge: &MergeState, operation: &RefMutation) -> 
         ) => active == target,
         _ => false,
     }
+}
+
+fn quote_alternate(path: &Path) -> String {
+    // Git accepts a C-quoted entry in GIT_ALTERNATE_OBJECT_DIRECTORIES.
+    let mut quoted = String::from("\"");
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        match byte {
+            b' '..=b'~' if !matches!(byte, b'\\' | b'\"') => quoted.push(char::from(byte)),
+            _ => write!(quoted, "\\{byte:03o}").expect("writing to a string cannot fail"),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 fn sequencer_builtin(kind: SequencerKind) -> Builtin {
@@ -1564,6 +1796,20 @@ impl Runner<'_> {
         width: usize,
     ) -> Result<CommitDetails, GitError> {
         let (commit, parent, base) = self.comparison(cwd, id, parent, width)?;
+        let files = self.tree_files(cwd, &base, id)?;
+        Ok(CommitDetails {
+            commit,
+            parent,
+            files,
+        })
+    }
+
+    fn tree_files(
+        &self,
+        cwd: &Path,
+        base: &ObjectId,
+        id: &ObjectId,
+    ) -> Result<Vec<CommitFile>, GitError> {
         let spec = GitCommandSpec::new(Builtin::Diff).args([
             "--numstat",
             "-z",
@@ -1578,11 +1824,7 @@ impl Runner<'_> {
             "--",
         ]);
         let output = self.checked_local(cwd, spec)?;
-        Ok(CommitDetails {
-            commit,
-            parent,
-            files: numstat(&output.stdout)?,
-        })
+        numstat(&output.stdout)
     }
 
     pub(super) fn commit_patch(
@@ -1594,9 +1836,21 @@ impl Runner<'_> {
         previous_path: Option<&RepoPath>,
         width: usize,
     ) -> Result<ChangePatch, GitError> {
-        let (commit, _, base) = self.comparison(cwd, id, parent, width)?;
+        let (_, _, base) = self.comparison(cwd, id, parent, width)?;
+        self.tree_patch(cwd, &base, id, path, previous_path, width)
+    }
+
+    fn tree_patch(
+        &mut self,
+        cwd: &Path,
+        base: &ObjectId,
+        id: &ObjectId,
+        path: &RepoPath,
+        previous_path: Option<&RepoPath>,
+        width: usize,
+    ) -> Result<ChangePatch, GitError> {
         let mut spec = Self::patch_spec(width)
-            .args(["--end-of-options", base.as_str(), commit.id.as_str(), "--"])
+            .args(["--end-of-options", base.as_str(), id.as_str(), "--"])
             .arg(git_path(path.as_path()));
         if let Some(previous) = previous_path {
             spec = spec.arg(git_path(previous.as_path()));

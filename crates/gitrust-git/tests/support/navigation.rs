@@ -1307,3 +1307,135 @@ fn stash_and_switch_keeps_reviewed_work_when_checkout_succeeds_or_is_blocked() {
         b"ignored local bytes\n"
     );
 }
+
+#[test]
+fn compare_details_lists_divergence_and_reads_a_renamed_file_patch() {
+    let fixture = Fixture::new(&[]);
+    fixture.write("old.txt", "rename fixture line\n".repeat(30));
+    fixture.commit("base");
+    fixture.git(["switch", "-c", "topic"]);
+    fixture.git(["mv", "--", "old.txt", "new.txt"]);
+    let target = fixture.commit("rename");
+    fixture.git(["switch", "main"]);
+    fixture.write("main.txt", "main-only\n");
+    let head = fixture.commit("main-only");
+    let service = engine(EngineOptions::default());
+    let repo = trust(&service, fixture.path());
+    let tip = branch(&service, &repo, "refs/heads/topic");
+    let TaskValue::CompareDetails(compared) = inspect(
+        &service,
+        &repo,
+        Inspection::CompareDetails(head.clone(), tip.clone()),
+    ) else {
+        panic!("expected detailed comparison");
+    };
+    assert_eq!((compared.ahead, compared.behind), (1, 1));
+    assert_eq!(compared.ahead_commits[0].id, head);
+    assert_eq!(compared.behind_commits[0].id, target);
+    let rename = compared
+        .files
+        .iter()
+        .find(|file| file.path == Path::new("new.txt"))
+        .expect("renamed file");
+    assert_eq!(rename.previous.as_deref(), Some(Path::new("old.txt")));
+    assert!(
+        compared
+            .files
+            .iter()
+            .any(|file| file.path == Path::new("main.txt"))
+    );
+    let TaskValue::Change(patch) = inspect(
+        &service,
+        &repo,
+        Inspection::ComparePatch {
+            head: head.clone(),
+            tip: tip.clone(),
+            path: RepoPath::new(rename.path.clone()).expect("new path"),
+            previous_path: rename
+                .previous
+                .clone()
+                .map(RepoPath::new)
+                .transpose()
+                .expect("old path"),
+        },
+    ) else {
+        panic!("expected tip patch");
+    };
+    assert!(patch.display().text.contains("rename from old.txt"));
+    fixture.write("later", "changed HEAD\n");
+    fixture.commit("later");
+    assert!(matches!(
+        submit(
+            &service,
+            Request::Inspect(repo, Inspection::CompareDetails(head, tip))
+        )
+        .result,
+        Err(GitError::StaleSnapshot)
+    ));
+}
+
+#[test]
+fn merge_tree_preview_isolates_objects_and_reports_remote_tracking_conflicts() {
+    let fixture = Fixture::new(&[]);
+    fixture.write("shared", "base\n");
+    let base = fixture.commit("base");
+    fixture.git(["switch", "-c", "topic"]);
+    fixture.write("shared", "other changes\n");
+    let target = fixture.commit("topic");
+    fixture.git(["switch", "main"]);
+    fixture.git(["update-ref", "refs/remotes/origin/topic", target.as_str()]);
+    let service = engine(EngineOptions::default());
+    let repo = trust(&service, fixture.path());
+    let tip = branch(&service, &repo, "refs/remotes/origin/topic");
+
+    let TaskValue::MergePreview(clean) = inspect(
+        &service,
+        &repo,
+        Inspection::MergePreview(base.clone(), tip.clone()),
+    ) else {
+        panic!("expected clean preview");
+    };
+    assert!(clean.clean);
+    assert_eq!(clean.conflicts, Vec::<PathBuf>::new());
+
+    fixture.write("shared", "current changes\n");
+    let head = fixture.commit("current");
+    let objects = fixture.git(["count-objects", "-v"]).stdout;
+    let TaskValue::MergePreview(conflict) = inspect(
+        &service,
+        &repo,
+        Inspection::MergePreview(head.clone(), tip.clone()),
+    ) else {
+        panic!("expected conflict preview");
+    };
+    assert!(!conflict.clean);
+    assert_eq!(conflict.conflicts, [PathBuf::from("shared")]);
+    assert_eq!(fixture.git(["count-objects", "-v"]).stdout, objects);
+    assert_eq!(fixture.oid("HEAD"), head);
+    assert!(!fixture.path().join(".git/MERGE_HEAD").exists());
+    assert_eq!(
+        fs::read(fixture.path().join("shared")).expect("unmodified worktree"),
+        b"current changes\n"
+    );
+
+    assert!(matches!(
+        run(
+            &service,
+            &repo,
+            RefMutation::MergeReviewed(base, tip.clone(), author())
+        ),
+        Err(GitError::StaleSnapshot)
+    ));
+    outcome(
+        run(
+            &service,
+            &repo,
+            RefMutation::MergeReviewed(head, tip, author()),
+        ),
+        NavigationOutcome::MergePending,
+    );
+    let TaskValue::Navigation(navigation) = inspect(&service, &repo, Inspection::Navigation) else {
+        panic!("expected active merge");
+    };
+    assert_eq!(navigation.merge, MergeState::Active(target, 1));
+}

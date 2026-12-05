@@ -145,6 +145,18 @@ pub struct BranchComparison {
     pub head: String,
     pub ahead: u64,
     pub behind: u64,
+    pub ahead_commits: Vec<Revision>,
+    pub behind_commits: Vec<Revision>,
+    pub files: Vec<HistoryFile>,
+    pub patch: Option<Arc<ChangePreview>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BranchMergePreview {
+    pub branch: Reference,
+    pub head: String,
+    pub clean: bool,
+    pub conflicts: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -172,6 +184,7 @@ pub struct NavigationView {
     pub worktree_dirty: bool,
     pub notice: Option<NavigationNotice>,
     pub comparison: Option<BranchComparison>,
+    pub merge_preview: Option<BranchMergePreview>,
     pub stashes: Option<Arc<[StashEntry]>>,
     pub default_branch: Option<Arc<[u8]>>,
 }
@@ -194,6 +207,8 @@ pub enum NavigationCommand {
     UseAllRefs(bool),
     More,
     Compare(Reference),
+    ComparePatch(PathBuf),
+    PreviewMerge(Reference),
     ListStash,
     Stash(Option<String>),
     StashApply {
@@ -225,6 +240,7 @@ pub enum NavigationCommand {
     },
     DeleteTag(Tag),
     Merge(Reference, CommitAuthor),
+    MergeReviewed(String, Reference, CommitAuthor),
     Squash(Reference, CommitAuthor),
     Rebase(Reference),
     Finish(String, CommitDraft),

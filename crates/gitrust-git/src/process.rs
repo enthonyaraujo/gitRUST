@@ -55,6 +55,7 @@ pub(crate) enum SigningEnv {
 #[derive(Clone, Copy)]
 pub(crate) enum Policy<'a> {
     Local,
+    PreviewObjects(&'a Path, &'a str),
     Author(&'a [(&'static str, OsString)], SigningEnv),
     Index(&'a Path, &'a [(&'static str, OsString)], SigningEnv),
     Network(
@@ -110,6 +111,11 @@ fn command(
                 cmd.env(key, value);
             }
             signing
+        }
+        Policy::PreviewObjects(objects, alternate) => {
+            cmd.env("GIT_OBJECT_DIRECTORY", objects);
+            cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate);
+            SigningEnv::None
         }
         Policy::Local | Policy::Network(..) => SigningEnv::None,
     };

@@ -136,6 +136,21 @@ pub enum Inspection {
     WorkspaceNavigation,
     /// Compare anchored local commit tips.
     CompareBranches(ObjectId, crate::RefTip),
+    /// Ahead/behind commits and changed files between exact branch tips.
+    CompareDetails(ObjectId, crate::RefTip),
+    /// Read a patch from a reviewed branch comparison.
+    ComparePatch {
+        /// Exact HEAD reviewed by the user.
+        head: ObjectId,
+        /// Selected branch and its reviewed object.
+        tip: crate::RefTip,
+        /// Path from the comparison file list.
+        path: RepoPath,
+        /// Original file name when the comparison detected a rename.
+        previous_path: Option<RepoPath>,
+    },
+    /// Preview merge conflicts without changing repository objects, refs or checkout.
+    MergePreview(ObjectId, crate::RefTip),
     /// Read locally stored stash entries.
     Stashes,
     /// Local and remote-tracking references.
@@ -188,6 +203,7 @@ pub(crate) enum Builtin {
     CherryPick,
     Revert,
     MergeBase,
+    MergeTree,
     Commit,
     HashObject,
     CheckRef,
@@ -228,6 +244,7 @@ impl Builtin {
             Self::CherryPick => "cherry-pick",
             Self::Revert => "revert",
             Self::MergeBase => "merge-base",
+            Self::MergeTree => "merge-tree",
             Self::Commit => "commit",
             Self::HashObject => "hash-object",
             Self::CheckRef => "check-ref-format",
