@@ -2,7 +2,7 @@
 
 **Target Version:** `v1.0.0` (keep `Cargo.toml` at `0.1.0-alpha.0` until **every** mandatory gate below passes with verifiable evidence)  
 **Primary Supported Platform (Tier 1):** Linux (`x86_64` — Fedora, Ubuntu, and compatible distributions; Wayland and XWayland)  
-**Cross-Platform Posture:** Windows and macOS portability preserved and verified automatically in CI (`Stage 08`), **without claiming official Windows/macOS desktop support** until real physical graphical and functional QA completes on those platforms.  
+**Cross-Platform Posture:** Stage 08 requires automatic CI on Linux, Windows, and macOS. Official Windows and macOS desktop support requires native graphical and functional QA.
 **Traceability:** Every gate links to [`docs/audits/TRACEABILITY_MATRIX.md`](audits/TRACEABILITY_MATRIX.md).
 
 ---
@@ -27,7 +27,8 @@
   - T5.1 implements primary Device Flow, advanced PAT and native vault adapters. The release gate still requires a live disposable GitHub account and native Windows/macOS vault sessions. See [GitHub App sign-in](GITHUB_APP_SETUP.md).
   - [ ] `P0-15`: Cross-platform HTTPS credential helper & OpenSSH discovery, interactive SSH TOFU host-key confirmation (`known_hosts`), controlled passphrase handling.
   - T5.2 adds platform helper discovery and bounded native OpenSSH prompts. Linux loopback covers trust, rejection, changed keys and encrypted identities. Verify native Windows and macOS transport and helpers before release.
-  - [ ] `P0-16`: Cross-platform portability fixes (`NUL`, portable `core.editor`, cross-OS remote/rebase tests) and automatic 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) green.
+  - [ ] `P0-16`: Cross-platform portability fixes (`NUL`, portable Git editor policy, cross-OS remote/rebase tests) and automatic 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) green.
+  - T6.1 restores the automatic matrix and requires the portable HTTPS fixture in CI. Mark the release gate after a hosted run verifies the Wave 6 revision.
   - [x] `P0-17`: Critical performance fixes (`PERF-01`, `PERF-02`, `PERF-03`, `PERF-05`, `PERF-06`, `PERF-11`) and Linux release executable `<= 30 MB`. *(Waves 1–2)*
   - [ ] `P0-18`: Linux Tier 1 branding, packaging (`.desktop`, AppStream, icons, `.deb`, `.rpm`, AppImage/Flatpak), `release.yml` (SHA-256 + SBOM + full license notices).
   - [ ] `P0-19`: All repository documentation synchronized with actual behavior and free of stale alpha/stage claims.

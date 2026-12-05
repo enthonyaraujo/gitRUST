@@ -1292,12 +1292,6 @@ impl Runner<'_> {
             "-c",
             "core.fsmonitor=false",
             "-c",
-            "core.editor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.attributesFile=/dev/null",
-            "-c",
             "core.protectHFS=true",
             "-c",
             "core.protectNTFS=true",
@@ -1308,6 +1302,12 @@ impl Runner<'_> {
         ]
         .map(OsString::from)
         .to_vec();
+        for key in ["core.hooksPath", "core.attributesFile"] {
+            args.extend([
+                OsString::from("-c"),
+                format!("{key}={}", process::NULL_PATH).into(),
+            ]);
+        }
         let cwd = self
             .executable
             .path()

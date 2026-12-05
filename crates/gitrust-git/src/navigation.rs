@@ -1409,8 +1409,6 @@ impl Runner<'_> {
         let identity = write::identity(author, None)?;
         let mut options = vec![
             "-c".into(),
-            "core.editor=true".into(),
-            "-c".into(),
             "maintenance.auto=false".into(),
             "-c".into(),
             "rerere.enabled=false".into(),

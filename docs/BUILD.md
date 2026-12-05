@@ -22,7 +22,7 @@ git --version
 
 ## 2. Platform System Dependencies
 
-During Stages 04–07, Linux is the development and automatic CI target. The Windows and macOS build definitions remain available for manual workflow dispatch through the deferred-platform option. Native tests, graphics validation, and compatibility fixes across all three platforms resume in Stage 08.
+Stage 08 runs the same check, test and release build on the Ubuntu, Windows and macOS GitHub-hosted runners. Format, Clippy, the Rust 1.97.1 check and tests, and the dependency audit also run on Linux. Native interactive graphics validation remains a separate release requirement.
 
 ### Linux (First-Class Platform: Wayland & X11)
 
@@ -167,13 +167,13 @@ For the minimum-version check use an isolated Git 2.45.0 build with its matching
 
 ### Stage 04 verification
 
-On Linux, run the locked stable and MSRV checks and tests, Clippy, the release build, and the dependency audit. The Git integration fixtures use disposable repositories and can be rerun with Git 2.45.0 first on `PATH`. Use the built native desktop app against another disposable repository to verify staging, partial operations, commits, amend and reviewed discard. OpenPGP and SSH signing use system tools only when selected. Automatic Windows and macOS CI jobs are suspended during Stages 04–07 and remain available through manual workflow dispatch.
+On Linux, run the locked stable and MSRV checks and tests, Clippy, the release build, and the dependency audit. The Git integration fixtures use disposable repositories and can be rerun with Git 2.45.0 first on `PATH`. Use the built native desktop app against another disposable repository to verify staging, partial operations, commits, amend and reviewed discard. OpenPGP and SSH signing use system tools only when selected. Stage 08 restores the automatic Windows and macOS CI jobs.
 
 [Changes and Commits](CHANGES_AND_COMMITS.md) · [Cross-platform validation](ROADMAP.md#stage-08--cross-platform-validation)
 
 ## Stage 06 remote integration fixtures
 
-On Linux, the workspace test suite uses Python 3 and OpenSSL for an ephemeral loopback HTTPS server backed by `git http-backend`. When OpenSSH server and key generation tools are available, the SSH fixture starts a temporary loopback server with disposable keys and invokes the application's native bridge. These fixtures require no provider account or access to a public service. Run both explicitly with:
+The workspace test suite uses Python 3 and OpenSSL on Linux, Windows and macOS for an ephemeral loopback HTTPS server backed by the same native Git executable used by the engine. CI sets `GITRUST_REQUIRE_HTTPS_FIXTURE=1` so missing tools fail the gate. The Linux OpenSSH fixture starts a temporary loopback server with disposable keys and invokes the application's native bridge when its tools are available. These fixtures require no provider account or access to a public service. Run both explicitly with:
 
 ```bash
 cargo test --locked -p gitrust-git --test inspection remotes:: -- --nocapture

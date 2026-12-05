@@ -99,6 +99,8 @@ fn command(
         )
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", ":")
+        .env("GIT_SEQUENCE_EDITOR", ":")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("LC_ALL", "C");
     let signing_env = match policy {

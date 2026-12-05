@@ -57,7 +57,10 @@ fn cli(executable: &GitExecutable, cwd: &Path, args: &[&str]) -> Command {
         .current_dir(cwd)
         .env_clear()
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_NO_LAZY_FETCH", "1")
@@ -72,9 +75,17 @@ fn cli(executable: &GitExecutable, cwd: &Path, args: &[&str]) -> Command {
             "-c",
             "core.fsmonitor=false",
             "-c",
-            "core.hooksPath=/dev/null",
+            if cfg!(windows) {
+                "core.hooksPath=NUL"
+            } else {
+                "core.hooksPath=/dev/null"
+            },
             "-c",
-            "core.attributesFile=/dev/null",
+            if cfg!(windows) {
+                "core.attributesFile=NUL"
+            } else {
+                "core.attributesFile=/dev/null"
+            },
             "-c",
             "core.quotePath=true",
             "-c",

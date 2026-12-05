@@ -206,6 +206,8 @@ impl Network {
 
     fn https(&mut self, endpoint: &RemoteEndpoint, auth: &Auth) -> Result<(), GitError> {
         if let Some(ca) = &auth.ca {
+            // Schannel normally ignores custom bundles in favor of the system store.
+            self.option("http.schannelUseSSLCAInfo=true");
             self.env
                 .push(("GIT_SSL_CAINFO", regular(ca)?.into_os_string()));
         }

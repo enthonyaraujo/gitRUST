@@ -1424,8 +1424,6 @@ impl Runner<'_> {
             process::Policy::Author(&identity, process::SigningEnv::None),
             &[
                 "-c".into(),
-                "core.editor=true".into(),
-                "-c".into(),
                 "maintenance.auto=false".into(),
                 "-c".into(),
                 "rerere.enabled=false".into(),

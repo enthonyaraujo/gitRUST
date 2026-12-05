@@ -28,13 +28,15 @@ fn engine(options: EngineOptions) -> GitEngine {
     GitEngine::new(executable().clone(), options).expect("start executor")
 }
 
+const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 fn fixture_command(path: &Path) -> Command {
     let mut command = Command::new(executable().path());
     command
         .current_dir(path)
         .env_clear()
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
@@ -1184,9 +1186,9 @@ fn public_https_clone_materializes_and_validates_a_workspace() {
 
 mod writes {
     use super::*;
-    use gitrust_core::changes::{
-        ChangeKey, ChangeSide, CommitAuthor, CommitDraft, CommitSigning, PatchSelection,
-    };
+    #[cfg(unix)]
+    use gitrust_core::changes::CommitSigning;
+    use gitrust_core::changes::{ChangeKey, ChangeSide, CommitAuthor, CommitDraft, PatchSelection};
     use gitrust_git::{ChangePatch, Mutation, MutationAction, change_rows};
     use std::{fmt::Write as _, sync::Arc};
 
@@ -2760,7 +2762,6 @@ mod writes {
 #[path = "support/navigation.rs"]
 mod navigation;
 
-#[cfg(target_os = "linux")]
 #[path = "support/remotes.rs"]
 mod remotes;
 

@@ -17,6 +17,14 @@ struct Server {
     port: u16,
 }
 
+fn fixture_tool(names: &[&str]) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|directory| directory.is_absolute())
+        .flat_map(|directory| names.iter().map(move |name| directory.join(name)))
+        .find(|file| file.is_file())
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -26,14 +34,34 @@ impl Drop for Server {
 
 impl Server {
     fn start() -> Option<Self> {
-        for tool in ["/usr/bin/python3", "/usr/bin/openssl"] {
-            if !Path::new(tool).is_file() {
-                eprintln!("loopback HTTPS fixture skipped: {tool} unavailable");
-                return None;
-            }
-        }
+        let python = fixture_tool(if cfg!(windows) {
+            &["python.exe"]
+        } else {
+            &["python3"]
+        });
+        let openssl = fixture_tool(if cfg!(windows) {
+            &["openssl.exe"]
+        } else {
+            &["openssl"]
+        });
+        let (Some(python), Some(openssl)) = (python, openssl) else {
+            assert!(
+                std::env::var_os("GITRUST_REQUIRE_HTTPS_FIXTURE").is_none(),
+                "CI requires Python 3 and OpenSSL for the HTTPS fixture"
+            );
+            eprintln!("loopback HTTPS fixture skipped: Python 3 or OpenSSL unavailable");
+            return None;
+        };
         let directory = tempfile::tempdir().expect("server root");
-        let cert = Command::new("/usr/bin/openssl")
+        fs::write(
+            directory.path().join("cert.cnf"),
+            concat!(
+                "[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=server\n",
+                "[dn]\nCN=localhost\n[server]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+            ),
+        )
+        .expect("disposable certificate configuration");
+        let cert = Command::new(openssl)
             .current_dir(directory.path())
             .args([
                 "req",
@@ -43,10 +71,8 @@ impl Server {
                 "-nodes",
                 "-days",
                 "1",
-                "-subj",
-                "/CN=localhost",
-                "-addext",
-                "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                "-config",
+                "cert.cnf",
                 "-keyout",
                 "fixture.key",
                 "-out",
@@ -62,10 +88,10 @@ impl Server {
                 .expect("initialize bare remote");
             assert!(output.status.success(), "{output:?}");
         }
-        let mut child = Command::new("/usr/bin/python3")
+        let mut child = Command::new(python)
             .current_dir(directory.path())
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/smart_https.py"))
-            .arg("/usr/bin/git")
+            .arg(executable().path())
             .stdout(Stdio::piped())
             .spawn()
             .expect("loopback fixture starts");
@@ -639,10 +665,15 @@ fn interrupted_fetch_never_publishes_tracking_refs() {
 #[test]
 fn push_keeps_signed_object_bytes_and_rebase_refuses_to_replace_them() {
     let (fixture, engine, repo) = setup();
-    if !Path::new("/usr/bin/ssh-keygen").is_file() {
+    let program = if cfg!(windows) {
+        "ssh-keygen.exe"
+    } else {
+        "ssh-keygen"
+    };
+    let Some(keygen) = fixture_tool(&[program]) else {
         eprintln!("signed Git fixture skipped: ssh-keygen unavailable");
         return;
-    }
+    };
     let Some(server) = Server::start() else {
         return;
     };
@@ -655,7 +686,7 @@ fn push_keeps_signed_object_bytes_and_rebase_refuses_to_replace_them() {
     let (local, _) = diverge(&fixture, &server, false);
     let keys = tempfile::tempdir().expect("ephemeral signing key directory");
     let key = keys.path().join("signing-key");
-    let output = Command::new("/usr/bin/ssh-keygen")
+    let output = Command::new(&keygen)
         .args(["-q", "-t", "ed25519", "-N", "", "-f"])
         .arg(&key)
         .output()
