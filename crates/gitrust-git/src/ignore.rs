@@ -1,12 +1,12 @@
 use std::{
-    fs::{self, File, Metadata},
+    fs::{self, Metadata},
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
 use gitrust_core::changes::{IgnoreEdit, IgnoreKind};
 
-use crate::{GitError, RepoPath, TaskValue, TrustedRepository};
+use crate::{GitError, RepoPath, TaskValue, TrustedRepository, repository::open_leaf};
 
 use super::Runner;
 
@@ -106,13 +106,13 @@ fn read_ignore(path: &Path) -> Result<(Vec<u8>, Option<Metadata>), GitError> {
     if fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) {
         return Err(GitError::security("unsafe root ignore file"));
     }
-    let file = match no_follow(path) {
+    let file = match open_leaf(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
         Err(error) => return Err(GitError::io(error)),
     };
     let metadata = file.metadata().map_err(GitError::io)?;
-    if !metadata.is_file() {
+    if crate::repository::is_link(&metadata) || !metadata.is_file() {
         return Err(GitError::security("unsafe root ignore file"));
     }
     #[cfg(unix)]
@@ -130,32 +130,6 @@ fn read_ignore(path: &Path) -> Result<(Vec<u8>, Option<Metadata>), GitError> {
         return Err(GitError::ParsedLimitExceeded("ignore file"));
     }
     Ok((bytes, Some(metadata)))
-}
-
-#[cfg(unix)]
-pub(super) fn no_follow(path: &Path) -> io::Result<File> {
-    use rustix::fs::{Mode, OFlags, open};
-    open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map(File::from)
-    .map_err(io::Error::from)
-}
-
-#[cfg(windows)]
-pub(super) fn no_follow(path: &Path) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt as _;
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(0x0020_0000)
-        .open(path)
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(super) fn no_follow(_path: &Path) -> io::Result<File> {
-    Err(io::ErrorKind::Unsupported.into())
 }
 
 pub(super) fn same_file(before: Option<&Metadata>, after: Option<&Metadata>) -> bool {

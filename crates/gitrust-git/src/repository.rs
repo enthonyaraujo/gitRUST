@@ -543,23 +543,62 @@ fn directory(path: &Path) -> Result<bool, GitError> {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn open_leaf(path: &Path) -> io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, open};
+    open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(fs::File::from)
+    .map_err(io::Error::from)
+}
+
+#[cfg(windows)]
+pub(crate) fn open_leaf(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(0x0020_0000)
+        .open(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn open_leaf(_path: &Path) -> io::Result<fs::File> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 fn required_regular(path: &Path) -> Result<fs::Metadata, GitError> {
     let meta = metadata(path)?.ok_or(GitError::InvalidRepository)?;
-    if is_link(&meta) || !meta.is_file() {
-        return Err(GitError::security("linked or special metadata file"));
-    }
+    validate_regular_metadata(&meta)?;
     Ok(meta)
 }
 
+fn validate_regular_metadata(meta: &fs::Metadata) -> Result<(), GitError> {
+    if is_link(meta) || !meta.is_file() {
+        return Err(GitError::security("linked or special metadata file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() != 1 {
+            return Err(GitError::security("hard-linked metadata file"));
+        }
+    }
+    Ok(())
+}
+
 fn control_file(path: &Path, max: u64) -> Result<Vec<u8>, GitError> {
-    let meta = required_regular(path)?;
+    required_regular(path)?;
+    let file = open_leaf(path).map_err(GitError::io)?;
+    let meta = file.metadata().map_err(GitError::io)?;
+    validate_regular_metadata(&meta)?;
     if meta.len() > max {
         return Err(GitError::security("oversized metadata file"));
     }
     let mut buffer = Vec::new();
-    fs::File::open(path)
-        .map_err(GitError::io)?
-        .take(max + 1)
+    file.take(max + 1)
         .read_to_end(&mut buffer)
         .map_err(GitError::io)?;
     if u64::try_from(buffer.len()).unwrap_or(u64::MAX) > max {

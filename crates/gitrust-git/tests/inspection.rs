@@ -1260,6 +1260,55 @@ mod writes {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn hardlinks_in_control_metadata_and_untracked_discards_are_refused() {
+        use gitrust_core::changes::DiscardMode;
+
+        let f = Fixture::new(&[]);
+        f.commit("base");
+        let outside = tempfile::tempdir().expect("separate directory");
+        let target = outside.path().join("data");
+        fs::write(&target, b"outside data").expect("fixture bytes");
+        let alias = f.path().join("alias");
+        fs::hard_link(&target, &alias).expect("hard-link fixture");
+
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+        let patches = review(&e, &r, vec![key(ChangeSide::Untracked, "alias")]);
+        for mode in [DiscardMode::Permanent, DiscardMode::Trash] {
+            assert!(matches!(
+                write(
+                    &e,
+                    &r,
+                    MutationAction::Discard {
+                        patches: patches.clone(),
+                        mode
+                    }
+                ),
+                Err(GitError::StaleSnapshot)
+            ));
+            assert_eq!(
+                fs::read(&alias).expect("linked worktree file"),
+                b"outside data"
+            );
+        }
+
+        let config = f.path().join(".git/config");
+        let external = outside.path().join("config");
+        fs::rename(&config, &external).expect("move fixture configuration");
+        fs::hard_link(&external, &config).expect("linked metadata fixture");
+        let report = submit(&e, Request::Inspect(r, Inspection::Workspace));
+        assert!(matches!(
+            report.result,
+            Err(GitError::SecurityPolicyViolation(_))
+        ));
+        assert_eq!(
+            fs::read(&target).expect("outside file remains intact"),
+            b"outside data"
+        );
+    }
+
     #[test]
     fn first_commit_whole_batch_and_amend_use_only_the_index() {
         let f = Fixture::new(&[]);

@@ -1235,7 +1235,8 @@ fn validate_untracked_regular(root: &Path, path: &Path) -> Result<(), GitError> 
     while let Some(part) = parts.next() {
         if parts.peek().is_none() {
             let leaf = statat(&parent, part.as_os_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(err)?;
-            if FileType::from_raw_mode(leaf.st_mode) != FileType::RegularFile {
+            if FileType::from_raw_mode(leaf.st_mode) != FileType::RegularFile || leaf.st_nlink != 1
+            {
                 return Err(GitError::StaleSnapshot);
             }
             return Ok(());
@@ -1286,7 +1287,8 @@ fn remove_untracked(root: &Path, path: &Path) -> Result<(), GitError> {
     while let Some(part) = parts.next() {
         if parts.peek().is_none() {
             let leaf = statat(&parent, part.as_os_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(err)?;
-            if FileType::from_raw_mode(leaf.st_mode) != FileType::RegularFile {
+            if FileType::from_raw_mode(leaf.st_mode) != FileType::RegularFile || leaf.st_nlink != 1
+            {
                 return Err(GitError::StaleSnapshot);
             }
             return unlinkat(&parent, part.as_os_str(), AtFlags::empty()).map_err(err);

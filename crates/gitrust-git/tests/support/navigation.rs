@@ -1507,6 +1507,15 @@ fn root_ignore_rules_preserve_crlf_deduplicate_and_reject_symlinks() {
             })
             .is_err()
         );
+        fs::remove_file(fixture.path().join(".gitignore")).expect("remove symlink");
+        fs::hard_link(&target, fixture.path().join(".gitignore")).expect("hard-link fixture");
+        assert!(matches!(
+            apply(IgnoreEdit::Append {
+                path: "new.tmp".into(),
+                kind: IgnoreKind::File
+            }),
+            Err(GitError::SecurityPolicyViolation(_))
+        ));
         assert_eq!(fs::read(&target).expect("outside content"), b"outside\n");
     }
 }

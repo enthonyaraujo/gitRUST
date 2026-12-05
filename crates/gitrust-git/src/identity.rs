@@ -76,7 +76,7 @@ impl Runner<'_> {
         }
         // Git replaces the scratch inode when updating a key. Reopen it to sync
         // the actual replacement rather than the original temporary handle.
-        let next = super::ignore::no_follow(scratch.path()).map_err(GitError::io)?;
+        let next = crate::repository::open_leaf(scratch.path()).map_err(GitError::io)?;
         if let Some(metadata) = &metadata {
             next.set_permissions(metadata.permissions())
                 .map_err(GitError::io)?;
@@ -173,7 +173,7 @@ fn validate(identity: &GitIdentity, global: bool) -> Result<(), GitError> {
 }
 
 fn read(path: &Path) -> Result<(Vec<u8>, Option<Metadata>), GitError> {
-    let file = match super::ignore::no_follow(path) {
+    let file = match crate::repository::open_leaf(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
         Err(error) => return Err(GitError::io(error)),
