@@ -1549,3 +1549,115 @@ fn reviewed_large_blob_warning_uses_index_size_before_commit() {
     ));
     assert_eq!(fixture.git(["show", "HEAD:large"]).stdout.len(), 65);
 }
+
+#[test]
+fn advanced_patch_options_are_bounded_read_only_and_expose_bidi_controls() {
+    use gitrust_core::changes::DiffOptions;
+    let fixture = Fixture::new(&[]);
+    let prefix = "context line\n".repeat(40);
+    fixture.write("main.rs", format!("{prefix}fn test() {{}}\n"));
+    fixture.commit("base");
+    fixture.write("main.rs", format!("{prefix}fn test() {{  }}\n"));
+    let service = engine(EngineOptions::default());
+    let repo = trust(&service, fixture.path());
+    let key = ChangeKey {
+        path: "main.rs".into(),
+        side: ChangeSide::Unstaged,
+    };
+    let options = DiffOptions {
+        ignore_whitespace: true,
+        ..DiffOptions::default()
+    };
+    let TaskValue::Change(patch) = inspect(
+        &service,
+        &repo,
+        Inspection::ChangeOptions(key.clone(), options),
+    ) else {
+        panic!("expected advanced patch");
+    };
+    assert_eq!(patch.display().hunks, []);
+    fixture.write(
+        "main.rs",
+        format!("{prefix}fn test() {{ // {} }}\n", '\u{202e}'),
+    );
+    let options = DiffOptions {
+        context: 23,
+        ..DiffOptions::default()
+    };
+    let TaskValue::Change(patch) = inspect(
+        &service,
+        &repo,
+        Inspection::ChangeOptions(key.clone(), options),
+    ) else {
+        panic!("expected expanded patch");
+    };
+    let shown = patch.display();
+    assert!(shown.has_bidi);
+    assert!(!shown.partial);
+    assert_eq!(shown.hunks[0].lines.len(), 25);
+    assert!(matches!(
+        submit(
+            &service,
+            Request::Inspect(
+                repo,
+                Inspection::ChangeOptions(
+                    key,
+                    DiffOptions {
+                        context: 121,
+                        ..options
+                    }
+                )
+            )
+        )
+        .result,
+        Err(GitError::InvalidArgument("diff context limit"))
+    ));
+}
+
+#[test]
+fn image_comparison_decodes_current_and_blob_pixels_and_bounds_binary_reads() {
+    let fixture = Fixture::new(&[]);
+    let image_path = fixture.path().join("image.png");
+    let save = |bytes| {
+        image::RgbaImage::from_pixel(2, 1, image::Rgba(bytes))
+            .save(&image_path)
+            .expect("fixture PNG");
+    };
+    save([120, 20, 40, 255]);
+    fixture.commit("original image");
+    save([220, 80, 50, 255]);
+    let service = engine(EngineOptions::default());
+    let repo = trust(&service, fixture.path());
+    let key = ChangeKey {
+        path: "image.png".into(),
+        side: ChangeSide::Unstaged,
+    };
+    let media = || {
+        let TaskValue::Change(patch) = inspect(&service, &repo, Inspection::Change(key.clone()))
+        else {
+            panic!("expected binary diff");
+        };
+        patch.display().media.expect("binary metadata")
+    };
+    let valid = media();
+    assert_eq!(valid.images[0].as_ref().expect("old image").size, [2, 1]);
+    assert_eq!(
+        &valid.images[1].as_ref().expect("new image").rgba[..4],
+        [220, 80, 50, 255]
+    );
+    assert_eq!(
+        &valid.difference.as_ref().expect("pixel difference").rgba[..4],
+        [100, 60, 10, 255]
+    );
+    fixture.write("image.png", b"\x89PNG\r\n\x1a\n\x00bad");
+    assert!(media().images[1].is_none());
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&image_path)
+        .expect("large binary")
+        .set_len(16 * 1024 * 1024 + 1)
+        .expect("large fixture");
+    let oversized = media();
+    assert!(oversized.images[1].is_none());
+    assert_eq!(oversized.sizes[1], Some(16 * 1024 * 1024 + 1));
+}

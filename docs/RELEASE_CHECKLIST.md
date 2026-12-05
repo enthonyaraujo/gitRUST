@@ -36,6 +36,7 @@
   - [x] `P1-03`: Confirmed force deletion, lease-protected remote branch deletion, detached HEAD checkout, and guided `Stash & Switch` with stash retention on failure. *(T3.2 Git, HTTPS loopback, and headless UI tests)*
   - [x] `P1-04`: Ahead/Behind counts and the first 100 commits per side, on-demand patches between branch tips, and reviewed remote-tracking merges with an isolated `merge-tree` preview. *(T3.2 Git and headless UI tests)*
   - [x] `P1-05` and `P1-06`: Safe root ignore editing, untracked-file context actions, optional templates and initial commit, and nested destination detection. *(T3.3)*
+  - [x] `P1-07` through `P1-09`: Whitespace and context controls, in-diff search, visible bidi controls, WCAG AA Rust syntax highlighting, binary details, and four image comparison modes. *(T3.4 Linux workspace gate and Wayland/XWayland smoke tests)*
   - [ ] `P1-07`..`P1-12`: Diff `-w`/search/expand/Trojan Source/syntax highlight/Image Diff (2-up/Swipe/Onion/Diff), Partial discard, Commit ergonomics (50/72, History Amend, `--signoff`, `Push after commit`, `--allow-empty`), Full History search.
   - [ ] `P1-13`..`P1-20`: GitHub `/user/orgs`, Branch PR tab + CI badge, safe URLs, actionable remote error recovery + `safe.directory`, Toasts + single-instance Focus + per-file Reveal, Window/Sidebar/DiffMode persistence + repo grouping, Accessibility (`Reduce motion`, `Underline links`, `--diagnostics` gate, i18n parity), Remaining perf optimizations (`PERF-04`, `PERF-07`..`PERF-10`), Sanitized panic hook + rotating log (`<= 2 MiB`), Opt-in auto-fetch (default OFF).
   - [ ] `P1-21`: Automated test coverage gaps closed across all 6 crates.
@@ -83,6 +84,8 @@ The full local Cargo gate and all four `cargo-deny` checks passed for Wave 2 on 
 - T2.2 passed the full Linux Cargo gate, `cargo-deny`, and Wayland and XWayland smoke tests. Coordinator regression tests cover completion channel backpressure, the 64-entry trust cache, non-blocking folder reveal, and GitHub and folder worker failure recovery.
 - T2.4 passed the Linux gate and both display smoke tests. Headless tests confirmed the 24-hour fetch repaint cutoff and reduced motion. The empty workspace used zero CPU ticks in one settled 10-second Wayland sample.
 - T2.5 measured the optimized Linux executable at **25,658,448 bytes**. The final engine benchmark met the 100 ms p50 target for 100,000 files. Its absolute p50 exceeded the historical result in a run where the native Git control also slowed. See the [Wave 2 follow-up measurements](audits/PERFORMANCE_AUDIT.md#6-wave-2-follow-up-measurements-2026-12-04).
+
+- T3.4 measured 0.061 ms p95 in `profile_virtualized_views` with 100,000 Rust diff lines and syntax highlighting enabled.
 
 - [ ] **Tier A (Headless):** `cargo bench --locked -p gitrust-git --bench engine` (`engine_status_100000 <= 100 ms` p50, measurable improvement over `2026-12-02` baseline) and `profile_virtualized_views` (`<= 1.0 ms` p95 at 100k lines with syntax highlighting enabled).
 - [ ] **Tier B (Isolated Virtual Monitor, Wayland & XWayland):**

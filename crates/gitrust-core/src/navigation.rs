@@ -225,6 +225,7 @@ pub enum NavigationCommand {
     },
     Details(String, Option<String>),
     Patch(String, Option<String>, PathBuf),
+    PatchOptions(String, Option<String>, PathBuf, crate::changes::DiffOptions),
     Create(String, BranchBase),
     Switch(Reference),
     CheckoutDetached(String),

@@ -1,3 +1,5 @@
+#[path = "binary.rs"]
+mod binary;
 #[path = "ignore.rs"]
 mod ignore;
 #[path = "navigation.rs"]
@@ -30,6 +32,8 @@ pub use navigation::{
     MergePreview, MergeState, NavigationOutcome, NavigationResult, NavigationSnapshot, RefMutation,
     RefTip,
 };
+
+use gitrust_core::changes::DiffOptions;
 
 use crate::{
     BranchList, CommitInfo, DiffTarget, GitError, GitExecutable, HeadState, History, HistoryPage,
@@ -648,7 +652,12 @@ impl Runner<'_> {
                     .map(TaskValue::Diff)
             }
             Inspection::IgnoreFile => self.inspect_ignore(trusted),
-            Inspection::Change(key) => self.preview(trusted, key, width).map(TaskValue::Change),
+            Inspection::Change(_)
+            | Inspection::ChangeOptions(..)
+            | Inspection::CommitPatch { .. }
+            | Inspection::CommitPatchOptions { .. } => {
+                self.inspect_patch(trusted, width, operation)
+            }
             Inspection::DiscardReview(keys) => self
                 .review_discard(trusted, keys, width)
                 .map(TaskValue::DiscardReview),
@@ -688,6 +697,38 @@ impl Runner<'_> {
             Inspection::CommitDetails(id, parent) => self
                 .details(location, id, parent.as_ref(), width)
                 .map(TaskValue::CommitDetails),
+        }
+    }
+
+    fn inspect_patch(
+        &mut self,
+        trusted: &TrustedRepository,
+        width: usize,
+        operation: &Inspection,
+    ) -> Result<TaskValue, GitError> {
+        let location = trusted.repository().location();
+        match operation {
+            Inspection::Change(key) => {
+                self.display_change(trusted, key, width, DiffOptions::default())
+            }
+            Inspection::ChangeOptions(key, options) => {
+                self.display_change(trusted, key, width, *options)
+            }
+            Inspection::CommitPatchOptions {
+                id,
+                parent,
+                paths,
+                options,
+            } => self
+                .commit_patch(
+                    location,
+                    id,
+                    parent.as_ref(),
+                    (&paths.0, paths.1.as_ref()),
+                    width,
+                    *options,
+                )
+                .map(TaskValue::Change),
             Inspection::CommitPatch {
                 id,
                 parent,
@@ -698,11 +739,12 @@ impl Runner<'_> {
                     location,
                     id,
                     parent.as_ref(),
-                    path,
-                    previous_path.as_ref(),
+                    (path, previous_path.as_ref()),
                     width,
+                    DiffOptions::default(),
                 )
                 .map(TaskValue::Change),
+            _ => Err(GitError::InvalidArgument("patch inspection")),
         }
     }
 
@@ -866,7 +908,7 @@ impl Runner<'_> {
         path: Option<&crate::RepoPath>,
         width: usize,
     ) -> Result<RepositoryDiff, GitError> {
-        let spec = self.diff_spec(location, target, path, width, false)?;
+        let spec = self.diff_spec(location, target, path, width, false, DiffOptions::default())?;
         let data = self.record(location, spec, &[], true)?;
         RepositoryDiff::parse(&data)
     }
@@ -878,8 +920,9 @@ impl Runner<'_> {
         path: Option<&crate::RepoPath>,
         width: usize,
         untracked: bool,
+        options: DiffOptions,
     ) -> Result<GitCommandSpec, GitError> {
-        let mut spec = Self::patch_spec(width);
+        let mut spec = Self::patch_with_options(width, options)?;
         if untracked {
             let path = path.ok_or(GitError::InvalidArgument("untracked file"))?;
             return Ok(spec
@@ -898,6 +941,17 @@ impl Runner<'_> {
         spec = spec.arg("--");
         if let Some(path) = path {
             spec = spec.arg(git_path(path.as_path()));
+        }
+        Ok(spec)
+    }
+
+    fn patch_with_options(width: usize, options: DiffOptions) -> Result<GitCommandSpec, GitError> {
+        if options.context > 120 {
+            return Err(GitError::InvalidArgument("diff context limit"));
+        }
+        let mut spec = Self::patch_spec(width).arg(format!("--unified={}", options.context));
+        if options.ignore_whitespace {
+            spec = spec.arg("--ignore-all-space");
         }
         Ok(spec)
     }

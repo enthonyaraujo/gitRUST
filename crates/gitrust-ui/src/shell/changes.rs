@@ -230,6 +230,9 @@ impl ChangesUi {
     }
 
     pub(super) fn focus(&mut self, summary: bool) {
+        if !summary && self.pane == Pane::Diff && self.diff.open_search() {
+            return;
+        }
         self.pane = if summary { Pane::Commit } else { Pane::Files };
         self.reveal_filter |= !summary;
         self.focus = Some(Id::unique(if summary {
@@ -874,6 +877,18 @@ impl ChangesUi {
         };
         ui.label(RichText::new(patch.key.path.to_string_lossy()).strong());
         let side = patch.key.side;
+        if let Some(options) = DiffView::option_controls(ui, patch, l) {
+            self.partial.clear();
+            return Some(ChangesCommand::PreviewOptions(patch.key.clone(), options));
+        }
+        if patch.binary
+            && side != ChangeSide::Staged
+            && ui
+                .small_button(l.local("Open binary file", "Abrir arquivo binário"))
+                .clicked()
+        {
+            return Some(ChangesCommand::OpenInEditor(patch.key.path.clone()));
+        }
         ui.colored_label(p.muted, side_description(side, l));
         if patch.binary {
             ui.colored_label(p.warning, l.text(Text::Binary));

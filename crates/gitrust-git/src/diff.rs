@@ -77,7 +77,9 @@ impl RepositoryDiff {
     /// # Errors
     /// Rejects malformed metadata, unsupported combined diffs and truncated hunks.
     pub fn parse(mut bytes: &[u8]) -> Result<Self, GitError> {
-        if bytes.is_empty() {
+        // Git can still emit the raw/patch separator when whitespace filtering
+        // suppresses every change.
+        if bytes.is_empty() || bytes == b"\0" {
             return Ok(Self { files: Vec::new() });
         }
         let mut files = Vec::new();

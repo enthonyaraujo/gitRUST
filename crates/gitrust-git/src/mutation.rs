@@ -16,6 +16,8 @@ pub struct ChangePatch {
     pub(crate) key: ChangeKey,
     pub(crate) raw: Vec<u8>,
     pub(crate) file: Option<DiffFile>,
+    pub(crate) options: gitrust_core::changes::DiffOptions,
+    pub(crate) media: Option<Arc<gitrust_core::changes::BinaryDiff>>,
 }
 
 impl fmt::Debug for ChangePatch {
@@ -93,6 +95,7 @@ impl ChangePatch {
             project_hunk(index, &hunk.lines, &mut unified);
         }
         let metadata = metadata.into_iter().map(str::to_owned).collect();
+        let has_bidi = text.chars().any(gitrust_core::changes::bidi_control);
         ChangePreview {
             key: self.key.clone(),
             text,
@@ -101,6 +104,9 @@ impl ChangePatch {
             split: std::sync::OnceLock::new(),
             columns,
             binary: self.file.as_ref().is_some_and(|file| file.binary),
+            media: self.media.clone(),
+            options: self.options,
+            has_bidi,
             partial: self.partial_file().is_some(),
             hunks,
         }
@@ -109,7 +115,8 @@ impl ChangePatch {
     fn partial_file(&self) -> Option<&DiffFile> {
         self.file.as_ref().filter(|file| {
             let regular = |mode| matches!(mode, 0o100_644 | 0o100_755);
-            self.key.side != ChangeSide::Conflict
+            self.options == gitrust_core::changes::DiffOptions::default()
+                && self.key.side != ChangeSide::Conflict
                 && !file.binary
                 && !file.hunks.is_empty()
                 && file.from.is_none()

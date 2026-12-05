@@ -483,9 +483,9 @@ impl Runner<'_> {
             repo.repository().location(),
             head,
             &tip.id,
-            paths.0,
-            paths.1,
+            paths,
             width,
+            gitrust_core::changes::DiffOptions::default(),
         )
     }
 
@@ -1832,12 +1832,12 @@ impl Runner<'_> {
         cwd: &Path,
         id: &ObjectId,
         parent: Option<&ObjectId>,
-        path: &RepoPath,
-        previous_path: Option<&RepoPath>,
+        paths: (&RepoPath, Option<&RepoPath>),
         width: usize,
+        options: gitrust_core::changes::DiffOptions,
     ) -> Result<ChangePatch, GitError> {
         let (_, _, base) = self.comparison(cwd, id, parent, width)?;
-        self.tree_patch(cwd, &base, id, path, previous_path, width)
+        self.tree_patch(cwd, &base, id, paths, width, options)
     }
 
     fn tree_patch(
@@ -1845,11 +1845,12 @@ impl Runner<'_> {
         cwd: &Path,
         base: &ObjectId,
         id: &ObjectId,
-        path: &RepoPath,
-        previous_path: Option<&RepoPath>,
+        paths: (&RepoPath, Option<&RepoPath>),
         width: usize,
+        options: gitrust_core::changes::DiffOptions,
     ) -> Result<ChangePatch, GitError> {
-        let mut spec = Self::patch_spec(width)
+        let (path, previous_path) = paths;
+        let mut spec = Self::patch_with_options(width, options)?
             .args(["--end-of-options", base.as_str(), id.as_str(), "--"])
             .arg(git_path(path.as_path()));
         if let Some(previous) = previous_path {
@@ -1864,14 +1865,18 @@ impl Runner<'_> {
         if parsed.files.len() > 1 {
             return Err(GitError::MalformedOutput("ambiguous commit patch"));
         }
-        Ok(ChangePatch {
+        let mut preview = ChangePatch {
             key: ChangeKey {
                 path: path.as_path().to_owned(),
                 side: ChangeSide::Staged,
             },
             raw: raw.to_vec(),
             file: parsed.files.pop(),
-        })
+            options,
+            media: None,
+        };
+        self.decorate_binary(cwd, &mut preview, None);
+        Ok(preview)
     }
 }
 

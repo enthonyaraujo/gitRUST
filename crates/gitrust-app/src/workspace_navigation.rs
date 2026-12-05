@@ -104,19 +104,11 @@ impl Coordinator {
             }
             NavigationCommand::UseAllRefs(_) => return,
             NavigationCommand::More => {
-                let (Some(root), Some(offset)) = (&view.root, self.navigation.offset) else {
+                let Some((root, offset)) = view.root.as_deref().zip(self.navigation.offset) else {
                     return;
                 };
-                ObjectId::new(root).and_then(|root| {
-                    HistoryPage::new(offset, PAGE_SIZE).map(|page| {
-                        let request = if view.all_refs {
-                            Inspection::RelatedHistory(root, self.navigation.tips.clone(), page)
-                        } else {
-                            Inspection::AnchoredHistory(root, page)
-                        };
-                        (request, Read::Page)
-                    })
-                })
+                history_page(root, offset, view.all_refs, &self.navigation.tips)
+                    .map(|inspection| (inspection, Read::Page))
             }
             NavigationCommand::Rebase(branch) => {
                 if let Some(remotes) = &self.view.remotes {
@@ -143,10 +135,27 @@ impl Coordinator {
                 pair(&id, parent.as_deref())
                     .map(|(id, parent)| (Inspection::CommitDetails(id, parent), Read::Details))
             }
+            NavigationCommand::PatchOptions(id, parent, path, options) => {
+                view.patch = None;
+                patch_inspection(
+                    view.details.as_deref(),
+                    &id,
+                    parent.as_deref(),
+                    path,
+                    options,
+                )
+                .map(|inspection| (inspection, Read::Patch))
+            }
             NavigationCommand::Patch(id, parent, path) => {
                 view.patch = None;
-                patch_inspection(view.details.as_deref(), &id, parent.as_deref(), path)
-                    .map(|inspection| (inspection, Read::Patch))
+                patch_inspection(
+                    view.details.as_deref(),
+                    &id,
+                    parent.as_deref(),
+                    path,
+                    gitrust_core::changes::DiffOptions::default(),
+                )
+                .map(|inspection| (inspection, Read::Patch))
             }
             write => {
                 self.navigate_write(trust, write);
@@ -601,22 +610,41 @@ fn reset_history(view: &mut gitrust_core::navigation::NavigationView, state: &mu
     state.lanes.clear();
 }
 
+fn history_page(
+    root: &str,
+    offset: u32,
+    all_refs: bool,
+    tips: &Arc<[ObjectId]>,
+) -> Result<Inspection, GitError> {
+    let root = ObjectId::new(root)?;
+    let page = HistoryPage::new(offset, PAGE_SIZE)?;
+    Ok(if all_refs {
+        Inspection::RelatedHistory(root, tips.clone(), page)
+    } else {
+        Inspection::AnchoredHistory(root, page)
+    })
+}
+
 fn patch_inspection(
     details: Option<&Details>,
     id: &str,
     parent: Option<&str>,
     path: PathBuf,
+    options: gitrust_core::changes::DiffOptions,
 ) -> Result<Inspection, GitError> {
     let file = details
         .filter(|details| details.revision.id == id && details.parent.as_deref() == parent)
         .and_then(|details| details.files.iter().find(|file| file.path == path))
         .ok_or(GitError::StaleSnapshot)?;
     let (id, parent) = pair(id, parent)?;
-    Ok(Inspection::CommitPatch {
+    Ok(Inspection::CommitPatchOptions {
         id,
         parent,
-        path: RepoPath::new(path)?,
-        previous_path: file.previous.clone().map(RepoPath::new).transpose()?,
+        paths: (
+            RepoPath::new(path)?,
+            file.previous.clone().map(RepoPath::new).transpose()?,
+        ),
+        options,
     })
 }
 

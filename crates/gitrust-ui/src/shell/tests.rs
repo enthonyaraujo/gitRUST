@@ -282,12 +282,44 @@ fn narrow_portuguese_settings_keep_the_close_button_in_view() {
 #[ignore = "instrumented CPU benchmark; run in release with --ignored --nocapture"]
 fn profile_virtualized_views() {
     use crate::diff::{Diff, DiffView};
+    use gitrust_core::changes::{
+        ChangeKey, ChangePreview, ChangeSide, DiffOptions, PatchHunk, PatchLine, PatchRow,
+    };
     use std::time::Instant;
 
     let ctx = Context::default();
     theme::install(&ctx);
     let palette = Palette::for_theme(Theme::Dark);
     let language = Language::English;
+    let patch = ChangePreview {
+        key: ChangeKey {
+            path: "signal.rs".into(),
+            side: ChangeSide::Unstaged,
+        },
+        hunks: vec![PatchHunk {
+            header: "@@ -0,0 +1,100000 @@".to_owned(),
+            lines: (1..=100_000)
+                .map(|number| PatchLine {
+                    old: None,
+                    new: Some(number),
+                    text: "    let signal = filter(42); // Input".to_owned(),
+                    newline: true,
+                })
+                .collect(),
+        }],
+        unified: (0..100_000)
+            .map(|index| PatchRow::Lines(0, [None, Some(index)]))
+            .collect(),
+        columns: 36,
+        text: String::new(),
+        binary: false,
+        has_bidi: false,
+        media: None,
+        options: DiffOptions::default(),
+        metadata: Vec::new(),
+        split: std::sync::OnceLock::new(),
+        partial: false,
+    };
     for count in [100, 1_000, 10_000, 100_000] {
         let mut list = ListSelection::default();
         let mut diff = DiffView::default();
@@ -299,7 +331,7 @@ fn profile_virtualized_views() {
                     diff.show(
                         ui,
                         Id::unique("benchmark-diff"),
-                        Diff::Stress(count),
+                        Diff::Real(&patch),
                         &mut DiffMode::Unified,
                         language,
                         palette,
@@ -333,6 +365,9 @@ fn profile_virtualized_views() {
             samples[50].as_secs_f64() * 1_000.0,
             samples[94].as_secs_f64() * 1_000.0
         );
+        if count == 100_000 {
+            assert!(samples[94].as_secs_f64() < 0.0005, "highlighted diff p95");
+        }
     }
 }
 
@@ -1658,6 +1693,9 @@ fn discard_dialog_uses_trash_by_default_and_offers_permanent_fallback_only_after
         split: std::sync::OnceLock::new(),
         columns: 10,
         partial: false,
+        media: None,
+        options: gitrust_core::changes::DiffOptions::default(),
+        has_bidi: false,
     };
     let mut view = RepositoryView {
         git_available: true,
@@ -1976,6 +2014,9 @@ fn guided_conflict_bar_displays_marker_counts_and_dispatches_ours_theirs_and_edi
                 split: std::sync::OnceLock::new(),
                 columns: 20,
                 partial: false,
+                media: None,
+                options: gitrust_core::changes::DiffOptions::default(),
+                has_bidi: false,
             })),
             ..Default::default()
         }),

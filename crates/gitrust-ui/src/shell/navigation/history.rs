@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     components as c,
+    diff::DiffView,
     i18n::{Language, Text},
     theme::{Palette, size, weight},
 };
@@ -71,10 +72,7 @@ impl NavigationUi {
             let chosen = match self.pane {
                 Pane::Revisions => self.revisions(ui, view, writable && layout.readable, l, p),
                 Pane::Details => self.details(ui, view, writable, l),
-                Pane::Diff => {
-                    self.patch(ui, view, l, p);
-                    None
-                }
+                Pane::Diff => self.patch(ui, view, l, p),
             };
             command = chosen;
         } else {
@@ -108,8 +106,7 @@ impl NavigationUi {
                 );
                 if show_patch {
                     self.pane = Pane::Diff;
-                    self.patch(ui, view, l, p);
-                    None
+                    self.patch(ui, view, l, p)
                 } else {
                     self.details(ui, view, writable, l)
                 }
@@ -531,19 +528,22 @@ impl NavigationUi {
                 commit_files(ui, detail, view, l, ui.available_height(), p)
             })
             .inner;
-        ui.scope(|ui| {
-            if detail.files.is_empty() {
-                ui.label(l.local(
-                    "No changed files in this comparison",
-                    "Nenhum arquivo alterado nesta comparação",
-                ));
-            } else if view.busy && view.patch.is_none() {
-                c::loading(ui, l.local("Loading…", "Carregando…"), None);
-            } else {
-                self.patch(ui, view, l, p);
-            }
-        });
-        let action = metadata.or(files);
+        let advanced = ui
+            .scope(|ui| {
+                if detail.files.is_empty() {
+                    ui.label(l.local(
+                        "No changed files in this comparison",
+                        "Nenhum arquivo alterado nesta comparação",
+                    ));
+                } else if view.busy && view.patch.is_none() {
+                    c::loading(ui, l.local("Loading…", "Carregando…"), None);
+                } else {
+                    return self.patch(ui, view, l, p);
+                }
+                None
+            })
+            .inner;
+        let action = metadata.or(files).or(advanced);
         if allow_initial_patch
             && action.is_none()
             && !view.busy
@@ -661,14 +661,30 @@ impl NavigationUi {
         }
     }
 
-    fn patch(&mut self, ui: &mut Ui, view: &NavigationView, l: Language, p: Palette) {
+    fn patch(
+        &mut self,
+        ui: &mut Ui,
+        view: &NavigationView,
+        l: Language,
+        p: Palette,
+    ) -> Option<Command> {
         let Some(patch) = &view.patch else {
             ui.label(l.local(
                 "Select a changed file in commit details",
                 "Selecione um arquivo alterado nos detalhes do commit",
             ));
-            return;
+            return None;
         };
+        if let Some(options) = DiffView::option_controls(ui, patch, l)
+            && let Some(detail) = &view.details
+        {
+            return Some(Command::PatchOptions(
+                detail.revision.id.clone(),
+                detail.parent.clone(),
+                patch.key.path.clone(),
+                options,
+            ));
+        }
         self.diff.show_commit(
             ui,
             Id::unique(("history-patch", &patch.key)),
@@ -677,6 +693,7 @@ impl NavigationUi {
             l,
             p,
         );
+        None
     }
 }
 

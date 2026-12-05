@@ -3,7 +3,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use gitrust_core::changes::ChangeKey;
+use gitrust_core::changes::{ChangeKey, DiffOptions};
 
 use crate::{CloneRepository, CreateRepository, GitError, Mutation, ObjectId, TrustedRepository};
 
@@ -109,6 +109,8 @@ pub enum Inspection {
     IgnoreFile,
     /// Exact patch bytes and typed hunks for one workspace file.
     Change(ChangeKey),
+    /// Display-only change with explicit whitespace and context settings.
+    ChangeOptions(ChangeKey, DiffOptions),
     /// Capture all paths and content for a discard review.
     DiscardReview(Vec<ChangeKey>),
     /// Local author and, for amend, the current message.
@@ -131,6 +133,17 @@ pub enum Inspection {
         path: RepoPath,
         /// Source path from the same comparison, for a rename or copy.
         previous_path: Option<RepoPath>,
+    },
+    /// Commit patch with explicit whitespace and context settings.
+    CommitPatchOptions {
+        /// Selected commit.
+        id: ObjectId,
+        /// Selected parent.
+        parent: Option<ObjectId>,
+        /// Paths in the selected change, including the original path of a rename.
+        paths: (RepoPath, Option<RepoPath>),
+        /// Settings of the display-only patch.
+        options: DiffOptions,
     },
     /// Local reference and merge state.
     Navigation,

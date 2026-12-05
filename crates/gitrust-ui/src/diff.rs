@@ -1,6 +1,9 @@
+#[path = "image_diff.rs"]
+mod image_diff;
+
 use std::collections::BTreeSet;
 
-use gitrust_core::changes::{ChangePreview, PatchRow, PatchSelection};
+use gitrust_core::changes::{ChangePreview, DiffOptions, PatchRow, PatchSelection, bidi_control};
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -306,15 +309,147 @@ fn swap_if(mut cells: [Cell<'_>; 2], swap: bool) -> [Cell<'_>; 2] {
 }
 
 #[derive(Debug, Default)]
+struct DiffSearch {
+    focus: bool,
+    query: String,
+    applied: String,
+    rows: Vec<usize>,
+    selected: usize,
+    scroll: Option<usize>,
+    input_id: Option<(Id, DiffMode, usize)>,
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct DiffView {
     #[cfg(test)]
     visible: Range<usize>,
     copied: bool,
     focus_on_open: bool,
     active: Option<(Id, DiffMode)>,
+    search: Option<DiffSearch>,
+    images: image_diff::ImageDiff,
 }
 
 impl DiffView {
+    pub(crate) fn open_search(&mut self) -> bool {
+        if self.active.is_none() {
+            return false;
+        }
+        self.search.get_or_insert_with(DiffSearch::default).focus = true;
+        true
+    }
+
+    pub(crate) fn option_controls(
+        ui: &mut Ui,
+        preview: &ChangePreview,
+        l: Language,
+    ) -> Option<DiffOptions> {
+        use gitrust_core::changes::ChangeSide;
+        if preview.binary || preview.key.side == ChangeSide::Conflict {
+            return None;
+        }
+        let mut options = preview.options;
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(
+                &mut options.ignore_whitespace,
+                l.local("Hide whitespace", "Ocultar espaços em branco"),
+            );
+            if ui
+                .add_enabled(
+                    options.context < 120,
+                    egui::Button::new(l.local("Expand context", "Expandir contexto")),
+                )
+                .clicked()
+            {
+                options.context = options.context.saturating_add(20).min(120);
+            }
+            if options.context != 3
+                && ui
+                    .small_button(l.local("Reset context", "Redefinir contexto"))
+                    .clicked()
+            {
+                options.context = 3;
+            }
+        });
+        (options != preview.options).then_some(options)
+    }
+
+    fn search_bar(
+        &mut self,
+        ui: &mut Ui,
+        id: Id,
+        source: Diff<'_>,
+        mode: DiffMode,
+        l: Language,
+        p: Palette,
+    ) {
+        let open = ui
+            .button(l.local("Find in diff", "Buscar no diff"))
+            .clicked()
+            || ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::F));
+        if open {
+            self.search.get_or_insert_with(DiffSearch::default).focus = true;
+        }
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let count = source.count(mode);
+        let source_key = match source {
+            Diff::Real(preview) => std::ptr::from_ref(preview) as usize,
+            _ => count,
+        };
+        let key = (id, mode, source_key);
+        let mut close = false;
+        ui.horizontal_wrapped(|ui| {
+            let field = components::search(ui, id.with("diff-search"), l, p, &mut search.query);
+            if std::mem::take(&mut search.focus) {
+                field.request_focus();
+            }
+            if search.input_id != Some(key) || search.applied != search.query {
+                search.input_id = Some(key);
+                search.applied.clone_from(&search.query);
+                search.rows.clear();
+                if !search.query.is_empty() {
+                    search.rows.extend((0..count).filter(|&row| {
+                        source
+                            .row(mode, row)
+                            .iter()
+                            .any(|cell| cell.text.contains(&search.query))
+                    }));
+                }
+                search.selected = 0;
+                search.scroll = search.rows.first().copied();
+            }
+            if !search.rows.is_empty() {
+                let previous = ui
+                    .small_button("↑")
+                    .on_hover_text(l.local("Previous match", "Ocorrência anterior"))
+                    .clicked();
+                let next = ui
+                    .small_button("↓")
+                    .on_hover_text(l.local("Next match", "Próxima ocorrência"))
+                    .clicked()
+                    || field.has_focus()
+                        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+                if previous || next {
+                    let count = search.rows.len();
+                    search.selected =
+                        (search.selected + if previous { count - 1 } else { 1 }) % count;
+                    search.scroll = Some(search.rows[search.selected]);
+                }
+                ui.label(format!("{} / {}", search.selected + 1, search.rows.len()));
+            } else if !search.query.is_empty() {
+                ui.label(l.local("No matches", "Nenhuma ocorrência"));
+            }
+            close = ui.small_button(l.text(Text::Close)).clicked()
+                || field.has_focus()
+                    && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        });
+        if close {
+            self.search = None;
+        }
+    }
+
     pub(crate) fn focus_on_open(&mut self) {
         self.focus_on_open = true;
     }
@@ -385,6 +520,18 @@ impl DiffView {
         let mut copy = commit_path.is_some_and(|path| {
             commit_diff_header(ui, path, mode, l, p, self.copied, source.count(*mode) > 0)
         });
+        if let Diff::Real(preview) = source {
+            if preview.has_bidi {
+                ui.colored_label(p.warning, l.local(
+                    "Bidirectional Unicode controls detected. Inspect this text for Trojan Source.",
+                    "Controles Unicode bidirecionais detectados. Revise o texto para identificar Trojan Source.",
+                ));
+            }
+            if let Some(media) = &preview.media {
+                self.images.show(ui, media, l, p);
+                return;
+            }
+        }
         if source.count(*mode) == 0 {
             self.active = None;
             self.copied = false;
@@ -400,6 +547,7 @@ impl DiffView {
             copy = diff_toolbar(ui, mode, l, p, self.copied);
         }
         self.active = Some((id, *mode));
+        self.search_bar(ui, id, source, *mode, l, p);
         if *mode == DiffMode::Split {
             split_header(ui, l, p, (ui.available_width() / 2.0).floor());
         }
@@ -443,6 +591,12 @@ impl DiffView {
                     scroll = scroll.scroll_offset(offset);
                 }
             }
+            if let Some(row) = self.search.as_mut().and_then(|search| search.scroll.take()) {
+                #[allow(clippy::cast_precision_loss)]
+                let offset = LINE_HEIGHT * row as f32;
+                scroll = scroll.vertical_scroll_offset(offset);
+            }
+            let syntax = matches!(source, Diff::Real(preview) if preview.key.path.extension().is_some_and(|extension| extension == "rs"));
             let area = scroll.show_viewport(ui, |ui, viewport| {
                 let pane = (viewport.width() / 2.0).floor().max(1.0);
                 let split_overflow = (GUTTER + text_width - pane).max(0.0);
@@ -475,7 +629,10 @@ impl DiffView {
                             .layout(Layout::left_to_right(Align::Center)),
                     );
                     row_ui.spacing_mut().item_spacing.x = 0.0;
-                    render_row(&mut row_ui, cells, mode, width, offset, l, p);
+                    render_row(&mut row_ui, cells, mode, width, offset, l, p, syntax);
+                    if self.search.as_ref().is_some_and(|search| search.rows.binary_search(&index).is_ok()) {
+                        row_ui.painter().rect_stroke(row, 0.0, egui::Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+                    }
                     if let Some(selection) = selection.as_deref_mut() {
                         for (side, item) in
                             selection_at(source, mode, index).into_iter().enumerate()
@@ -601,6 +758,7 @@ fn rows_in_view(viewport: Rect, count: usize) -> Range<usize> {
     first.min(count)..last.min(count)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_row(
     ui: &mut Ui,
     [a, b]: [Cell<'_>; 2],
@@ -609,17 +767,48 @@ fn render_row(
     offset: f32,
     l: Language,
     p: Palette,
+    syntax: bool,
 ) {
     if mode == DiffMode::Split && a.tone != Tone::Hunk {
-        render_cell(ui, a, [a.number, None], width / 2.0, false, offset, l, p);
-        render_cell(ui, b, [None, b.number], width / 2.0, false, offset, l, p);
+        render_cell(
+            ui,
+            a,
+            [a.number, None],
+            width / 2.0,
+            false,
+            offset,
+            l,
+            p,
+            syntax,
+        );
+        render_cell(
+            ui,
+            b,
+            [None, b.number],
+            width / 2.0,
+            false,
+            offset,
+            l,
+            p,
+            syntax,
+        );
     } else {
         let numbers = match a.tone {
             Tone::Plain => [a.number, b.number],
             Tone::Added => [None, a.number],
             _ => [a.number, None],
         };
-        render_cell(ui, a, numbers, width, mode == DiffMode::Unified, 0.0, l, p);
+        render_cell(
+            ui,
+            a,
+            numbers,
+            width,
+            mode == DiffMode::Unified,
+            0.0,
+            l,
+            p,
+            syntax,
+        );
     }
 }
 
@@ -781,6 +970,7 @@ fn render_cell(
     offset: f32,
     l: Language,
     p: Palette,
+    syntax: bool,
 ) {
     let (background, tone, edit) = cell.tone.colors(p);
     let (rect, _) = ui.allocate_exact_size(vec2(width, LINE_HEIGHT), egui::Sense::hover());
@@ -825,18 +1015,41 @@ fn render_cell(
             }
             let mut column = 0;
             let has_tabs = cell.text.contains('\t');
-            let mut append = |text, background| {
+            let mut append = |text, highlight| {
                 let text = expand_tabs(text, has_tabs.then_some(&mut column));
-                job.append(
-                    &text,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: code(),
-                        color: tone,
-                        background,
-                        ..Default::default()
-                    },
-                );
+                let text = if text.chars().any(bidi_control) {
+                    Cow::Owned(
+                        text.chars()
+                            .map(|ch| if bidi_control(ch) { '�' } else { ch })
+                            .collect(),
+                    )
+                } else {
+                    text
+                };
+                let mut part = |value, color| {
+                    job.append(
+                        value,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: code(),
+                            color,
+                            background: highlight,
+                            ..Default::default()
+                        },
+                    );
+                };
+                if syntax && cell.tone != Tone::Hunk {
+                    let surface = if highlight == Color32::TRANSPARENT {
+                        background
+                    } else {
+                        highlight
+                    };
+                    for (value, kind) in crate::syntax::tokens(&text) {
+                        part(value, kind.color(surface, tone));
+                    }
+                } else {
+                    part(&text, tone);
+                }
             };
             if let Some((start, end)) = cell.edit {
                 append(&cell.text[..start], Color32::TRANSPARENT);
@@ -1179,5 +1392,50 @@ mod refinement_tests {
             }
         }
         assert!(found);
+    }
+}
+
+#[cfg(test)]
+mod advanced_tests {
+    use super::*;
+    use egui::{Context, Event, RawInput};
+
+    #[test]
+    fn ctrl_f_focuses_incremental_search_and_indexes_matches_once() {
+        let ctx = Context::default();
+        let p = Palette::for_theme(egui::Theme::Light);
+        let mut view = DiffView::default();
+        let mut mode = DiffMode::Unified;
+        let mut render = |events| {
+            let mut output = ctx.run_ui(
+                RawInput {
+                    events,
+                    ..RawInput::default()
+                },
+                |ui| {
+                    view.show(
+                        ui,
+                        Id::unique("find-test"),
+                        Diff::Stress(100),
+                        &mut mode,
+                        Language::English,
+                        p,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+        };
+        render(Vec::new());
+        render(vec![Event::Key {
+            key: Key::F,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }]);
+        render(vec![Event::Text("find nothing".into())]);
+        let search = view.search.as_ref().expect("Ctrl+F opens diff search");
+        assert_eq!(search.applied, "find nothing");
+        assert_eq!(search.rows, [] as [usize; 0]);
     }
 }

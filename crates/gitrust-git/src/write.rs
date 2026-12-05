@@ -32,7 +32,29 @@ impl Runner<'_> {
         key: &ChangeKey,
         width: usize,
     ) -> Result<ChangePatch, GitError> {
-        self.preview_with_status(repo, key, width, None)
+        self.preview_with_status(
+            repo,
+            key,
+            width,
+            None,
+            gitrust_core::changes::DiffOptions::default(),
+        )
+    }
+
+    pub(super) fn display_change(
+        &self,
+        repo: &TrustedRepository,
+        key: &ChangeKey,
+        width: usize,
+        options: gitrust_core::changes::DiffOptions,
+    ) -> Result<TaskValue, GitError> {
+        let mut patch = self.preview_with_status(repo, key, width, None, options)?;
+        let worktree = repo
+            .repository()
+            .worktree()
+            .filter(|_| key.side != ChangeSide::Staged);
+        self.decorate_binary(repo.repository().location(), &mut patch, worktree);
+        Ok(TaskValue::Change(patch))
     }
 
     fn preview_with_status(
@@ -41,6 +63,7 @@ impl Runner<'_> {
         key: &ChangeKey,
         width: usize,
         status: Option<&crate::RepositoryStatus>,
+        options: gitrust_core::changes::DiffOptions,
     ) -> Result<ChangePatch, GitError> {
         let cwd = repo
             .repository()
@@ -59,6 +82,8 @@ impl Runner<'_> {
                 key: key.clone(),
                 raw: output.stdout,
                 file: None,
+                media: None,
+                options,
             });
         }
         let target = if key.side == ChangeSide::Staged {
@@ -72,6 +97,7 @@ impl Runner<'_> {
             Some(&native),
             width,
             key.side == ChangeSide::Untracked,
+            options,
         )?;
         let spec = if key.side == ChangeSide::Staged {
             let fresh_status;
@@ -118,6 +144,8 @@ impl Runner<'_> {
             key: key.clone(),
             raw: raw.to_vec(),
             file,
+            options,
+            media: None,
         })
     }
 
@@ -148,7 +176,13 @@ impl Runner<'_> {
         let mut total = 0;
         let mut patches = Vec::new();
         for key in keys {
-            let patch = self.preview_with_status(repo, key, width, Some(&status))?;
+            let patch = self.preview_with_status(
+                repo,
+                key,
+                width,
+                Some(&status),
+                gitrust_core::changes::DiffOptions::default(),
+            )?;
             total += patch.raw.len();
             if total > MAX_REVIEW_BYTES {
                 return Err(GitError::ParsedLimitExceeded("discard review bytes"));

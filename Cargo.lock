@@ -1397,6 +1397,7 @@ version = "0.1.0-alpha.0"
 dependencies = [
  "crossbeam-channel",
  "gitrust-core",
+ "image",
  "process-wrap",
  "rustix 1.1.6",
  "sha2",
@@ -1796,6 +1797,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

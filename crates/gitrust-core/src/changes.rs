@@ -118,6 +118,45 @@ pub enum PatchRow {
     NoNewline([bool; 2]),
 }
 
+/// Parameters of an advanced diff view.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiffOptions {
+    /// Ignore all whitespace when Git computes the patch.
+    pub ignore_whitespace: bool,
+    /// Number of unchanged lines around each hunk.
+    pub context: u8,
+}
+
+impl Default for DiffOptions {
+    fn default() -> Self {
+        Self {
+            ignore_whitespace: false,
+            context: 3,
+        }
+    }
+}
+
+/// Render-ready pixels decoded off the UI thread.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiffImage {
+    pub size: [usize; 2],
+    pub rgba: Arc<[u8]>,
+}
+
+/// Binary size and optional decoded image for each side.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BinaryDiff {
+    pub sizes: [Option<u64>; 2],
+    pub images: [Option<DiffImage>; 2],
+    pub difference: Option<DiffImage>,
+}
+
+/// Bidi controls that can reorder source text.
+#[must_use]
+pub const fn bidi_control(ch: char) -> bool {
+    matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// A worker-prepared preview for the selected change.
 #[derive(Clone, Debug)]
 pub struct ChangePreview {
@@ -127,6 +166,9 @@ pub struct ChangePreview {
     pub text: String,
     /// Binary content.
     pub binary: bool,
+    pub media: Option<Arc<BinaryDiff>>,
+    pub options: DiffOptions,
+    pub has_bidi: bool,
     /// Textual hunks.
     pub hunks: Vec<PatchHunk>,
     /// Textual headers outside regular hunks.
@@ -146,6 +188,9 @@ impl PartialEq for ChangePreview {
         self.key == other.key
             && self.text == other.text
             && self.binary == other.binary
+            && self.media == other.media
+            && self.options == other.options
+            && self.has_bidi == other.has_bidi
             && self.hunks == other.hunks
             && self.metadata == other.metadata
             && self.unified == other.unified
@@ -290,6 +335,8 @@ pub enum ChangesCommand {
     Ignore(IgnoreEdit),
     /// Load a file preview.
     Preview(ChangeKey),
+    /// Load a display-only patch with advanced options.
+    PreviewOptions(ChangeKey, DiffOptions),
     /// Stage selected paths.
     Stage(Vec<ChangeKey>),
     /// Unstage selected paths.

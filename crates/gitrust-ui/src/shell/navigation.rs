@@ -111,6 +111,9 @@ impl NavigationUi {
     }
 
     pub(super) fn focus_search(&mut self) {
+        if self.pane == Pane::Diff && self.diff.open_search() {
+            return;
+        }
         self.pane = Pane::Revisions;
         self.search = history::Search::Focus;
     }

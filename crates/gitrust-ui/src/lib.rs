@@ -6,6 +6,7 @@ mod diff;
 mod gallery;
 mod i18n;
 mod shell;
+mod syntax;
 mod theme;
 
 pub use i18n::Language;

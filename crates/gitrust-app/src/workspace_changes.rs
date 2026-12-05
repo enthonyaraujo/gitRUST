@@ -185,6 +185,14 @@ impl Coordinator {
                 view.ignore_text = None;
                 return self.read_changes(Request::Inspect(trust, Inspection::IgnoreFile));
             }
+            ChangesCommand::PreviewOptions(key, options) => {
+                self.changes.patch = None;
+                view.preview = None;
+                return self.read_changes(Request::Inspect(
+                    trust,
+                    Inspection::ChangeOptions(key, options),
+                ));
+            }
             ChangesCommand::Preview(key) => {
                 self.changes.patch = None;
                 view.preview = None;
