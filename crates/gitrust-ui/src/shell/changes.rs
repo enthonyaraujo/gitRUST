@@ -70,9 +70,13 @@ pub(super) struct ChangesUi {
     amend_confirmation: Option<u64>,
     undo_confirmation: Option<(u64, LastCommitSummary)>,
     submitted: bool,
+    large_commit: bool,
+    ignore_open: bool,
+    ignore_draft: Option<String>,
 }
 
 impl ChangesUi {
+    #[allow(clippy::too_many_lines)] // Keep the two workspace layouts and action priority together.
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -83,6 +87,9 @@ impl ChangesUi {
         clean: impl FnOnce(&mut Ui),
     ) -> Option<ChangesIntent> {
         let (l, p) = (layout.language, layout.palette);
+        if view.notice != Some(ChangesNotice::LargeObject) {
+            self.large_commit = false;
+        }
         let action = self.synchronize(view);
         let enabled = enabled && !view.busy;
         let compact = super::repositories::single_pane(ui);
@@ -165,7 +172,8 @@ impl ChangesUi {
             .show_modals(ui, workspace, view, enabled, layout.github_profile, l, p)
             .or(command);
         let mut command = command.or(action.filter(|_| enabled))?;
-        if let ChangesCommand::Commit(draft) = &mut command {
+        if let ChangesCommand::Commit(draft) | ChangesCommand::CommitReviewed(draft) = &mut command
+        {
             if let Some(profile) = layout.github_profile {
                 fill_missing_author(&mut draft.author, profile);
             }
@@ -175,6 +183,7 @@ impl ChangesUi {
                 return None;
             }
             self.submitted = true;
+            self.large_commit = false;
         }
         Some(ChangesIntent {
             version: view.version,
@@ -193,7 +202,7 @@ impl ChangesUi {
         l: Language,
         p: Palette,
     ) -> Option<ChangesCommand> {
-        let mut command = None;
+        let mut command = self.ignore_modal(ui, view, enabled, l, p);
         if let Some(review) = &view.discard {
             command = discard_dialog(ui, review, enabled, l, p).or(command);
         }
@@ -230,8 +239,13 @@ impl ChangesUi {
         }));
     }
 
+    #[allow(clippy::too_many_lines)] // Reconcile workspace snapshots in one pass.
     fn synchronize(&mut self, view: &ChangesView) -> Option<ChangesCommand> {
         let switched = self.identity != Some(view.identity);
+        if switched {
+            self.ignore_open = false;
+            self.ignore_draft = None;
+        }
         if switched {
             let mode = self.diff_mode;
             *self = Self {
@@ -331,6 +345,114 @@ impl ChangesUi {
         None
     }
 
+    fn ignore_modal(
+        &mut self,
+        ui: &Ui,
+        view: &ChangesView,
+        enabled: bool,
+        l: Language,
+        p: Palette,
+    ) -> Option<ChangesCommand> {
+        if !self.ignore_open {
+            return None;
+        }
+        let dialog = c::modal(
+            ui,
+            "edit-root-ignore",
+            p,
+            l.local("Edit .gitignore", "Editar .gitignore"),
+            |ui| {
+                let mut write = None;
+                if let Some(expected) = &view.ignore_text {
+                    let draft = self
+                        .ignore_draft
+                        .get_or_insert_with(|| expected.to_string());
+                    ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        ui.add(
+                            TextEdit::multiline(draft)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_rows(8),
+                        );
+                    });
+                    if ui
+                        .add_enabled(
+                            enabled && draft != expected.as_ref(),
+                            egui::Button::new(l.local("Save rules", "Salvar regras")),
+                        )
+                        .clicked()
+                    {
+                        write = Some(ChangesCommand::Ignore(
+                            gitrust_core::changes::IgnoreEdit::Replace {
+                                expected: expected.to_string(),
+                                text: draft.clone(),
+                            },
+                        ));
+                    }
+                } else if view.busy {
+                    c::loading(
+                        ui,
+                        l.local("Reading ignore rules…", "Lendo regras de ignore…"),
+                        None,
+                    );
+                } else {
+                    ui.label(l.local(
+                        "Could not read the root .gitignore as text.",
+                        "Não foi possível ler o .gitignore da raiz como texto.",
+                    ));
+                }
+                (write, ui.button(l.text(Text::Close)).clicked())
+            },
+        );
+        if dialog.inner.0.is_some() || dialog.inner.1 || dialog.should_close() {
+            self.ignore_open = false;
+            self.ignore_draft = None;
+        }
+        dialog.inner.0
+    }
+
+    fn ignore_menu(
+        response: &egui::Response,
+        row: &ChangedPath,
+        l: Language,
+    ) -> Option<ChangesCommand> {
+        use gitrust_core::changes::{IgnoreEdit, IgnoreKind};
+        let mut action = None;
+        if row.key.side == ChangeSide::Untracked {
+            response.context_menu(|ui| {
+                for (kind, available, label) in [
+                    (
+                        IgnoreKind::File,
+                        true,
+                        l.local("Ignore file", "Ignorar arquivo"),
+                    ),
+                    (
+                        IgnoreKind::Extension,
+                        row.key.path.extension().is_some(),
+                        l.local("Ignore *.ext", "Ignorar *.ext"),
+                    ),
+                    (
+                        IgnoreKind::Folder,
+                        row.key.path.components().count() > 1,
+                        l.local("Ignore folder", "Ignorar pasta"),
+                    ),
+                ] {
+                    if ui
+                        .add_enabled(available, egui::Button::new(label))
+                        .clicked()
+                    {
+                        action = Some(ChangesCommand::Ignore(IgnoreEdit::Append {
+                            path: row.key.path.clone(),
+                            kind,
+                        }));
+                        ui.close();
+                    }
+                }
+            });
+        }
+        action
+    }
+
+    #[allow(clippy::too_many_lines)] // Keep the file list and its controls in one layout.
     fn files(
         &mut self,
         ui: &mut Ui,
@@ -351,6 +473,15 @@ impl ChangesUi {
             self.filter(&view.rows);
         }
         let mut action = self.file_header(ui, view, &count, l, p);
+        if ui
+            .small_button(l.local("Edit .gitignore…", "Editar .gitignore…"))
+            .clicked()
+            && !view.busy
+        {
+            self.ignore_open = true;
+            self.ignore_draft = None;
+            action = Some(ChangesCommand::LoadIgnore);
+        }
         if self.counts[3] > 0 {
             let conflicts = self.counts[3];
             let resolved_markers = view
@@ -595,6 +726,9 @@ impl ChangesUi {
                 } else {
                     caption
                 });
+            if let Some(action) = Self::ignore_menu(&response, row, l) {
+                return Some(action);
+            }
             if response.clicked() {
                 if ui.input(|i| i.modifiers.command) {
                     if !self.selected.remove(&row.key) {
@@ -787,6 +921,14 @@ impl ChangesUi {
         action
     }
 
+    fn commit_command(&self) -> ChangesCommand {
+        if self.large_commit {
+            ChangesCommand::CommitReviewed(self.make_draft())
+        } else {
+            ChangesCommand::Commit(self.make_draft())
+        }
+    }
+
     fn make_draft(&self) -> CommitDraft {
         let mut draft = self.draft.clone();
         draft.signing = match self.signed {
@@ -915,10 +1057,7 @@ impl ChangesUi {
         if modal.inner.0 || modal.inner.1 || modal.should_close() {
             self.amend_confirmation = None;
         }
-        modal
-            .inner
-            .0
-            .then(|| ChangesCommand::Commit(self.make_draft()))
+        modal.inner.0.then(|| self.commit_command())
     }
 
     fn confirm_undo(
@@ -1251,6 +1390,7 @@ pub(super) fn notice(view: &ChangesView, l: Language) -> Option<(bool, &str)> {
         ChangesNotice::Undone => (true, l.local("Last commit undone.", "Último commit desfeito.")),
         ChangesNotice::Stale => (false, l.local("Repository changed. Review the refreshed changes and retry.", "O repositório mudou. Revise as alterações atualizadas e tente novamente.")),
         ChangesNotice::AuthorRequired => (false, l.local("Enter a valid name and email under Author and signing.", "Informe nome e e-mail válidos em Autoria e assinatura.")),
+        ChangesNotice::LargeObject => (false, l.local("A staged blob exceeds 100 MiB. Confirm before committing.", "Um blob no index excede 100 MiB. Confirme antes do commit.")),
         ChangesNotice::SigningFailed => (false, l.local("Signing failed or was required. Verify the authorized signer and key.", "A assinatura falhou ou era obrigatória. Verifique o assinador autorizado e a chave.")),
         ChangesNotice::TrashUnavailable => (false, l.local("Could not move untracked files to the OS Trash. Confirm permanent deletion or delete manually.", "Não foi possível mover arquivos não rastreados para a Lixeira. Confirme a exclusão permanente ou remova manualmente.")),
         ChangesNotice::Unsupported => (false, l.local("Git rejected this operation for the selected state or message. Review the selection.", "O Git rejeitou a operação para o estado ou mensagem selecionados. Revise a seleção.")),

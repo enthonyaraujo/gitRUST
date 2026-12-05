@@ -246,6 +246,10 @@ pub enum GitError {
     InvalidRepository,
     /// A new repository destination is already occupied.
     DestinationExists,
+    /// The requested destination would nest a Git repository.
+    NestedRepository,
+    /// A blob exceeds the unconfirmed commit or push limit.
+    LargeObject,
     /// Its metadata was not authorized for inspection or Git rejected ownership.
     RepositoryNotTrusted,
     /// Access was denied by the operating system.
@@ -336,6 +340,12 @@ impl fmt::Display for GitError {
             Self::InvalidExecutable => f.write_str("invalid Git executable"),
             Self::UnsupportedGitVersion(version) => write!(f, "unsupported Git version {version}"),
             Self::InvalidRepository => f.write_str("invalid Git repository"),
+            Self::LargeObject => {
+                f.write_str("a Git blob exceeds the unconfirmed object size limit")
+            }
+            Self::NestedRepository => {
+                f.write_str("repository destination is inside another Git repository")
+            }
             Self::DestinationExists => f.write_str("repository destination already exists"),
             Self::RepositoryNotTrusted => {
                 f.write_str("Git repository ownership or trust was rejected")

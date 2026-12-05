@@ -42,6 +42,7 @@ struct Form {
     branch: String,
     url: String,
     auth: super::remotes::AuthFields,
+    templates: gitrust_core::workspaces::RepositoryTemplates,
 }
 
 impl std::fmt::Debug for Form {
@@ -63,6 +64,7 @@ impl Form {
             branch: "main".to_owned(),
             url: String::new(),
             auth: super::remotes::AuthFields::default(),
+            templates: gitrust_core::workspaces::RepositoryTemplates::default(),
         }
     }
 
@@ -89,6 +91,7 @@ impl Form {
                     (!self.branch.is_empty()).then(|| RepositoryAction::Create {
                         destination,
                         branch: self.branch.clone(),
+                        templates: self.templates.clone(),
                     })
                 } else {
                     (!self.url.is_empty()).then(|| RepositoryAction::Clone {
@@ -1178,6 +1181,9 @@ impl ManagerUi {
                 );
             }
         }
+        if form.kind == FormKind::Create {
+            template_fields(ui, &mut form.templates, l);
+        }
         if form.kind == FormKind::Clone {
             form.auth
                 .show(ui, super::remotes::ssh_url(&form.url), false, l);
@@ -1229,6 +1235,61 @@ fn filename(path: &Path) -> String {
         .into_owned()
 }
 
+fn template_fields(
+    ui: &mut Ui,
+    templates: &mut gitrust_core::workspaces::RepositoryTemplates,
+    l: Language,
+) {
+    ui.collapsing(
+        l.local("Starter files and commit", "Arquivos iniciais e commit"),
+        |ui| {
+            ui.checkbox(&mut templates.readme, "README.md");
+            ui.checkbox(&mut templates.ignore, ".gitignore");
+            ui.checkbox(&mut templates.attributes, ".gitattributes");
+            let mut mit = templates.license_holder.is_some();
+            if ui
+                .checkbox(&mut mit, l.local("MIT license", "Licença MIT"))
+                .changed()
+            {
+                templates.license_holder = mit.then(String::new);
+            }
+            if let Some(holder) = &mut templates.license_holder {
+                field(
+                    ui,
+                    "license-holder",
+                    l.local("Copyright holder", "Titular dos direitos autorais"),
+                    holder,
+                );
+            }
+            let mut initial = templates.initial_author.is_some();
+            if ui
+                .checkbox(
+                    &mut initial,
+                    l.local("Create initial commit", "Criar commit inicial"),
+                )
+                .changed()
+            {
+                templates.initial_author =
+                    initial.then(gitrust_core::changes::CommitAuthor::default);
+            }
+            if let Some(author) = &mut templates.initial_author {
+                field(
+                    ui,
+                    "initial-author",
+                    l.local("Author name", "Nome do autor"),
+                    &mut author.name,
+                );
+                field(
+                    ui,
+                    "initial-email",
+                    l.local("Author email", "E-mail do autor"),
+                    &mut author.email,
+                );
+            }
+        },
+    );
+}
+
 fn issue_text(l: Language, issue: WorkspaceIssue) -> &'static str {
     match issue {
         WorkspaceIssue::GitUnavailable => l.local("Git 2.45 or newer is required to manage repositories.", "O gerenciamento de repositórios requer Git 2.45 ou superior."),
@@ -1237,6 +1298,7 @@ fn issue_text(l: Language, issue: WorkspaceIssue) -> &'static str {
         WorkspaceIssue::PermissionDenied => l.local("The system denied access to this directory.", "O sistema negou acesso a este diretório."),
         WorkspaceIssue::Security => l.local("The repository was declined or its metadata is outside the supported trust policy.", "O repositório foi recusado ou seus metadados não atendem à política de confiança."),
         WorkspaceIssue::InvalidInput => l.local("Check the directory name, initial branch or HTTPS/SSH URL.", "Confira o nome do diretório, a branch inicial ou a URL HTTPS/SSH."),
+        WorkspaceIssue::NestedRepository => l.local("The destination is inside another Git repository. Choose a directory outside it.", "O destino está dentro de outro repositório Git. Escolha um diretório fora dele."),
         WorkspaceIssue::DestinationExists => l.local("The destination already exists. Choose a new directory name.", "O destino já existe. Escolha um nome de diretório novo."),
         WorkspaceIssue::Cancelled => l.local("The operation was cancelled.", "A operação foi cancelada."),
         WorkspaceIssue::OperationFailed => l.local("Git could not complete this operation. Check the destination or connection and try again.", "O Git não concluiu a operação. Confira o destino ou a conexão e tente novamente."),

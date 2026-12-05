@@ -1383,3 +1383,43 @@ fn reviewed_remote_branch_delete_uses_a_lease_and_updates_tracking() {
     }
     assert_eq!(fixture.oid("HEAD"), advanced);
 }
+
+#[test]
+fn push_large_blob_warning_precedes_transport_and_accepts_explicit_review() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let (fixture, _, _) = setup();
+    let service = engine(EngineOptions {
+        large_object_limit: 64,
+        ..EngineOptions::default()
+    });
+    let repo = trust(&service, fixture.path());
+    add(&service, &repo, "origin", server.url("public"));
+    fixture.write("large", "x".repeat(65));
+    let expected = fixture.commit("large blob");
+    let push = |reviewed| RemoteAction::Push {
+        remote: "origin".into(),
+        branch: "main".into(),
+        track: false,
+        auth: Auth {
+            allow_large_objects: reviewed,
+            ..server.auth()
+        },
+    };
+    assert!(matches!(
+        execute(&service, &repo, request(&service, &repo, push(false))),
+        Err(GitError::LargeObject)
+    ));
+    assert_eq!(server.requests(), "");
+    assert_eq!(run(&service, &repo, push(true)), RemoteNotice::Pushed);
+    let bare = server.directory.path().join("public.git");
+    let actual = fixture_command(&bare)
+        .args(["rev-parse", "--verify", "refs/heads/main"])
+        .output()
+        .expect("remote HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&actual.stdout).trim(),
+        expected.as_str()
+    );
+}

@@ -1,3 +1,5 @@
+#[path = "ignore.rs"]
+mod ignore;
 #[path = "navigation.rs"]
 mod navigation;
 #[path = "provision.rs"]
@@ -49,6 +51,8 @@ pub struct EngineOptions {
     pub queue_capacity: usize,
     /// End-to-end active task deadline. Queue time is excluded.
     pub timeout: Duration,
+    /// Maximum unconfirmed Git blob size for commit and push.
+    pub large_object_limit: u64,
     /// Maximum stdout bytes from an inspection command.
     pub stdout_limit: usize,
     /// Maximum stderr bytes from an inspection command.
@@ -61,6 +65,7 @@ impl Default for EngineOptions {
             workers: 2,
             queue_capacity: 64,
             timeout: Duration::from_secs(30),
+            large_object_limit: 100 * 1024 * 1024,
             stdout_limit: 32 * 1024 * 1024,
             stderr_limit: 256 * 1024,
         }
@@ -106,6 +111,8 @@ pub enum TaskValue {
     Diff(RepositoryDiff),
     /// A worker-prepared file patch.
     Change(crate::ChangePatch),
+    /// Text of the root ignore file.
+    IgnoreFile(String),
     /// Exact patches approved together for discard.
     DiscardReview(Vec<crate::ChangePatch>),
     /// Local commit prefill.
@@ -526,6 +533,7 @@ fn worker_loop(scheduler: &Scheduler, executable: &GitExecutable, options: Engin
             shutdown: &scheduler.shutdown,
         };
         let mut runner = Runner {
+            large_object_limit: options.large_object_limit,
             executable,
             control,
             limits: ProcessLimits {
@@ -561,6 +569,7 @@ pub(super) struct PreparedRepository {
 }
 
 struct Runner<'a> {
+    large_object_limit: u64,
     executable: &'a GitExecutable,
     control: Control<'a>,
     limits: ProcessLimits,
@@ -582,7 +591,7 @@ impl Runner<'_> {
                 result
             }
             Request::Create(request) => {
-                self.provision(&request.path, provision::Operation::Init(&request.branch))
+                self.provision(&request.path, provision::Operation::Init(request))
             }
             Request::Clone(request) => {
                 self.provision(&request.path, provision::Operation::Clone(request))
@@ -638,6 +647,7 @@ impl Runner<'_> {
                 self.diff(location, target, path.as_ref(), width)
                     .map(TaskValue::Diff)
             }
+            Inspection::IgnoreFile => self.inspect_ignore(trusted),
             Inspection::Change(key) => self.preview(trusted, key, width).map(TaskValue::Change),
             Inspection::DiscardReview(keys) => self
                 .review_discard(trusted, keys, width)

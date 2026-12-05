@@ -181,6 +181,10 @@ impl Coordinator {
             view.notice = None;
         }
         let write = match intent.command {
+            ChangesCommand::LoadIgnore => {
+                view.ignore_text = None;
+                return self.read_changes(Request::Inspect(trust, Inspection::IgnoreFile));
+            }
             ChangesCommand::Preview(key) => {
                 self.changes.patch = None;
                 view.preview = None;
@@ -273,6 +277,7 @@ impl Coordinator {
         };
         view.busy = false;
         match result {
+            Ok(TaskValue::IgnoreFile(body)) => view.ignore_text = Some(body.into()),
             Ok(TaskValue::Change(patch)) => {
                 view.preview = Some(Arc::new(patch.display()));
                 self.changes.patch = Some(Arc::new(patch));
@@ -305,6 +310,7 @@ fn prepare_changes_write(
     status: &RepositoryStatus,
 ) -> Result<MutationAction, ChangesNotice> {
     match command {
+        ChangesCommand::Ignore(edit) => Ok(MutationAction::Ignore(edit)),
         ChangesCommand::Stage(keys) => Ok(MutationAction::Stage(keys)),
         ChangesCommand::Unstage(keys) => Ok(MutationAction::Unstage(keys)),
         ChangesCommand::Partial(key, selection) => {
@@ -324,11 +330,10 @@ fn prepare_changes_write(
             Ok(MutationAction::Discard { patches, mode })
         }
         ChangesCommand::Commit(draft) => {
-            if draft.amend && (state.amend_head.is_none() || state.amend_head != status.branch.oid)
-            {
-                return Err(ChangesNotice::Stale);
-            }
-            Ok(MutationAction::Commit(draft))
+            prepare_commit(state, status, draft).map(MutationAction::Commit)
+        }
+        ChangesCommand::CommitReviewed(draft) => {
+            prepare_commit(state, status, draft).map(MutationAction::CommitReviewed)
         }
         ChangesCommand::UndoCommit { expected_head } => {
             let expected_head = ObjectId::new(&expected_head).map_err(|_| ChangesNotice::Stale)?;
@@ -344,10 +349,22 @@ fn prepare_changes_write(
     }
 }
 
+fn prepare_commit(
+    state: &ChangesState,
+    status: &RepositoryStatus,
+    draft: gitrust_core::changes::CommitDraft,
+) -> Result<gitrust_core::changes::CommitDraft, ChangesNotice> {
+    if draft.amend && (state.amend_head.is_none() || state.amend_head != status.branch.oid) {
+        return Err(ChangesNotice::Stale);
+    }
+    Ok(draft)
+}
+
 fn failure(error: &GitError) -> ChangesNotice {
     match error {
         GitError::StaleSnapshot | GitError::RepositoryNotTrusted => ChangesNotice::Stale,
         GitError::AuthorRequired => ChangesNotice::AuthorRequired,
+        GitError::LargeObject => ChangesNotice::LargeObject,
         GitError::SigningFailed => ChangesNotice::SigningFailed,
         GitError::TrashUnavailable => ChangesNotice::TrashUnavailable,
         GitError::UnsupportedRepositoryFeature(_) | GitError::InvalidArgument(_) => {

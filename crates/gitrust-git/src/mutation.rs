@@ -354,6 +354,8 @@ pub enum MutationAction {
     Navigate(Box<crate::RefMutation>),
     /// Update the index from selected worktree paths.
     Stage(Vec<ChangeKey>),
+    /// Change the root ignore file.
+    Ignore(gitrust_core::changes::IgnoreEdit),
     /// Reset the selected entries in the index.
     Unstage(Vec<ChangeKey>),
     /// Apply only selected changes from an engine-issued patch.
@@ -372,6 +374,8 @@ pub enum MutationAction {
     },
     /// Commit the index or rewrite HEAD if explicitly requested.
     Commit(CommitDraft),
+    /// Commit after explicitly accepting the oversized blob warning.
+    CommitReviewed(CommitDraft),
     /// Soft-reset the latest commit on the active branch (`HEAD~1` or unborn on root commit).
     UndoLastCommit {
         /// Expected HEAD commit object ID for compare-and-swap protection.
@@ -390,10 +394,11 @@ impl fmt::Debug for MutationAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Stage(_) => "Stage",
+            Self::Ignore(_) => "Ignore",
             Self::Unstage(_) => "Unstage",
             Self::Partial { .. } => "Partial",
             Self::Discard { .. } => "Discard",
-            Self::Commit(_) => "Commit",
+            Self::Commit(_) | Self::CommitReviewed(_) => "Commit",
             Self::UndoLastCommit { .. } => "UndoLastCommit",
             Self::ResolveConflict { .. } => "ResolveConflict",
             Self::Navigate(_) => "Navigate",
@@ -407,6 +412,7 @@ impl Mutation {
             &self.action,
             MutationAction::Discard { .. }
                 | MutationAction::Commit(CommitDraft { amend: true, .. })
+                | MutationAction::CommitReviewed(CommitDraft { amend: true, .. })
                 | MutationAction::UndoLastCommit { .. }
                 | MutationAction::ResolveConflict { .. }
                 | MutationAction::Navigate(_)

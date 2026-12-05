@@ -11,8 +11,8 @@ use gitrust_core::changes::{
 };
 
 use crate::{
-    ChangePatch, CommitInfo, Mutation, MutationAction, RepoPath, Signature, change_rows,
-    history::parse_commit, model::records, mutation::path_operands,
+    ChangePatch, CommitInfo, Mutation, MutationAction, RepoPath, RepositoryStatus, Signature,
+    change_rows, history::parse_commit, model::records, mutation::path_operands,
 };
 
 use super::{
@@ -158,6 +158,7 @@ impl Runner<'_> {
         Ok(patches)
     }
 
+    #[allow(clippy::too_many_lines)] // Keep index transaction dispatch in one place.
     pub(super) fn mutate(
         &mut self,
         repo: &TrustedRepository,
@@ -173,6 +174,12 @@ impl Runner<'_> {
             ));
         }
         let width = prepared.width;
+        if let MutationAction::Ignore(change) = &mutation.action {
+            if self.worktree_status(repo, width, false)? != *mutation.expected {
+                return Err(GitError::StaleSnapshot);
+            }
+            return self.edit_ignore(repo, change);
+        }
         let cwd = repo
             .repository()
             .worktree()
@@ -204,7 +211,7 @@ impl Runner<'_> {
             )?;
         }
         match &mutation.action {
-            MutationAction::Navigate(_) => {
+            MutationAction::Navigate(_) | MutationAction::Ignore(_) => {
                 return Err(GitError::InvalidArgument("mutation dispatch"));
             }
             MutationAction::Stage(keys) => {
@@ -243,7 +250,10 @@ impl Runner<'_> {
                 self.discard(repo, &mut edit, patches, *mode, &rows, &head, width)?;
                 return Ok(TaskValue::Changed(None));
             }
-            MutationAction::Commit(draft) => {
+            MutationAction::Commit(draft) | MutationAction::CommitReviewed(draft) => {
+                if matches!(mutation.action, MutationAction::Commit(_)) {
+                    self.check_staged_size(cwd, &actual)?;
+                }
                 let id = self.commit(repo, &edit, &head, &rows, width, draft)?;
                 return Ok(TaskValue::Changed(Some(id)));
             }
@@ -261,6 +271,44 @@ impl Runner<'_> {
         self.control.check()?;
         edit.publish()?;
         Ok(TaskValue::Changed(None))
+    }
+
+    fn check_staged_size(&self, cwd: &Path, status: &RepositoryStatus) -> Result<(), GitError> {
+        let mut ids = std::collections::BTreeSet::new();
+        for entry in &status.entries {
+            if entry.index.is_some()
+                && entry.modes.is_some_and(|modes| modes[1] != 0o160_000)
+                && let Some(objects) = &entry.objects
+                && !objects[1].as_str().bytes().all(|byte| byte == b'0')
+            {
+                ids.insert(objects[1].as_str());
+            }
+        }
+        let mut input = ids.into_iter().collect::<Vec<_>>().join("\n");
+        input.push('\n');
+        if input.len() > 1 {
+            self.check_object_sizes(cwd, input.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_object_sizes(&self, cwd: &Path, ids: &[u8]) -> Result<(), GitError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let command =
+            GitCommandSpec::new(Builtin::CatFile).arg("--batch-check=%(objecttype) %(objectsize)");
+        let output = checked(self.run(Some(cwd), command, ids, self.limits)?, false)?;
+        for line in output.stdout.split(|&byte| byte == b'\n') {
+            if let Some(size) = line.strip_prefix(b"blob ") {
+                if crate::model::decimal::<u64>(size, "object size")? > self.large_object_limit {
+                    return Err(GitError::LargeObject);
+                }
+            } else if line.ends_with(b" missing") {
+                return Err(GitError::StaleSnapshot);
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

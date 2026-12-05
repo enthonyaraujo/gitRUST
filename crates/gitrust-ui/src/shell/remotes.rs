@@ -200,6 +200,7 @@ pub(super) struct RemoteUi {
     push: String,
     branch: String,
     track: bool,
+    large_push: bool,
     strategy: Integration,
     auth: AuthFields,
 }
@@ -598,6 +599,7 @@ impl RemoteUi {
         self.strategy = view.preference;
         self.auth = AuthFields::default();
         self.track = false;
+        self.large_push = false;
         self.dialog = Some((view.version, dialog));
     }
 
@@ -619,6 +621,17 @@ impl RemoteUi {
             ScrollArea::vertical()
                 .max_height((ui.ctx().content_rect().height() - 130.0).max(70.0))
                 .show(ui, |ui| {
+                    if view.notice == Some(RemoteNotice::LargeObject)
+                        && matches!(
+                            dialog,
+                            Dialog::Push(_) | Dialog::PushTags(_) | Dialog::ForcePush { .. }
+                        )
+                    {
+                        ui.checkbox(
+                            &mut self.large_push,
+                            l.local("Push blobs over 100 MiB", "Enviar blobs acima de 100 MiB"),
+                        );
+                    }
                     self.form(ui, view, &dialog, linked, l, p);
                 });
         };
@@ -920,6 +933,12 @@ impl RemoteUi {
         }
     }
 
+    fn push_auth(&mut self, remote: &Remote) -> Auth {
+        let mut auth = self.auth.take(remote.push.as_deref().is_some_and(ssh_url));
+        auth.allow_large_objects = self.large_push;
+        auth
+    }
+
     fn action(&mut self, dialog: Dialog) -> Action {
         let push = (!self.push.trim().is_empty()).then(|| self.push.trim().to_owned());
         match dialog {
@@ -956,10 +975,10 @@ impl RemoteUi {
                 remote.name,
                 self.auth.take(remote.fetch.as_deref().is_some_and(ssh_url)),
             ),
-            Dialog::PushTags(remote) => Action::PushTags(
-                remote.name,
-                self.auth.take(remote.push.as_deref().is_some_and(ssh_url)),
-            ),
+            Dialog::PushTags(remote) => {
+                let auth = self.push_auth(&remote);
+                Action::PushTags(remote.name, auth)
+            }
             Dialog::DeleteBranch(remote, branch) => Action::DeleteRemoteBranch {
                 remote: remote.name,
                 branch,
@@ -970,22 +989,28 @@ impl RemoteUi {
                 self.strategy,
                 self.auth.take(remote.fetch.as_deref().is_some_and(ssh_url)),
             ),
-            Dialog::Push(remote) => Action::Push {
-                remote: remote.name,
-                branch: self.branch.trim().to_owned(),
-                track: self.track,
-                auth: self.auth.take(remote.push.as_deref().is_some_and(ssh_url)),
-            },
+            Dialog::Push(remote) => {
+                let auth = self.push_auth(&remote);
+                Action::Push {
+                    remote: remote.name,
+                    branch: self.branch.trim().to_owned(),
+                    track: self.track,
+                    auth,
+                }
+            }
             Dialog::ForcePush {
                 remote,
                 branch,
                 expected_oid,
-            } => Action::ForcePushWithLease {
-                remote: remote.name,
-                branch,
-                expected_remote_oid: expected_oid,
-                auth: self.auth.take(remote.push.as_deref().is_some_and(ssh_url)),
-            },
+            } => {
+                let auth = self.push_auth(&remote);
+                Action::ForcePushWithLease {
+                    remote: remote.name,
+                    branch,
+                    expected_remote_oid: expected_oid,
+                    auth,
+                }
+            }
             Dialog::Abort => Action::AbortRebaseConfirmed,
         }
     }
@@ -1127,6 +1152,7 @@ pub(super) fn notice_text(notice: RemoteNotice, l: Language) -> &'static str {
             "Remote configuration updated.",
             "Configuração remota atualizada.",
         ),
+        N::LargeObject => l.local("A Git blob exceeds 100 MiB. Review the warning in Push to continue.", "Um blob Git excede 100 MiB. Revise o aviso na janela de push para continuar."),
         N::Fetched => l.local("Fetch completed.", "Fetch concluído."),
         N::BranchDeleted => l.local("Remote branch deleted.", "Branch remota excluída."),
         N::BranchDeletedRefreshRequired => l.local("Remote branch deleted. Fetch to refresh local tracking references.", "Branch remota excluída. Faça fetch para atualizar as referências locais."),

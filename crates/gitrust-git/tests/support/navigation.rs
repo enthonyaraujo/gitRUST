@@ -1439,3 +1439,113 @@ fn merge_tree_preview_isolates_objects_and_reports_remote_tracking_conflicts() {
     };
     assert_eq!(navigation.merge, MergeState::Active(target, 1));
 }
+
+#[test]
+fn root_ignore_rules_preserve_crlf_deduplicate_and_reject_symlinks() {
+    use gitrust_core::changes::{IgnoreEdit, IgnoreKind};
+    let fixture = Fixture::new(&[]);
+    let service = engine(EngineOptions::default());
+    let repo = trust(&service, fixture.path());
+    let apply = |edit| {
+        let expected = Arc::new(status(&service, &repo, false));
+        submit(
+            &service,
+            Request::Mutate(
+                repo.clone(),
+                Box::new(Mutation {
+                    expected,
+                    action: MutationAction::Ignore(edit),
+                }),
+            ),
+        )
+        .result
+    };
+    fixture.write(".gitignore", "old\r\n");
+    for kind in [
+        IgnoreKind::File,
+        IgnoreKind::File,
+        IgnoreKind::Extension,
+        IgnoreKind::Folder,
+    ] {
+        apply(IgnoreEdit::Append {
+            path: "cache/a[b].tmp".into(),
+            kind,
+        })
+        .expect("append ignore pattern");
+    }
+    let expected = "old\r\n/cache/a\\[b\\].tmp\r\n*.tmp\r\n/cache/\r\n";
+    assert!(
+        matches!(inspect(&service, &repo, Inspection::IgnoreFile), TaskValue::IgnoreFile(value) if value == expected)
+    );
+    assert!(matches!(
+        apply(IgnoreEdit::Replace {
+            expected: "out of date".into(),
+            text: "new".into()
+        }),
+        Err(GitError::StaleSnapshot)
+    ));
+    apply(IgnoreEdit::Replace {
+        expected: expected.into(),
+        text: "new\nrule\n".into(),
+    })
+    .expect("save reviewed text");
+    assert_eq!(
+        fs::read(fixture.path().join(".gitignore")).expect("saved file"),
+        b"new\r\nrule\r\n"
+    );
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().expect("outside root");
+        let target = outside.path().join("untouched");
+        fs::write(&target, "outside\n").expect("outside content");
+        fs::remove_file(fixture.path().join(".gitignore")).expect("remove fixture ignore");
+        std::os::unix::fs::symlink(&target, fixture.path().join(".gitignore")).expect("symlink");
+        assert!(
+            apply(IgnoreEdit::Append {
+                path: "new.tmp".into(),
+                kind: IgnoreKind::File
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&target).expect("outside content"), b"outside\n");
+    }
+}
+
+#[test]
+fn reviewed_large_blob_warning_uses_index_size_before_commit() {
+    let fixture = Fixture::new(&[]);
+    fixture.write("base", "base\n");
+    let previous = fixture.commit("base");
+    fixture.write("large", "x".repeat(65));
+    fixture.git(["add", "--", "large"]);
+    fixture.write("large", "small worktree content");
+    let service = engine(EngineOptions {
+        large_object_limit: 64,
+        ..EngineOptions::default()
+    });
+    let repo = trust(&service, fixture.path());
+    let request = |action| {
+        Request::Mutate(
+            repo.clone(),
+            Box::new(Mutation {
+                expected: Arc::new(status(&service, &repo, false)),
+                action,
+            }),
+        )
+    };
+    let draft = CommitDraft {
+        title: "Large data".into(),
+        author: author(),
+        ..CommitDraft::default()
+    };
+    assert!(matches!(
+        submit(&service, request(MutationAction::Commit(draft.clone()))).result,
+        Err(GitError::LargeObject)
+    ));
+    assert_eq!(fixture.oid("HEAD"), previous);
+    assert!(matches!(
+        submit(&service, request(MutationAction::CommitReviewed(draft))).result,
+        Ok(TaskValue::Changed(Some(_)))
+    ));
+    assert_eq!(fixture.git(["show", "HEAD:large"]).stdout.len(), 65);
+}

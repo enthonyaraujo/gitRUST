@@ -284,6 +284,10 @@ pub struct ChangesIntent {
 /// Changes workspace commands.
 #[derive(Clone)]
 pub enum ChangesCommand {
+    /// Read the root ignore file for editing.
+    LoadIgnore,
+    /// Change the root ignore file.
+    Ignore(IgnoreEdit),
     /// Load a file preview.
     Preview(ChangeKey),
     /// Stage selected paths.
@@ -309,6 +313,8 @@ pub enum ChangesCommand {
     LoadAuthor,
     /// Save the specified commit draft.
     Commit(CommitDraft),
+    /// Commit after confirming the oversized blob warning.
+    CommitReviewed(CommitDraft),
     /// Soft-reset the latest commit on the active branch and restore its message.
     UndoCommit {
         /// Expected HEAD commit object ID.
@@ -323,6 +329,23 @@ pub enum ChangesCommand {
     },
     /// Open a specific repository-relative file in the configured external editor.
     OpenInEditor(PathBuf),
+}
+
+/// An edit of the root ignore file.
+#[derive(Clone, Debug)]
+pub enum IgnoreEdit {
+    /// Replace a previously read file using exact text as a precondition.
+    Replace { expected: String, text: String },
+    /// Add a literal, repository-relative ignore pattern.
+    Append { path: PathBuf, kind: IgnoreKind },
+}
+
+/// Pattern generated from a selected file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IgnoreKind {
+    File,
+    Extension,
+    Folder,
 }
 
 /// Non-sensitive terminal feedback.
@@ -340,6 +363,8 @@ pub enum ChangesNotice {
     AuthorRequired,
     /// Explicit signing did not succeed.
     SigningFailed,
+    /// An oversized Git blob needs explicit approval.
+    LargeObject,
     /// OS Trash could not accept the discarded untracked file(s); permanent deletion requires explicit fallback confirmation.
     TrashUnavailable,
     /// Git rejected an unsupported or unsafe operation.
@@ -372,6 +397,8 @@ pub struct ChangesView {
     pub rows: Arc<[ChangedPath]>,
     /// Worker-prepared patch.
     pub preview: Option<Arc<ChangePreview>>,
+    /// Reviewed root ignore file text.
+    pub ignore_text: Option<Arc<str>>,
     /// Confirmation content for destructive work.
     pub discard: Option<Arc<DiscardReview>>,
     /// Draft prefill from local Git, if requested.

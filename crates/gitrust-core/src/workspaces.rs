@@ -200,6 +200,8 @@ pub enum WorkspaceIssue {
     InvalidInput,
     /// A creation destination is occupied.
     DestinationExists,
+    /// The destination would nest a repository.
+    NestedRepository,
     /// The operation was cancelled.
     Cancelled,
     /// An operation failed and can be retried.
@@ -210,6 +212,16 @@ pub enum WorkspaceIssue {
     FolderActionFailed,
     /// External desktop tool is unavailable or could not be opened.
     DesktopToolFailed,
+}
+
+/// Optional starter files and explicit initial commit identity.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RepositoryTemplates {
+    pub readme: bool,
+    pub ignore: bool,
+    pub attributes: bool,
+    pub license_holder: Option<String>,
+    pub initial_author: Option<crate::changes::CommitAuthor>,
 }
 
 /// Data consumed by the repository workspace view.
@@ -302,6 +314,7 @@ pub enum RepositoryAction {
     Create {
         destination: PathBuf,
         branch: String,
+        templates: RepositoryTemplates,
     },
     /// Clone from an explicitly submitted public URL.
     Clone { destination: PathBuf, url: String },

@@ -828,6 +828,9 @@ impl Runner<'_> {
             remote.fetch.as_deref()
         })?;
         self.validate_ref_namespace(repo, "refs/tags", None)?;
+        if push {
+            self.check_push_size(repo.repository().location(), &remote.name, "--tags", auth)?;
+        }
         let command = if push {
             GitCommandSpec::new(Builtin::Push).args([
                 "--atomic",
@@ -992,6 +995,7 @@ impl Runner<'_> {
         {
             return Err(GitError::StaleSnapshot);
         }
+        self.check_push_size(cwd, &remote.name, head.as_str(), auth)?;
         let refspec = format!("{}:refs/heads/{target}", head.as_str());
         let mut command = GitCommandSpec::new(Builtin::Push).args([
             "--porcelain",
@@ -1029,6 +1033,30 @@ impl Runner<'_> {
                 RemoteNotice::Pushed
             },
         ))
+    }
+
+    fn check_push_size(
+        &self,
+        cwd: &Path,
+        remote: &str,
+        source: &str,
+        auth: &Auth,
+    ) -> Result<(), GitError> {
+        if auth.allow_large_objects {
+            return Ok(());
+        }
+        remote_name(remote)?;
+        let tracking = format!("--remotes={remote}");
+        let command = GitCommandSpec::new(Builtin::RevList).args([
+            "--objects",
+            "--no-object-names",
+            source,
+            "--not",
+            &tracking,
+            "--",
+        ]);
+        let objects = self.checked_local(cwd, command)?;
+        self.check_object_sizes(cwd, &objects.stdout)
     }
 
     fn pull(

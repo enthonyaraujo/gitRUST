@@ -14,6 +14,7 @@ use crate::{GitError, ReferenceName, command::has_nul, model::allowed_path};
 pub struct CreateRepository {
     pub(crate) path: PathBuf,
     pub(crate) branch: String,
+    pub(crate) templates: gitrust_core::workspaces::RepositoryTemplates,
 }
 
 impl CreateRepository {
@@ -28,7 +29,21 @@ impl CreateRepository {
             return Err(GitError::InvalidArgument("initial branch"));
         }
         ReferenceName::new(format!("refs/heads/{branch}"))?;
-        Ok(Self { path, branch })
+        Ok(Self {
+            path,
+            branch,
+            templates: gitrust_core::workspaces::RepositoryTemplates::default(),
+        })
+    }
+
+    /// Attach optional starter files and the initial commit identity.
+    #[must_use]
+    pub fn with_templates(
+        mut self,
+        templates: gitrust_core::workspaces::RepositoryTemplates,
+    ) -> Self {
+        self.templates = templates;
+        self
     }
 }
 

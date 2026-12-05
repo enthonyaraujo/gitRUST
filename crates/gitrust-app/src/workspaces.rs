@@ -532,10 +532,12 @@ impl Coordinator {
             RepositoryAction::Create {
                 destination,
                 branch,
+                templates,
             } => {
                 let request = std::path::absolute(&destination)
                     .map_err(GitError::Io)
-                    .and_then(|path| CreateRepository::new(path, branch));
+                    .and_then(|path| CreateRepository::new(path, branch))
+                    .map(|request| request.with_templates(templates));
                 match request {
                     Ok(request) => {
                         self.start(
@@ -1059,6 +1061,7 @@ fn issue(error: &GitError) -> WorkspaceIssue {
         | GitError::RepositoryNotTrusted
         | GitError::UnsupportedRepositoryFeature(_) => WorkspaceIssue::Security,
         GitError::InvalidArgument(_) | GitError::InvalidReference => WorkspaceIssue::InvalidInput,
+        GitError::NestedRepository => WorkspaceIssue::NestedRepository,
         GitError::DestinationExists => WorkspaceIssue::DestinationExists,
         GitError::Cancelled => WorkspaceIssue::Cancelled,
         _ => WorkspaceIssue::OperationFailed,
@@ -1350,6 +1353,7 @@ mod integration_tests {
         service.send(RepositoryAction::Create {
             destination: path.to_owned(),
             branch: "main".into(),
+            templates: gitrust_core::workspaces::RepositoryTemplates::default(),
         });
         let view = until(service, |view| view.activity == Activity::Trust);
         let candidate = view.candidate.expect("a prepared candidate");

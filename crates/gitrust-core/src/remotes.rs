@@ -35,6 +35,8 @@ pub struct Auth {
     pub ca: Option<PathBuf>,
     pub known_hosts: Option<PathBuf>,
     pub identity: Option<PathBuf>,
+    /// Explicit approval to push oversized Git blobs.
+    pub allow_large_objects: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,6 +62,7 @@ pub enum RemoteNotice {
     Pushed,
     PushedWithoutTracking,
     BranchDeleted,
+    LargeObject,
     BranchDeletedRefreshRequired,
     UpToDate,
     Integrated,

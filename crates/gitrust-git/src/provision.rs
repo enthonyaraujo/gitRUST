@@ -4,7 +4,8 @@ use std::{
 };
 
 use crate::{
-    CloneRepository, HeadState, RepositoryCandidate, model::allowed_path, process::Policy,
+    CloneRepository, CreateRepository, HeadState, RepositoryCandidate, model::allowed_path,
+    process::Policy,
 };
 
 use super::{
@@ -13,7 +14,7 @@ use super::{
 
 #[derive(Clone, Copy)]
 pub(super) enum Operation<'a> {
-    Init(&'a str),
+    Init(&'a CreateRepository),
     Clone(&'a CloneRepository),
 }
 
@@ -37,7 +38,9 @@ impl Runner<'_> {
         let private = builder.tempdir_in(parent).map_err(GitError::io)?;
         let working = private.path().join("repository");
         match operation {
-            Operation::Init(branch) => {
+            Operation::Init(request) => {
+                reject_nested(parent)?;
+                let branch = &request.branch;
                 let command = GitCommandSpec::new(Builtin::Init)
                     .arg("--quiet")
                     .arg("--template=")
@@ -45,6 +48,7 @@ impl Runner<'_> {
                     .arg("--")
                     .arg(git_path(&working));
                 checked(self.run(None, command, &[], self.limits)?, false)?;
+                self.initialize_templates(&working, request)?;
             }
             Operation::Clone(request) => self.clone_metadata(&working, request)?,
         }
@@ -65,6 +69,64 @@ impl Runner<'_> {
         Ok(TaskValue::Provisioned(
             prepared.repository().published_worktree(destination),
         ))
+    }
+
+    fn initialize_templates(
+        &self,
+        working: &Path,
+        request: &CreateRepository,
+    ) -> Result<(), GitError> {
+        let templates = &request.templates;
+        let name = request
+            .path
+            .file_name()
+            .ok_or(GitError::InvalidArgument("repository name"))?;
+        if templates.readme {
+            write_template(
+                working,
+                "README.md",
+                &format!("# {}\n", name.to_string_lossy()),
+            )?;
+        }
+        if templates.ignore {
+            write_template(working, ".gitignore", "/target/\n.DS_Store\nThumbs.db\n")?;
+        }
+        if templates.attributes {
+            write_template(working, ".gitattributes", "* text=auto\n")?;
+        }
+        if let Some(holder) = &templates.license_holder {
+            let holder = holder.trim();
+            if holder.is_empty() || holder.len() > 200 || holder.chars().any(char::is_control) {
+                return Err(GitError::InvalidArgument("license copyright holder"));
+            }
+            let mit = include_str!("../../../LICENSE").replacen("gitRUST Contributors", holder, 1);
+            write_template(working, "LICENSE", &mit)?;
+        }
+        if let Some(author) = &templates.initial_author {
+            let identity = super::write::identity(author, None)?;
+            self.checked_local(
+                working,
+                GitCommandSpec::new(Builtin::Add).args(["--all", "--", "."]),
+            )?;
+            checked(
+                self.run_policy(
+                    Some(working),
+                    GitCommandSpec::new(Builtin::Commit).args([
+                        "--no-gpg-sign",
+                        "--allow-empty",
+                        "-m",
+                        "Initial commit",
+                        "--",
+                    ]),
+                    &[],
+                    self.limits,
+                    Policy::Author(&identity, crate::process::SigningEnv::None),
+                    &["-c".into(), "maintenance.auto=false".into()],
+                )?,
+                false,
+            )?;
+        }
+        Ok(())
     }
 
     fn clone_metadata(&self, working: &Path, request: &CloneRepository) -> Result<(), GitError> {
@@ -112,6 +174,33 @@ impl Runner<'_> {
         }
         Ok(())
     }
+}
+
+fn write_template(dir: &Path, name: &str, text: &str) -> Result<(), GitError> {
+    use std::io::Write as _;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(name))
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .map_err(GitError::io)
+}
+
+fn reject_nested(parent: &Path) -> Result<(), GitError> {
+    for ancestor in parent.ancestors() {
+        match fs::symlink_metadata(ancestor.join(".git")) {
+            Ok(_) => return Err(GitError::NestedRepository),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(GitError::io(error)),
+        }
+        if ancestor.join("HEAD").is_file()
+            && ancestor.join("objects").is_dir()
+            && ancestor.join("refs").is_dir()
+        {
+            return Err(GitError::NestedRepository);
+        }
+    }
+    Ok(())
 }
 
 fn resolve_destination(destination: &Path) -> Result<PathBuf, GitError> {

@@ -412,7 +412,11 @@ impl Worker {
                     | RemoteAction::PushTags(_, current)
                     | RemoteAction::Pull(_, _, current)
                     | RemoteAction::DeleteRemoteBranch { auth: current, .. }
-                    | RemoteAction::Push { auth: current, .. } => *current = auth,
+                    | RemoteAction::Push { auth: current, .. } => {
+                        let reviewed = current.allow_large_objects;
+                        *current = auth;
+                        current.allow_large_objects = reviewed;
+                    }
                     _ => return Err(Notice::InvalidInput),
                 }
                 return Ok(Effect::Remote { workspace, intent });

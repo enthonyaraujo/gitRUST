@@ -122,6 +122,15 @@ impl ChangesUi {
             .exact_size(33.0)
             .frame(c::panel(p.surface, 1))
             .show(ui, |ui| {
+                if view.notice == Some(gitrust_core::changes::ChangesNotice::LargeObject) {
+                    ui.checkbox(
+                        &mut self.large_commit,
+                        l.local(
+                            "Commit with blobs over 100 MiB",
+                            "Fazer commit com blobs acima de 100 MiB",
+                        ),
+                    );
+                }
                 commit_button(ui, branch, self.draft.amend, valid, l, p)
             })
             .inner;
@@ -143,7 +152,7 @@ impl ChangesUi {
             self.amend_confirmation = self.seen_version;
             return None;
         }
-        commit.then(|| ChangesCommand::Commit(self.make_draft()))
+        commit.then(|| self.commit_command())
     }
 
     fn composer_fields(&mut self, ui: &mut Ui, l: Language, p: Palette) {

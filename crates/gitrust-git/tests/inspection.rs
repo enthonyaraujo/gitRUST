@@ -2760,3 +2760,53 @@ mod navigation;
 #[cfg(target_os = "linux")]
 #[path = "support/remotes.rs"]
 mod remotes;
+
+#[test]
+fn repository_templates_publish_initial_commit_and_guard_nested_destinations() {
+    use gitrust_core::{changes::CommitAuthor, workspaces::RepositoryTemplates};
+    use gitrust_git::CreateRepository;
+    let space = tempfile::tempdir().expect("destination parent");
+    let destination = space.path().join("sample");
+    let service = engine(EngineOptions::default());
+    let create = CreateRepository::new(destination.clone(), "main".into())
+        .expect("create")
+        .with_templates(RepositoryTemplates {
+            readme: true,
+            ignore: true,
+            attributes: true,
+            license_holder: Some("Fixture Owner".into()),
+            initial_author: Some(CommitAuthor {
+                name: "Fixture".into(),
+                email: "test@example.invalid".into(),
+            }),
+        });
+    assert!(matches!(
+        submit(&service, Request::Create(create)).result,
+        Ok(TaskValue::Provisioned(_))
+    ));
+    let git = |args: &[&str]| {
+        fixture_command(&destination)
+            .args(args)
+            .output()
+            .expect("inspect template repo")
+    };
+    assert_eq!(
+        git(&["log", "-1", "--format=%s"]).stdout,
+        b"Initial commit\n"
+    );
+    assert_eq!(git(&["show", "HEAD:README.md"]).stdout, b"# sample\n");
+    assert!(git(&["show", "HEAD:.gitignore"]).status.success());
+    assert!(git(&["show", "HEAD:.gitattributes"]).status.success());
+    assert!(
+        String::from_utf8_lossy(&git(&["show", "HEAD:LICENSE"]).stdout)
+            .contains("Copyright (c) Fixture Owner")
+    );
+    let nested = destination.join("nested");
+    let request =
+        CreateRepository::new(nested.clone(), "main".into()).expect("syntactically valid");
+    assert!(matches!(
+        submit(&service, Request::Create(request)).result,
+        Err(GitError::NestedRepository)
+    ));
+    assert!(!nested.exists());
+}

@@ -105,6 +105,8 @@ pub enum Inspection {
         /// Optional literal path filter.
         path: Option<RepoPath>,
     },
+    /// Read the root ignore file for the editor.
+    IgnoreFile,
     /// Exact patch bytes and typed hunks for one workspace file.
     Change(ChangeKey),
     /// Capture all paths and content for a discard review.

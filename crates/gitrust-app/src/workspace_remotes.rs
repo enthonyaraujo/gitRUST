@@ -205,6 +205,7 @@ impl Coordinator {
             Err(GitError::Remote(notice)) => notice,
             Err(GitError::Cancelled) => RemoteNotice::Cancelled,
             Err(GitError::Timeout) => RemoteNotice::Timeout,
+            Err(GitError::LargeObject) => RemoteNotice::LargeObject,
             Err(GitError::StaleSnapshot) => RemoteNotice::Stale,
             Err(GitError::MergeDirty) => RemoteNotice::Dirty,
             Err(
