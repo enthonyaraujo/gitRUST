@@ -1749,7 +1749,12 @@ mod writes {
         index.write_all(&[0; 20]).expect("skip checksum marker");
         assert!(index.metadata().expect("index size").len() > u64::from(bytes));
         drop(index);
-        let engine = engine(EngineOptions::default());
+        // The fixture checks the index size limit. Give the hosted Windows
+        // runner time to scan the 64 MiB index and its transactional copy.
+        let engine = engine(EngineOptions {
+            timeout: std::time::Duration::from_secs(120),
+            ..EngineOptions::default()
+        });
         let repo = trust(&engine, fixture.path());
         fixture.write("tracked", b"updated\n");
         write(

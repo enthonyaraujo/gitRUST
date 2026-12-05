@@ -4,7 +4,7 @@ use gitrust_git::{
     CloneRepository, RebaseProof, RemoteEndpoint, RemoteRequest, RemoteResult, RemoteSnapshot,
 };
 use std::{
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     process::{Child, Stdio},
     sync::Arc,
     thread,
@@ -684,37 +684,7 @@ fn push_keeps_signed_object_bytes_and_rebase_refuses_to_replace_them() {
         RemoteAction::Upstream("origin".into(), "main".into()),
     );
     let (local, _) = diverge(&fixture, &server, false);
-    let keys = tempfile::tempdir().expect("ephemeral signing key directory");
-    let key = keys.path().join("signing-key");
-    let output = Command::new(&keygen)
-        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-        .arg(&key)
-        .output()
-        .expect("create ephemeral signing key");
-    assert!(output.status.success());
-    let output = fixture_command(fixture.path())
-        .env("TMPDIR", keys.path())
-        .args([
-            "-c",
-            "gpg.format=ssh",
-            "-c",
-            &format!("gpg.ssh.program={}", keygen.display()),
-            "-c",
-            &format!("user.signingkey={}", key.display()),
-            "commit",
-            "--allow-empty",
-            "-S",
-            "-m",
-            "signed local work",
-        ])
-        .output()
-        .expect("sign isolated fixture commit");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let signed = fixture.oid("HEAD");
+    let signed = sign_fixture_head(&fixture, &keygen, &local);
     assert_ne!(signed, local);
     assert_eq!(
         run(&engine, &repo, pull(Integration::Rebase, server.auth())),
@@ -739,6 +709,63 @@ fn push_keeps_signed_object_bytes_and_rebase_refuses_to_replace_them() {
         fixture.git(["cat-file", "commit", signed.as_str()]).stdout
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("BEGIN SSH SIGNATURE"));
+}
+
+fn sign_fixture_head(fixture: &Fixture, keygen: &Path, local: &ObjectId) -> ObjectId {
+    // Exercise transport against a genuinely signed commit independently of
+    // Git's platform-specific subprocess environment for signing.
+    let keys = tempfile::tempdir().expect("ephemeral signing key directory");
+    let key = keys.path().join("signing-key");
+    let output = Command::new(keygen)
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key)
+        .output()
+        .expect("create ephemeral signing key");
+    assert!(output.status.success());
+    let unsigned = fixture.git(["cat-file", "commit", local.as_str()]).stdout;
+    let message = keys.path().join("commit");
+    fs::write(&message, &unsigned).expect("unsigned commit bytes");
+    let output = Command::new(keygen)
+        .args(["-Y", "sign", "-n", "git", "-f"])
+        .arg(&key)
+        .arg(&message)
+        .output()
+        .expect("sign isolated fixture commit");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let signature = fs::read_to_string(message.with_extension("sig")).expect("SSH signature");
+    let header_end = unsigned
+        .windows(2)
+        .position(|pair| pair == b"\n\n")
+        .expect("header boundary");
+    let mut signed = unsigned[..=header_end].to_vec();
+    for (number, line) in signature.lines().enumerate() {
+        signed.extend_from_slice(if number == 0 { b"gpgsig " } else { b" " });
+        signed.extend_from_slice(line.as_bytes());
+        signed.push(b'\n');
+    }
+    signed.extend_from_slice(&unsigned[header_end + 1..]);
+    let mut child = fixture_command(fixture.path())
+        .args(["hash-object", "-w", "-t", "commit", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("store signed fixture commit");
+    child
+        .stdin
+        .take()
+        .expect("commit input")
+        .write_all(&signed)
+        .expect("write signed commit bytes");
+    let output = child.wait_with_output().expect("signed object result");
+    assert!(output.status.success());
+    let hash = std::str::from_utf8(&output.stdout).expect("ASCII Git ID");
+    let signed = ObjectId::new(hash.trim()).expect("signed commit ID");
+    fixture.git(["update-ref", "HEAD", signed.as_str(), local.as_str()]);
+    signed
 }
 
 #[test]
