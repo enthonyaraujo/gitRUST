@@ -344,6 +344,7 @@ jobs:
           set -euo pipefail
           gh release create "$GITHUB_REF_NAME" \
             dist/release/* \
+            --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "gitRUST ${GITHUB_REF_NAME}" \
             --generate-notes
