@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.enthonyaraujo.gitrust</id>
+  <name>gitRUST</name>
+  <summary>Native Rust desktop Git client</summary>
+  <summary xml:lang="pt_BR">Cliente Git nativo para desktop escrito em Rust</summary>
+
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+
+  <developer id="io.github.enthonyaraujo">
+    <name>Enthony Araujo de Oliveira</name>
+  </developer>
+
+  <description>
+    <p>
+      gitRUST is an independent, free, and open-source native desktop Git client
+      written in Rust with egui, eframe, and wgpu. It provides a lightweight,
+      responsive workflow for inspecting repositories, staging files, hunks, and
+      lines, reviewing unified and split diffs, managing branches and tags, and
+      working with GitHub without an embedded browser runtime.
+    </p>
+    <p>
+      Security and privacy are built in by default: untrusted repositories are
+      isolated against malicious hooks and configuration directives, subprocesses
+      are invoked without a shell, credentials stay in native OS vaults, and
+      telemetry is disabled.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">gitrust.desktop</launchable>
+
+  <url type="homepage">https://github.com/enthonyaraujo/gitRUST</url>
+  <url type="bugtracker">https://github.com/enthonyaraujo/gitRUST/issues</url>
+  <url type="vcs-browser">https://github.com/enthonyaraujo/gitRUST</url>
+
+  <provides>
+    <binary>gitrust</binary>
+  </provides>
+
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+
+  <recommends>
+    <display_length compare="ge">1024</display_length>
+  </recommends>
+
+  <categories>
+    <category>Development</category>
+    <category>RevisionControl</category>
+  </categories>
+
+  <keywords>
+    <keyword>git</keyword>
+    <keyword>version-control</keyword>
+    <keyword>repository</keyword>
+    <keyword>diff</keyword>
+    <keyword>github</keyword>
+  </keywords>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.1.0~alpha.0" date="2026-12-07" type="development">
+      <description>
+        <p>
+          Pre-release Linux Tier 1 packaging and Stage D validation candidate
+          for the upcoming 1.0.0 release.
+        </p>
+      </description>
+    </release>
+  </releases>
+</component>

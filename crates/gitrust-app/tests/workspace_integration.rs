@@ -79,3 +79,34 @@ fn ssh_bridge_requires_an_explicit_flag_and_a_valid_endpoint() {
         .output();
     assert!(rejected.is_ok_and(|output| !output.status.success()));
 }
+
+#[test]
+#[allow(clippy::expect_used)]
+fn linux_packaging_metadata_matches_embedded_branding() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root");
+    let embedded =
+        std::fs::read(manifest_dir.join("assets/gitrust-256.png")).expect("embedded 256x256 icon");
+    let packaged = std::fs::read(
+        workspace_root.join("packaging/linux/icons/hicolor/256x256/apps/gitrust.png"),
+    )
+    .expect("packaged 256x256 icon");
+    assert_eq!(embedded, packaged);
+
+    let desktop = std::fs::read_to_string(workspace_root.join("packaging/linux/gitrust.desktop"))
+        .expect("desktop entry");
+    assert!(desktop.contains(&format!("Exec={PACKAGE_NAME}")));
+    assert!(desktop.contains(&format!("Icon={PACKAGE_NAME}")));
+    assert!(desktop.contains(&format!("StartupWMClass={PACKAGE_NAME}")));
+
+    let metainfo = std::fs::read_to_string(
+        workspace_root.join("packaging/linux/io.github.enthonyaraujo.gitrust.metainfo.xml"),
+    )
+    .expect("AppStream metainfo");
+    assert!(metainfo.contains("<id>io.github.enthonyaraujo.gitrust</id>"));
+    assert!(metainfo.contains("<launchable type=\"desktop-id\">gitrust.desktop</launchable>"));
+    assert!(metainfo.contains(&format!("<binary>{PACKAGE_NAME}</binary>")));
+}

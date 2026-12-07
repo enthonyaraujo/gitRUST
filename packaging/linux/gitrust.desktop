@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=gitRUST
+GenericName=Git Client
+GenericName[pt_BR]=Cliente Git
+Comment=Native Rust desktop Git client
+Comment[pt_BR]=Cliente Git nativo para desktop escrito em Rust
+Exec=gitrust
+Icon=gitrust
+Terminal=false
+Categories=Development;RevisionControl;
+Keywords=git;version-control;repository;commit;diff;github;
+StartupNotify=true
+StartupWMClass=gitrust

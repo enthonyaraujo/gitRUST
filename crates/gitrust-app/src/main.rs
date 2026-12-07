@@ -29,6 +29,9 @@ use gitrust_ui::{Desktop, DiagnosticView, Language, UiOptions};
 /// Build-time package version sourced directly from `Cargo.toml`.
 const CARGO_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Embedded 256×256 PNG application icon matching the native graphite/copper product mark.
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/gitrust-256.png");
+
 /// Default resize target exercised during `--smoke-test` when no custom size is supplied.
 ///
 /// Chosen to stay within `960×540` logical desktop bounds (`1920×1080` at `200%` `HiDPI`).
@@ -592,6 +595,21 @@ impl eframe::App for GitRustApp {
     }
 }
 
+fn load_app_icon() -> Option<egui::IconData> {
+    let image = image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png)
+        .ok()?
+        .into_rgba8();
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(egui::IconData {
+        rgba: image.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn build_native_options(
     initial_size_override: Option<[f32; 2]>,
     layout: WorkspaceLayout,
@@ -608,7 +626,7 @@ fn build_native_options(
 
     let initial_size =
         initial_size_override.unwrap_or([f32::from(layout.width), f32::from(layout.height)]);
-    let viewport = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
         .with_title(metadata.window_title())
         .with_decorations(true)
         .with_app_id(PACKAGE_NAME)
@@ -621,6 +639,9 @@ fn build_native_options(
         }))
         .with_maximized(layout.maximized)
         .with_resizable(true);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
 
     eframe::NativeOptions {
         viewport,
@@ -864,5 +885,23 @@ mod tests {
         assert!(parse_launch_mode(["gitrust", "--smoke-screenshot"]).is_err());
         assert!(parse_launch_mode(["gitrust", "--scale", "101"]).is_err());
         assert!(parse_launch_mode(["gitrust", "--unknown"]).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn embedded_app_icon_decodes_and_attaches_to_viewport() {
+        let icon = load_app_icon().expect("embedded PNG icon must decode");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        assert!(icon.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+
+        let options = build_native_options(None, WorkspaceLayout::default());
+        let attached = options
+            .viewport
+            .icon
+            .expect("viewport must include embedded application icon");
+        assert_eq!(attached.width, 256);
+        assert_eq!(attached.height, 256);
     }
 }
