@@ -24,3 +24,6 @@ Thumbs.db
 
 # Derived local indices
 /graphify-out/
+
+# Local agent handoff state
+/HANDOFF.md

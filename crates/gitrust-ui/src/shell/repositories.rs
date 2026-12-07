@@ -1,9 +1,12 @@
+mod clone_picker;
 mod landing;
+
+use clone_picker::{Picker as ClonePicker, Source as CloneSource};
 
 use std::path::{Component, Path, PathBuf};
 
 use egui::{Button, Id, RichText, ScrollArea, ThemePreference, Ui};
-use gitrust_core::github::RepositoryKey;
+use gitrust_core::github::{self, RepositoryKey};
 use gitrust_core::remotes::{Auth, Credential, Remote, RemoteAction, RemoteIntent};
 use gitrust_core::workspaces::{
     Activity, Appearance, Checkout, DesktopTool, Locale, Preferences, ProvisionKind,
@@ -18,6 +21,13 @@ use crate::{
     i18n::{Language, Text},
     theme::{Palette, weight},
 };
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ToolbarRemote<'a> {
+    Push(&'a Remote, u64),
+    Pull(&'a Remote, u64),
+    Diverged(&'a Remote, u64, u64),
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum FormKind {
@@ -35,6 +45,9 @@ struct Form {
     branch: String,
     url: String,
     auth: super::remotes::AuthFields,
+    templates: gitrust_core::workspaces::RepositoryTemplates,
+    clone_picker: Option<ClonePicker>,
+    clone_pending: bool,
 }
 
 impl std::fmt::Debug for Form {
@@ -53,13 +66,16 @@ impl Form {
             chosen: None,
             name: String::new(),
             suggested: String::new(),
-            branch: "main".to_owned(),
+            branch: String::new(),
             url: String::new(),
             auth: super::remotes::AuthFields::default(),
+            templates: gitrust_core::workspaces::RepositoryTemplates::default(),
+            clone_picker: None,
+            clone_pending: false,
         }
     }
 
-    fn action(&self) -> Option<RepositoryAction> {
+    fn destination(&self) -> Option<PathBuf> {
         if self.path.is_empty() {
             return None;
         }
@@ -67,45 +83,63 @@ impl Form {
             .chosen
             .clone()
             .unwrap_or_else(|| PathBuf::from(&self.path));
+        if self.kind == FormKind::Open {
+            return Some(path);
+        }
+        let name = Path::new(&self.name);
+        if !matches!(name.components().next(), Some(Component::Normal(_)))
+            || name.components().count() != 1
+            || name.file_name().and_then(|value| value.to_str()) != Some(self.name.as_str())
+        {
+            return None;
+        }
+        Some(path.join(name))
+    }
+
+    fn action(&self, github: &github::View) -> Option<RepositoryAction> {
+        let destination = self.destination()?;
         match self.kind {
-            FormKind::Open => Some(RepositoryAction::Open(path)),
-            FormKind::Create | FormKind::Clone => {
-                let name = Path::new(&self.name);
-                if !matches!(name.components().next(), Some(Component::Normal(_)))
-                    || name.components().count() != 1
-                    || name.file_name().and_then(|value| value.to_str()) != Some(self.name.as_str())
-                {
-                    return None;
-                }
-                let destination = path.join(name);
-                if self.kind == FormKind::Create {
-                    (!self.branch.is_empty()).then(|| RepositoryAction::Create {
-                        destination,
-                        branch: self.branch.clone(),
-                    })
-                } else {
-                    (!self.url.is_empty()).then(|| RepositoryAction::Clone {
-                        destination,
-                        url: self.url.clone(),
-                    })
-                }
-            }
+            FormKind::Open => Some(RepositoryAction::Open(destination)),
+            FormKind::Create => Some(RepositoryAction::Create {
+                destination,
+                branch: self.branch.clone(),
+                templates: self.templates.clone(),
+            }),
+            FormKind::Clone if self.github_source() => self
+                .clone_picker
+                .as_ref()?
+                .action(destination, github)
+                .map(RepositoryAction::Github),
+            FormKind::Clone => (!self.url.trim().is_empty()).then(|| RepositoryAction::Clone {
+                destination,
+                url: self.url.trim().to_owned(),
+            }),
+        }
+    }
+
+    fn github_source(&self) -> bool {
+        self.clone_picker
+            .as_ref()
+            .is_some_and(|picker| picker.source == CloneSource::Github)
+    }
+
+    fn suggest_name(&mut self, name: &str) {
+        if self.name.is_empty() || self.name == self.suggested {
+            name.clone_into(&mut self.name);
+            self.suggested.clone_from(&self.name);
         }
     }
 
     fn suggest(&mut self) {
-        if !self.name.is_empty() && self.name != self.suggested {
-            return;
-        }
-        let url = self.url.trim_end_matches('/');
+        let url = self.url.trim().trim_end_matches('/');
         let name = url.rsplit(['/', ':']).next().unwrap_or("");
         let name = name.strip_suffix(".git").unwrap_or(name);
         if name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
         {
-            self.name = name.to_owned();
-            self.suggested.clone_from(&self.name);
+            let suggested = name.to_owned();
+            self.suggest_name(&suggested);
         }
     }
 }
@@ -141,19 +175,192 @@ pub(super) fn single_pane(ui: &Ui) -> bool {
     ui.available_width() < 500.0 || ui.available_height() < 223.0
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum BranchTab {
+    #[default]
+    Branches,
+    PullRequests,
+}
+
+#[derive(Default)]
+struct BranchPulls {
+    context: Option<(github::AccountId, RepositoryKey)>,
+    check_scope: Option<(RepositoryKey, String)>,
+}
+
+impl std::fmt::Debug for BranchPulls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BranchPulls")
+    }
+}
+
+impl BranchPulls {
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        view: &github::View,
+        l: Language,
+        p: Palette,
+    ) -> Option<github::Action> {
+        let (account, repo) = view.active.zip(view.workspace_repo.as_ref())?;
+        let context = Some((account, repo.clone()));
+        let scoped = view.pull_repository.as_ref() == Some(repo)
+            && view.pull_filter == github::PullFilter::Open;
+        if self.context != context && !view.busy {
+            self.context = context;
+            self.check_scope = None;
+            if !scoped {
+                return Some(github::Action::Pulls {
+                    repository: repo.clone(),
+                    state: github::PullFilter::Open,
+                    page: 1,
+                });
+            }
+        }
+        let mut action = None;
+        ui.horizontal_wrapped(|ui| {
+            let load = |page| github::Action::Pulls {
+                repository: repo.clone(),
+                state: github::PullFilter::Open,
+                page,
+            };
+            if ui
+                .add_enabled(!view.busy, Button::new(l.local("Refresh", "Atualizar")))
+                .clicked()
+            {
+                action = Some(load(1));
+            }
+            if let Some(page) = view.pull_page.filter(|_| scoped)
+                && ui
+                    .add_enabled(
+                        !view.busy,
+                        Button::new(l.local("Next page", "Próxima página")),
+                    )
+                    .clicked()
+            {
+                action = Some(load(page));
+            }
+        });
+        if view.busy {
+            c::loading(ui, l.local("Loading GitHub…", "Carregando GitHub…"), None);
+        } else if scoped {
+            if view.pulls.is_empty() {
+                ui.label(l.local("No open pull requests.", "Nenhum pull request aberto."));
+            }
+            action = self.rows(ui, view, repo, l, p).or(action);
+        } else if let Some(notice) = view.notice {
+            ui.label(super::github::notice(notice, l));
+        }
+        action
+    }
+
+    fn rows(
+        &mut self,
+        ui: &mut Ui,
+        view: &github::View,
+        repo: &RepositoryKey,
+        l: Language,
+        p: Palette,
+    ) -> Option<github::Action> {
+        let mut action = None;
+        ScrollArea::vertical()
+            .id_salt("branch-pull-requests")
+            .max_height(185.0)
+            .show_rows(ui, 28.0, view.pulls.len(), |ui, rows| {
+                for index in rows {
+                    let pull = &view.pulls[index];
+                    ui.push_id(pull.number, |ui| {
+                        ui.horizontal(|ui| {
+                            let repository =
+                                pull.head_repository.clone().unwrap_or_else(|| repo.clone());
+                            let current = view.check_scope.as_ref().is_some_and(|(key, sha)| {
+                                key == &repository && sha == &pull.revision
+                            });
+                            let (label, color) = view
+                                .checks
+                                .as_deref()
+                                .filter(|_| current)
+                                .map_or(("CI", p.text), |checks| ci_status(checks, l, p));
+                            if ui
+                                .button(RichText::new(label).color(color))
+                                .on_hover_text(l.local("Load CI checks", "Consultar checks de CI"))
+                                .clicked()
+                            {
+                                self.check_scope =
+                                    Some((repository.clone(), pull.revision.clone()));
+                                action = Some(github::Action::Checks {
+                                    repository,
+                                    revision: pull.revision.clone(),
+                                });
+                            }
+                            if c::link(ui, l.local("Open on GitHub", "Abrir no GitHub")).clicked() {
+                                action = Some(github::Action::Open(repo.pull_browser(pull.number)));
+                                ui.close();
+                            }
+                            ui.add(
+                                egui::Label::new(format!("#{} {}", pull.number, pull.title))
+                                    .truncate(),
+                            );
+                        });
+                    });
+                }
+            });
+        action
+    }
+
+    fn checks<'a>(&self, view: &'a github::View) -> Option<&'a [github::Check]> {
+        view.checks.as_deref().filter(|_| {
+            view.check_scope.is_some() && view.check_scope == self.check_scope && !view.workflows
+        })
+    }
+}
+
+fn ci_status(checks: &[github::Check], l: Language, p: Palette) -> (&'static str, egui::Color32) {
+    if checks.is_empty() {
+        (l.local("No CI checks", "Sem checks de CI"), p.muted)
+    } else if checks.iter().any(|check| {
+        matches!(
+            check.conclusion.as_deref(),
+            Some(
+                "failure"
+                    | "error"
+                    | "cancelled"
+                    | "timed_out"
+                    | "action_required"
+                    | "startup_failure"
+                    | "stale"
+            )
+        )
+    }) {
+        (l.local("CI failed", "CI falhou"), p.warning)
+    } else if checks.iter().any(|check| check.conclusion.is_none()) {
+        (l.local("CI pending", "CI pendente"), p.muted)
+    } else {
+        (l.local("CI passed", "CI passou"), p.success)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ManagerUi {
     pub(super) view: RepositoryView,
     pub(super) sidebar_width: Option<f32>,
+    pub(super) saved_sidebar: Option<f32>,
+    shared_diff: crate::diff::DiffMode,
     pub(super) fetch: super::fetch::FetchState,
+    pub(super) reduce_motion: bool,
     query: String,
     changes: super::changes::ChangesUi,
     pub(super) navigation: super::navigation::NavigationUi,
     pub(super) remotes: super::remotes::RemoteUi,
     pub(super) github: super::github::GithubUi,
+    branch_tab: BranchTab,
+    branch_pulls: BranchPulls,
     form: Option<Form>,
+    clone_generation: u64,
     forget: Option<PathBuf>,
     action: Option<RepositoryAction>,
+    ssh_passphrase: gitrust_core::secrets::SecretString,
+    ssh_prompt_id: Option<u64>,
 }
 
 impl ManagerUi {
@@ -165,7 +372,12 @@ impl ManagerUi {
     }
 
     pub(super) fn open_form(&mut self, kind: FormKind) {
-        self.form = Some(Form::new(kind));
+        let mut form = Form::new(kind);
+        if kind == FormKind::Clone {
+            self.clone_generation = self.clone_generation.wrapping_add(1);
+            form.clone_picker = Some(ClonePicker::new(&self.view.github, self.clone_generation));
+        }
+        self.form = Some(form);
     }
 
     pub(super) fn send(&mut self, message: RepositoryAction) {
@@ -225,10 +437,14 @@ impl ManagerUi {
             .id_salt("repository-workspace")
             .show(ui, |ui| {
                 if let Some(issue) = self.view.issue {
+                    let message = match &self.view.issue_detail {
+                        Some(detail) => format!("{} ({detail})", issue_text(l, issue)),
+                        None => issue_text(l, issue).to_owned(),
+                    };
                     c::notice(
                         ui,
                         l.local("Repository management", "Gerenciamento de repositórios"),
-                        issue_text(l, issue),
+                        &message,
                         if issue == WorkspaceIssue::Cancelled {
                             p.muted
                         } else {
@@ -262,11 +478,17 @@ impl ManagerUi {
     }
 
     pub(super) fn pending_push(&self) -> Option<(&Remote, u64)> {
+        match self.toolbar_remote()? {
+            ToolbarRemote::Push(remote, ahead) => Some((remote, ahead)),
+            ToolbarRemote::Pull(..) | ToolbarRemote::Diverged(..) => None,
+        }
+    }
+
+    pub(super) fn toolbar_remote(&self) -> Option<ToolbarRemote<'_>> {
         let view = self.view.remotes.as_ref()?;
         let (ahead, behind) = view.ahead_behind?;
         let (upstream, _) = view.upstream.as_ref()?;
-        if ahead == 0
-            || behind != 0
+        if (ahead == 0 && behind == 0)
             || view.current.is_none()
             || view.rebase.in_progress()
             || self.view.active.as_ref()?.changes.is_none()
@@ -276,8 +498,15 @@ impl ManagerUi {
         let remote = view
             .entries
             .iter()
-            .find(|remote| &remote.name == upstream && remote.push.is_some())?;
-        Some((remote, ahead))
+            .find(|remote| &remote.name == upstream)?;
+        match (ahead > 0, behind > 0) {
+            (true, false) if remote.push.is_some() => Some(ToolbarRemote::Push(remote, ahead)),
+            (false, true) if remote.fetch.is_some() => Some(ToolbarRemote::Pull(remote, behind)),
+            (true, true) if remote.fetch.is_some() => {
+                Some(ToolbarRemote::Diverged(remote, ahead, behind))
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn remote_dialog(&self, action: Command) -> Option<RemoteDialog> {
@@ -286,10 +515,15 @@ impl ManagerUi {
         if !self.usable() || self.view.activity != Activity::Idle {
             return None;
         }
-        let remote = (action == Command::Push)
-            .then(|| self.pending_push().map(|(remote, _)| remote))
-            .flatten()
-            .or_else(|| self.remotes.selected(view))?;
+        let remote = match (action, self.toolbar_remote()) {
+            (Command::Push, Some(ToolbarRemote::Push(remote, _)))
+            | (
+                Command::Pull,
+                Some(ToolbarRemote::Pull(remote, _) | ToolbarRemote::Diverged(remote, ..)),
+            ) => Some(remote),
+            _ => None,
+        }
+        .or_else(|| self.remotes.selected(view))?;
         let tracked = view
             .upstream
             .as_ref()
@@ -458,7 +692,34 @@ impl ManagerUi {
         }
     }
 
-    pub(super) fn branch_popup(&mut self, ui: &mut Ui, l: Language, p: Palette) -> bool {
+    pub(super) fn branch_popup(&mut self, ui: &mut Ui, l: Language, p: Palette) {
+        ui.set_width((ui.ctx().content_rect().width() - 24.0).clamp(175.0, 410.0));
+        let github = &self.view.github;
+        if github.workspace_repo.is_some() && github.active.is_some() {
+            c::tabs(
+                ui,
+                &mut self.branch_tab,
+                &[
+                    (BranchTab::Branches, l.local("Branches", "Branches")),
+                    (
+                        BranchTab::PullRequests,
+                        l.local("Pull Requests", "Pull requests"),
+                    ),
+                ],
+                p,
+            );
+            if self.branch_tab == BranchTab::PullRequests {
+                let request = self.branch_pulls.show(ui, github, l, p);
+                if let Some(checks) = self.branch_pulls.checks(github) {
+                    self.github.check_rows(ui, checks, l);
+                }
+                self.action = request
+                    .map(RepositoryAction::Github)
+                    .or_else(|| self.github.take_action())
+                    .or(self.action.take());
+                return;
+            }
+        }
         if let Some(view) = self.view.navigation.as_ref() {
             if let Some(action) = self.navigation.branch_picker(
                 ui,
@@ -472,20 +733,30 @@ impl ManagerUi {
         } else {
             ui.label(l.local("Loading local branches…", "Carregando branches locais…"));
         }
-        let github = &self.view.github;
-        if github.workspace_repo.is_some()
-            && ui
-                .add_enabled(
-                    github.active.is_some() && !github.busy,
-                    Button::new(l.local("View pull requests", "Ver pull requests")),
-                )
-                .clicked()
+        if let Some(branch) = self.navigation.remote_delete.take()
+            && let Some(view) = self.view.remotes.as_ref()
+            && let Some(remote) = view.entries.iter().find(|remote| {
+                let prefix = format!("refs/remotes/{}/", remote.name);
+                remote.push.is_some() && branch.name.starts_with(prefix.as_bytes())
+            })
         {
-            self.github.workspace_pulls(github);
-            ui.close();
-            return true;
+            self.remotes.open(
+                view,
+                super::remotes::Dialog::DeleteBranch(remote.clone(), branch),
+            );
         }
-        false
+        if let Some(url) = self
+            .view
+            .github
+            .workspace_repo
+            .as_ref()
+            .zip(self.view.github.workspace_branch.as_deref())
+            .and_then(|(repo, branch)| repo.branch_browser(branch))
+            && c::link(ui, l.local("View branch on GitHub", "Ver branch no GitHub")).clicked()
+        {
+            self.send(RepositoryAction::Github(github::Action::Open(url)));
+            ui.close();
+        }
     }
 
     #[allow(clippy::too_many_lines)] // Keep workspace action priority and tab rendering together.
@@ -509,6 +780,10 @@ impl ManagerUi {
             self.navigation.tab = Tab::History;
         }
         self.workspace_operations(ui, p, l);
+        if let Some(account) = self.remotes.reconnect.take() {
+            self.github.reconnect(&self.view.github, account);
+            *command = Some(Command::GithubWorkspace);
+        }
         let Some(workspace) = self.view.active.as_ref() else {
             return false;
         };
@@ -532,17 +807,36 @@ impl ManagerUi {
             language: l,
             palette: p,
         };
-        match self.navigation.tab {
+        let shown_tab = self.navigation.tab;
+        self.changes.diff_mode = self.shared_diff;
+        self.navigation.mode = self.shared_diff;
+        match shown_tab {
             Tab::Overview => {
                 self.action = priority;
                 return false;
             }
             Tab::History => {
                 if let Some(view) = navigation {
+                    if let Some(url) = view
+                        .details
+                        .as_ref()
+                        .zip(github.workspace_repo.as_ref())
+                        .and_then(|(details, repo)| repo.commit_browser(&details.revision.id))
+                        && c::link(ui, l.local("View commit on GitHub", "Ver commit no GitHub"))
+                            .clicked()
+                    {
+                        self.action = Some(RepositoryAction::Github(github::Action::Open(url)));
+                    }
                     if let Some(action) =
                         self.navigation
                             .history(ui, view, changes.is_some(), l, p, &mut layout)
                     {
+                        if matches!(
+                            action.command,
+                            gitrust_core::navigation::NavigationCommand::Amend(_)
+                        ) {
+                            self.navigation.tab = Tab::Changes;
+                        }
                         self.action = Some(RepositoryAction::Navigate(action));
                     }
                 } else {
@@ -588,6 +882,11 @@ impl ManagerUi {
                 }
             }
         }
+        self.shared_diff = if shown_tab == Tab::Changes {
+            self.changes.diff_mode
+        } else {
+            self.navigation.mode
+        };
         if priority.is_some() {
             *command = None;
             self.action = priority;
@@ -601,6 +900,7 @@ impl ManagerUi {
     }
 
     fn sync_sidebar_width(&mut self, ui: &Ui, width: Option<f32>) {
+        self.saved_sidebar = width.or(self.saved_sidebar);
         if self.sidebar_width.zip(width).map_or(
             self.sidebar_width.is_some() != width.is_some(),
             |(previous, current)| (previous - current).abs() > 0.5,
@@ -626,6 +926,8 @@ impl ManagerUi {
         let provisioning = self.navigation.tab != Tab::Overview
             && self.view.destination.is_some()
             && !matches!(self.view.activity, Activity::Idle | Activity::Trust);
+        let safety = workspace.safety;
+        let show_safety = safety.has_lfs || safety.has_submodules || safety.skipped_hooks > 0;
         let show_remote_status = remotes.is_some_and(|view| {
             super::remotes::has_status(view)
                 && !(view.busy && matches!(self.fetch, super::fetch::FetchState::Fetching { .. }))
@@ -634,6 +936,7 @@ impl ManagerUi {
             || provisioning
             || changes_warning.is_some()
             || self.view.issue.is_some()
+            || show_safety
             || navigation.is_some_and(super::navigation::has_status)
             || show_remote_status
         {
@@ -658,14 +961,27 @@ impl ManagerUi {
                             ui.colored_label(p.warning, message);
                         }
                         if let Some(issue) = self.view.issue {
-                            ui.colored_label(p.error, issue_text(l, issue));
+                            let message = match &self.view.issue_detail {
+                                Some(detail) => format!("{} ({detail})", issue_text(l, issue)),
+                                None => issue_text(l, issue).to_owned(),
+                            };
+                            ui.colored_label(p.error, message);
                         }
-                        if let Some(view) = navigation {
-                            self.navigation.status(ui, view, l, p);
+                        Self::safety_notices(ui, safety, p, l);
+                        if let Some(view) = navigation
+                            && let Some(action) = self.navigation.status(ui, view, l, p)
+                        {
+                            self.action = Some(RepositoryAction::Navigate(action));
                         }
                         if let Some(view) = remotes.filter(|_| show_remote_status)
-                            && let Some(action) =
-                                self.remotes.status(ui, view, self.view.progress, l, p)
+                            && let Some(action) = self.remotes.status(
+                                ui,
+                                view,
+                                self.view.progress,
+                                &self.view.github,
+                                l,
+                                p,
+                            )
                         {
                             self.action = Some(action);
                         }
@@ -683,6 +999,52 @@ impl ManagerUi {
                     .dialog(ui, view, self.view.github.workspace_account.is_some(), l, p)
         {
             self.action = Some(action);
+        }
+    }
+
+    fn safety_notices(
+        ui: &mut Ui,
+        safety: gitrust_core::workspaces::RepositorySafety,
+        p: Palette,
+        l: Language,
+    ) {
+        if safety.has_lfs {
+            ui.colored_label(
+                p.warning,
+                l.local(
+                    "Git LFS detected: write operations and pushes are disabled to prevent pointer corruption.",
+                    "Git LFS detectado: gravações e envios estão desabilitados para evitar corrupção de ponteiros.",
+                ),
+            );
+        }
+        if safety.has_submodules {
+            ui.colored_label(
+                p.warning,
+                l.local(
+                    "Git submodules detected: submodule entries are read-only.",
+                    "Submódulos Git detectados: entradas de submódulo estão em modo somente leitura.",
+                ),
+            );
+        }
+        if safety.skipped_hooks > 0 {
+            let count = safety.skipped_hooks;
+            let message = match l {
+                Language::English => {
+                    if count == 1 {
+                        "1 local Git hook detected and skipped for security.".to_owned()
+                    } else {
+                        format!("{count} local Git hooks detected and skipped for security.")
+                    }
+                }
+                Language::Portuguese => {
+                    if count == 1 {
+                        "1 hook Git local detectado e ignorado por segurança.".to_owned()
+                    } else {
+                        format!("{count} hooks Git locais detectados e ignorados por segurança.")
+                    }
+                }
+            };
+            ui.colored_label(p.muted, message);
         }
     }
 
@@ -726,9 +1088,19 @@ impl ManagerUi {
                 ] {
                     c::badge(ui, &format!("{label} {count}"), p.text, p.elevated);
                 }
+                if workspace.safety.is_shallow {
+                    c::badge(
+                        ui,
+                        l.local("Shallow clone", "Clone raso"),
+                        p.warning,
+                        p.elevated,
+                    );
+                }
             });
+            Self::safety_notices(ui, workspace.safety, p, l);
         } else {
             ui.label(l.local("Bare repository", "Repositório bare"));
+            Self::safety_notices(ui, workspace.safety, p, l);
         }
         ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
@@ -746,6 +1118,17 @@ impl ManagerUi {
                 .clicked()
             {
                 self.send(RepositoryAction::Reveal(workspace.path.clone()));
+            }
+            if let Some(repo) = &self.view.github.workspace_repo
+                && c::link(
+                    ui,
+                    l.local("View repository on GitHub", "Ver repositório no GitHub"),
+                )
+                .clicked()
+            {
+                self.send(RepositoryAction::Github(github::Action::Open(
+                    repo.browser(),
+                )));
             }
         });
         if !self.view.watching {
@@ -771,60 +1154,68 @@ impl ManagerUi {
             + 2.0 * ui.spacing().button_padding.x;
         ScrollArea::vertical().max_height(height).show(ui, |ui| {
             let mut matches = 0;
-            for path in &self.view.recent.paths {
-                let name = filename(path);
-                let full = path.to_string_lossy();
-                if !search.is_empty()
-                    && !name.to_lowercase().contains(search)
-                    && !full.to_lowercase().contains(search)
-                {
-                    continue;
-                }
-                matches += 1;
-                ui.horizontal(|ui| {
-                    let width = (ui.available_width() - remove_width - ui.spacing().item_spacing.x)
-                        .max(0.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(width, 0.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_width(width);
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                            let selected = active == Some(path);
-                            let label = if selected {
-                                format!("{name} · {}", l.local("Active", "Ativo"))
-                            } else if self.view.unavailable.contains(path) {
-                                format!("{name} · {}", l.local("Unavailable", "Indisponível"))
-                            } else {
-                                name
-                            };
-                            ui.add_enabled_ui(enabled, |ui| {
-                                if c::menu_choice(ui, &label, selected, p)
-                                    .on_hover_text(full.as_ref())
-                                    .clicked()
-                                {
-                                    clicked = Some(RepositoryAction::Open(path.clone()));
-                                    ui.close_kind(egui::UiKind::Menu);
-                                }
-                            });
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(full.as_ref()).small().color(p.muted),
-                                )
-                                .truncate(),
-                            );
-                        },
-                    );
-                    if ui
-                        .small_button(remove)
-                        .on_hover_text(
-                            l.local("Remove only the saved entry", "Remover apenas da lista"),
-                        )
-                        .clicked()
+            for (group, paths) in repository_groups(&self.view.recent.paths) {
+                let mut heading = Some(group);
+                for path in paths {
+                    let name = filename(path);
+                    let full = path.to_string_lossy();
+                    if !search.is_empty()
+                        && !name.to_lowercase().contains(search)
+                        && !full.to_lowercase().contains(search)
                     {
-                        clicked = Some(RepositoryAction::Forget(path.clone()));
+                        continue;
                     }
-                });
+                    matches += 1;
+                    if let Some(group) = heading.take() {
+                        ui.label(RichText::new(group).small().color(p.muted));
+                    }
+                    ui.horizontal(|ui| {
+                        let width =
+                            (ui.available_width() - remove_width - ui.spacing().item_spacing.x)
+                                .max(0.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(width);
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                let selected = active == Some(path);
+                                let label = if selected {
+                                    format!("{name} · {}", l.local("Active", "Ativo"))
+                                } else if self.view.unavailable.contains(path) {
+                                    format!("{name} · {}", l.local("Unavailable", "Indisponível"))
+                                } else {
+                                    name
+                                };
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    let response = c::menu_choice(ui, &label, selected, p)
+                                        .on_hover_text(full.as_ref());
+                                    if response.clicked() {
+                                        clicked = Some(RepositoryAction::Open(path.clone()));
+                                        ui.close_kind(egui::UiKind::Menu);
+                                    }
+                                    clicked =
+                                        recent_context_menu(&response, path, l).or(clicked.take());
+                                });
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(full.as_ref()).small().color(p.muted),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                        if ui
+                            .small_button(remove)
+                            .on_hover_text(
+                                l.local("Remove only the saved entry", "Remover apenas da lista"),
+                            )
+                            .clicked()
+                        {
+                            clicked = Some(RepositoryAction::Forget(path.clone()));
+                        }
+                    });
+                }
             }
             if matches == 0 {
                 ui.label(l.local("No matching repositories", "Nenhum repositório encontrado"));
@@ -899,8 +1290,142 @@ impl ManagerUi {
         ) && ui.button(l.text(Text::Cancel)).clicked()
     }
 
+    fn ssh_prompt_dialog(&mut self, ui: &Ui, p: Palette, l: Language) -> bool {
+        use gitrust_core::remotes::SshPromptKind;
+
+        let prompt_id = self.view.ssh_prompt.as_ref().map(|prompt| prompt.id);
+        if self.ssh_prompt_id != prompt_id {
+            self.ssh_passphrase = gitrust_core::secrets::SecretString::default();
+            self.ssh_prompt_id = prompt_id;
+        }
+        let Some(prompt) = self.view.ssh_prompt.as_ref() else {
+            return false;
+        };
+        let passphrase = matches!(prompt.kind, SshPromptKind::Passphrase);
+        let title = if passphrase {
+            l.local("Unlock SSH key", "Desbloquear chave SSH")
+        } else {
+            l.local("Verify SSH host key", "Verificar chave do servidor SSH")
+        };
+        let dialog = c::modal(ui, "ssh-approval", p, title, |ui| {
+            ui.label(&prompt.host);
+            match &prompt.kind {
+                SshPromptKind::HostKey { fingerprint } => {
+                    ui.monospace(fingerprint);
+                    ui.label(l.local(
+                        "Verify this fingerprint through a trusted source before saving it to known_hosts.",
+                        "Confira esta impressão digital em uma fonte confiável antes de salvá-la em known_hosts.",
+                    ));
+                }
+                SshPromptKind::Passphrase => {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut *self.ssh_passphrase)
+                            .password(true)
+                            .hint_text(l.local("SSH key passphrase", "Frase secreta da chave SSH")),
+                    );
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                let cancel = ui.button(l.text(Text::Cancel));
+                if ui.memory(|memory| memory.focused().is_none()) {
+                    cancel.request_focus();
+                }
+                if cancel.clicked() {
+                    return Some(false);
+                }
+                let label = if passphrase {
+                    l.local("Unlock", "Desbloquear")
+                } else {
+                    l.local("Trust and continue", "Confiar e continuar")
+                };
+                ui.add_enabled(
+                    !passphrase || !self.ssh_passphrase.is_empty(),
+                    Button::new(label),
+                )
+                .clicked()
+                .then_some(true)
+            })
+            .inner
+        });
+        if let Some(accepted) = dialog
+            .inner
+            .or_else(|| dialog.should_close().then_some(false))
+        {
+            let secret = std::mem::take(&mut self.ssh_passphrase);
+            self.send(RepositoryAction::AnswerSsh(
+                prompt.id,
+                accepted.then_some(secret),
+            ));
+        }
+        true
+    }
+
+    fn ownership_dialog(&mut self, ui: &Ui, p: Palette, l: Language) -> bool {
+        let Some(path) = self.view.ownership_path.as_ref() else {
+            return false;
+        };
+        let dialog = c::modal(
+            ui,
+            "git-ownership",
+            p,
+            l.local(
+                "Review repository ownership",
+                "Revisar propriedade do repositório",
+            ),
+            |ui| {
+                ui.add(egui::Label::new(path.to_string_lossy()).wrap());
+                ui.label(l.local(
+                "Git reports dubious ownership. Continue only if you control this exact directory and trust its contents.",
+                "O Git detectou propriedade duvidosa. Continue apenas se você controla este diretório e confia no seu conteúdo.",
+            ));
+                ui.label(l.local(
+                    "Approval applies to this gitRUST session and this directory.",
+                    "A autorização vale para este diretório durante a sessão do gitRUST.",
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    let cancel = ui.button(l.text(Text::Cancel));
+                    if ui.memory(|memory| memory.focused().is_none()) {
+                        cancel.request_focus();
+                    }
+                    if cancel.clicked() {
+                        Some(false)
+                    } else if c::primary(
+                        ui,
+                        l.local("Trust this directory", "Confiar neste diretório"),
+                        p,
+                    )
+                    .clicked()
+                    {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                })
+                .inner
+            },
+        );
+        if let Some(accepted) = dialog
+            .inner
+            .or_else(|| dialog.should_close().then_some(false))
+        {
+            self.send(RepositoryAction::AuthorizeOwnership {
+                path: path.clone(),
+                accepted,
+            });
+        }
+        true
+    }
+
     pub(super) fn dialogs(&mut self, ui: &Ui, p: Palette, l: Language) {
-        if self.forget_dialog(ui, p, l) {
+        self.github
+            .confirm_external_check(ui, &self.view.github, l, p);
+        if let Some(action) = self.github.take_action() {
+            self.send(action);
+        }
+        if self.ssh_prompt_dialog(ui, p, l)
+            || self.ownership_dialog(ui, p, l)
+            || self.forget_dialog(ui, p, l)
+        {
             return;
         }
         if let Some(candidate) = self.view.candidate.clone() {
@@ -963,6 +1488,8 @@ impl ManagerUi {
             });
             if !close && !dialog.should_close() {
                 self.form = Some(form);
+            } else if form.clone_pending {
+                self.send(RepositoryAction::Github(github::Action::Cancel));
             }
         }
     }
@@ -975,29 +1502,22 @@ impl ManagerUi {
                 .as_ref()
                 .is_some_and(|active| active.path == path)
         {
-            let dialog = c::modal(
+            let dialog = c::destructive_dialog(
                 ui,
                 "forget-workspace",
                 p,
                 l.local("Remove repository?", "Remover repositório?"),
+                (
+                    l.text(Text::Cancel),
+                    l.local("Remove repository", "Remover repositório"),
+                ),
+                true,
                 |ui| {
                     ui.label(filename(&path));
                     ui.label(l.local(
                     "Remove this entry from gitRUST. Its files and Git history stay on disk.",
                     "Remova esta entrada do gitRUST. Os arquivos e o histórico Git ficam no disco.",
                 ));
-                    ui.horizontal_wrapped(|ui| {
-                        let cancel = ui.button(l.text(Text::Cancel));
-                        if ui.memory(|memory| memory.focused().is_none()) {
-                            cancel.request_focus();
-                        }
-                        (
-                            ui.button(l.local("Remove repository", "Remover repositório"))
-                                .clicked(),
-                            cancel.clicked(),
-                        )
-                    })
-                    .inner
                 },
             );
             if dialog.inner.0 {
@@ -1010,6 +1530,36 @@ impl ManagerUi {
         false
     }
 
+    fn clone_source(&mut self, ui: &mut Ui, form: &mut Form, l: Language, p: Palette) {
+        if let Some(picker) = &mut form.clone_picker {
+            picker.tabs(ui, &self.view.github, l, p);
+            if picker.source == CloneSource::Github {
+                let (request, selection) =
+                    picker.github(ui, &self.view.github, &mut self.github, l, p);
+                if let Some(selection) = selection {
+                    form.suggest_name(&selection);
+                }
+                if let Some(action) = request
+                    .map(RepositoryAction::Github)
+                    .or_else(|| self.github.take_action())
+                {
+                    self.send(action);
+                }
+                return;
+            }
+        }
+        if field(
+            ui,
+            "source",
+            l.local("HTTPS or SSH URL", "URL HTTPS ou SSH"),
+            &mut form.url,
+        )
+        .changed()
+        {
+            form.suggest();
+        }
+    }
+
     fn form_fields(
         &mut self,
         ui: &mut Ui,
@@ -1019,16 +1569,7 @@ impl ManagerUi {
         close: &mut bool,
     ) {
         if form.kind == FormKind::Clone {
-            if field(
-                ui,
-                "source",
-                l.local("HTTPS or SSH URL", "URL HTTPS ou SSH"),
-                &mut form.url,
-            )
-            .changed()
-            {
-                form.suggest();
-            }
+            self.clone_source(ui, form, l, p);
         } else if form.kind == FormKind::Create {
             field(
                 ui,
@@ -1062,11 +1603,7 @@ impl ManagerUi {
                 l.local("New directory name", "Nome do novo diretório"),
                 &mut form.name,
             );
-            if let Some(
-                RepositoryAction::Create { destination, .. }
-                | RepositoryAction::Clone { destination, .. },
-            ) = form.action()
-            {
+            if let Some(destination) = form.destination() {
                 ui.add(
                     egui::Label::new(
                         RichText::new(destination.to_string_lossy())
@@ -1077,7 +1614,10 @@ impl ManagerUi {
                 );
             }
         }
-        if form.kind == FormKind::Clone {
+        if form.kind == FormKind::Create {
+            template_fields(ui, &mut form.templates, l);
+        }
+        if form.kind == FormKind::Clone && !form.github_source() {
             form.auth
                 .show(ui, super::remotes::ssh_url(&form.url), false, l);
         }
@@ -1086,7 +1626,9 @@ impl ManagerUi {
             if ui.button(l.text(Text::Cancel)).clicked() {
                 *close = true;
             }
-            let action = form.action();
+            let action = (!form.clone_pending)
+                .then(|| form.action(&self.view.github))
+                .flatten();
             let label = match form.kind {
                 FormKind::Open => l.local("Identify", "Identificar"),
                 FormKind::Create => l.local("Confirm creation", "Confirmar criação"),
@@ -1098,6 +1640,8 @@ impl ManagerUi {
                 .clicked()
                 && let Some(action) = action
             {
+                form.clone_pending = form.github_source();
+                *close = !form.clone_pending;
                 self.send(
                     if let RepositoryAction::Clone { destination, url } = action {
                         let auth = form.auth.take(super::remotes::ssh_url(&url));
@@ -1110,10 +1654,62 @@ impl ManagerUi {
                         action
                     },
                 );
-                *close = true;
             }
         });
     }
+}
+
+fn repository_groups(paths: &[PathBuf]) -> Vec<(String, Vec<&PathBuf>)> {
+    let mut groups: Vec<(&Path, Vec<&PathBuf>)> = Vec::new();
+    for path in paths {
+        let parent = path.parent().unwrap_or(path);
+        if let Some((_, entries)) = groups
+            .iter_mut()
+            .find(|(directory, _)| *directory == parent)
+        {
+            entries.push(path);
+        } else {
+            groups.push((parent, vec![path]));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(parent, entries)| (filename(parent), entries))
+        .collect()
+}
+
+fn recent_context_menu(
+    response: &egui::Response,
+    path: &Path,
+    l: Language,
+) -> Option<RepositoryAction> {
+    let mut action = None;
+    response.context_menu(|ui| {
+        for (label, command) in [
+            (
+                l.local("Open repository", "Abrir repositório"),
+                RepositoryAction::Open as fn(PathBuf) -> RepositoryAction,
+            ),
+            (
+                l.local("Show in file manager", "Mostrar no gerenciador de arquivos"),
+                RepositoryAction::Reveal,
+            ),
+            (
+                l.local("Remove from list", "Remover da lista"),
+                RepositoryAction::Forget,
+            ),
+        ] {
+            if ui.button(label).clicked() {
+                action = Some(command(path.to_owned()));
+                ui.close();
+            }
+        }
+        if ui.button(l.local("Copy path", "Copiar caminho")).clicked() {
+            ui.ctx().copy_text(path.to_string_lossy().into_owned());
+            ui.close();
+        }
+    });
+    action
 }
 
 fn field(ui: &mut Ui, id: &'static str, label: &str, value: &mut String) -> egui::Response {
@@ -1128,14 +1724,71 @@ fn filename(path: &Path) -> String {
         .into_owned()
 }
 
+fn template_fields(
+    ui: &mut Ui,
+    templates: &mut gitrust_core::workspaces::RepositoryTemplates,
+    l: Language,
+) {
+    ui.collapsing(
+        l.local("Starter files and commit", "Arquivos iniciais e commit"),
+        |ui| {
+            ui.checkbox(&mut templates.readme, "README.md");
+            ui.checkbox(&mut templates.ignore, ".gitignore");
+            ui.checkbox(&mut templates.attributes, ".gitattributes");
+            let mut mit = templates.license_holder.is_some();
+            if ui
+                .checkbox(&mut mit, l.local("MIT license", "Licença MIT"))
+                .changed()
+            {
+                templates.license_holder = mit.then(String::new);
+            }
+            if let Some(holder) = &mut templates.license_holder {
+                field(
+                    ui,
+                    "license-holder",
+                    l.local("Copyright holder", "Titular dos direitos autorais"),
+                    holder,
+                );
+            }
+            let mut initial = templates.initial_author.is_some();
+            if ui
+                .checkbox(
+                    &mut initial,
+                    l.local("Create initial commit", "Criar commit inicial"),
+                )
+                .changed()
+            {
+                templates.initial_author =
+                    initial.then(gitrust_core::changes::CommitAuthor::default);
+            }
+            if let Some(author) = &mut templates.initial_author {
+                field(
+                    ui,
+                    "initial-author",
+                    l.local("Author name", "Nome do autor"),
+                    &mut author.name,
+                );
+                field(
+                    ui,
+                    "initial-email",
+                    l.local("Author email", "E-mail do autor"),
+                    &mut author.email,
+                );
+            }
+        },
+    );
+}
+
 fn issue_text(l: Language, issue: WorkspaceIssue) -> &'static str {
     match issue {
         WorkspaceIssue::GitUnavailable => l.local("Git 2.45 or newer is required to manage repositories.", "O gerenciamento de repositórios requer Git 2.45 ou superior."),
         WorkspaceIssue::Unavailable => l.local("The directory is missing. Reopen it at its current location.", "O diretório não existe. Abra-o no local atual."),
         WorkspaceIssue::NotRepository => l.local("The directory is outside a Git repository or its metadata is incomplete.", "O diretório está fora de um repositório Git ou os metadados estão incompletos."),
         WorkspaceIssue::PermissionDenied => l.local("The system denied access to this directory.", "O sistema negou acesso a este diretório."),
+        WorkspaceIssue::DubiousOwnership => l.local("Git refused the repository because ownership could not be verified.", "O Git recusou o repositório porque não conseguiu verificar a propriedade."),
         WorkspaceIssue::Security => l.local("The repository was declined or its metadata is outside the supported trust policy.", "O repositório foi recusado ou seus metadados não atendem à política de confiança."),
         WorkspaceIssue::InvalidInput => l.local("Check the directory name, initial branch or HTTPS/SSH URL.", "Confira o nome do diretório, a branch inicial ou a URL HTTPS/SSH."),
+        WorkspaceIssue::NestedRepository => l.local("The destination is inside another Git repository. Choose a directory outside it.", "O destino está dentro de outro repositório Git. Escolha um diretório fora dele."),
         WorkspaceIssue::DestinationExists => l.local("The destination already exists. Choose a new directory name.", "O destino já existe. Escolha um nome de diretório novo."),
         WorkspaceIssue::Cancelled => l.local("The operation was cancelled.", "A operação foi cancelada."),
         WorkspaceIssue::OperationFailed => l.local("Git could not complete this operation. Check the destination or connection and try again.", "O Git não concluiu a operação. Confira o destino ou a conexão e tente novamente."),
@@ -1148,7 +1801,10 @@ fn issue_text(l: Language, issue: WorkspaceIssue) -> &'static str {
 impl Desktop {
     /// Enable the real repository workspace for interactive launches.
     pub fn enable_repository_management(&mut self) {
-        self.managed = Some(ManagerUi::default());
+        self.managed = Some(ManagerUi {
+            reduce_motion: self.options.reduce_motion,
+            ..ManagerUi::default()
+        });
     }
 
     /// Replace the repository presentation snapshot.
@@ -1180,9 +1836,49 @@ impl Desktop {
                 != view.active.as_ref().map(|workspace| &workspace.path)
             {
                 managed.fetch = super::fetch::FetchState::Idle;
+                managed.remotes = super::remotes::RemoteUi::default();
             }
+            if view.activity == Activity::Cloning
+                && managed
+                    .form
+                    .as_ref()
+                    .is_some_and(|form| form.kind == FormKind::Clone)
+            {
+                managed.form = None;
+            }
+            if let Some(form) = &mut managed.form
+                && managed.view.github.busy
+                && !view.github.busy
+            {
+                form.clone_pending = false;
+            }
+            self.toast.observe(&managed.view, &view);
             managed.view = view;
         }
+    }
+
+    /// Restore layout choices before the first workspace is shown.
+    pub fn restore_layout(&mut self, layout: gitrust_core::workspaces::WorkspaceLayout) {
+        if let Some(managed) = &mut self.managed {
+            managed.saved_sidebar = layout.sidebar.map(f32::from);
+            managed.shared_diff = if layout.split_diff {
+                crate::diff::DiffMode::Split
+            } else {
+                crate::diff::DiffMode::Unified
+            };
+        }
+    }
+
+    /// Snapshot the sidebar width and default diff layout for persistence.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn current_layout(&self) -> (Option<u16>, bool) {
+        self.managed.as_ref().map_or((None, false), |ui| {
+            (
+                ui.saved_sidebar.map(|width| width.round() as u16),
+                ui.shared_diff == crate::diff::DiffMode::Split,
+            )
+        })
     }
 
     /// Fill the destination from the native picker without losing path bytes.
@@ -1239,6 +1935,9 @@ impl Desktop {
                 Locale::Portuguese => Language::Portuguese,
             };
         }
+        self.options.reduce_motion |= saved.reduce_motion;
+        self.options.underline_links = saved.underline_links;
+        self.options.auto_fetch_minutes = saved.auto_fetch_minutes;
         if !zoom {
             self.options.zoom = f32::from(saved.scale_percent) / 100.0;
             ctx.set_zoom_factor(self.options.zoom);
@@ -1262,6 +1961,46 @@ impl UiOptions {
                 Language::Portuguese => Locale::Portuguese,
             },
             scale_percent: (self.zoom * 100.0).round().clamp(100.0, 200.0) as u16,
+            reduce_motion: self.reduce_motion,
+            underline_links: self.underline_links,
+            auto_fetch_minutes: self.auto_fetch_minutes,
         }
+    }
+}
+
+#[cfg(test)]
+mod branch_pull_tests {
+    use super::*;
+
+    #[test]
+    fn branch_tab_requests_current_repository_and_matches_ci_scope() {
+        let Some(repo) = RepositoryKey::new("fixture", "project") else {
+            unreachable!()
+        };
+        let mut managed = ManagerUi {
+            branch_tab: BranchTab::PullRequests,
+            ..ManagerUi::default()
+        };
+        managed.view.github.workspace_repo = Some(repo.clone());
+        managed.view.github.active = Some(github::AccountId {
+            method: github::AuthMethod::Device,
+            number: 1,
+        });
+        let ctx = egui::Context::default();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            managed.branch_popup(ui, Language::English, Palette::for_theme(ui.ctx().theme()));
+        });
+        frame.textures_delta.clear();
+        assert!(matches!(
+            managed.action,
+            Some(RepositoryAction::Github(github::Action::Pulls { repository, page: 1, state: github::PullFilter::Open })) if repository == repo
+        ));
+
+        let sha = "a".repeat(64);
+        managed.view.github.check_scope = Some((repo.clone(), sha.clone()));
+        managed.view.github.checks = Some(Vec::new().into());
+        assert!(managed.branch_pulls.checks(&managed.view.github).is_none());
+        managed.branch_pulls.check_scope = Some((repo, sha));
+        assert!(managed.branch_pulls.checks(&managed.view.github).is_some());
     }
 }

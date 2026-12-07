@@ -559,6 +559,22 @@ pub(crate) fn adjust_panel(ui: &Ui, name: &'static str, delta: f32) {
     }
 }
 
+pub(crate) fn set_underlined_links(ctx: &egui::Context, enabled: bool) {
+    ctx.data_mut(|data| data.insert_temp(Id::unique("underlined-links"), enabled));
+}
+
+pub(crate) fn link(ui: &mut Ui, label: impl Into<egui::RichText>) -> Response {
+    let text = label.into();
+    if ui
+        .data(|data| data.get_temp::<bool>(Id::unique("underlined-links")))
+        .unwrap_or(false)
+    {
+        ui.link(text.underline())
+    } else {
+        ui.link(text)
+    }
+}
+
 pub(crate) fn repository_sidebar(
     ui: &mut Ui,
     p: Palette,
@@ -575,7 +591,11 @@ pub(crate) fn repository_sidebar(
     adjust_panel(ui, "repository-sidebar", delta);
     Panel::left("repository-sidebar")
         .resizable(true)
-        .default_size(250.0_f32.clamp(min, max))
+        .default_size(
+            ui.data(|data| data.get_temp::<f32>(Id::unique("restored-sidebar")))
+                .unwrap_or(250.0)
+                .clamp(min, max),
+        )
         .size_range(min..=max)
         .frame(panel(p.surface, size::SM))
         .show(ui, body)
@@ -665,25 +685,68 @@ pub(crate) fn modal<R>(
 }
 
 pub(crate) fn confirmation(ui: &Ui, p: Palette, l: Language) -> Option<bool> {
-    let r = modal(ui, "discard-draft", p, l.text(Text::Destructive), |ui| {
-        ui.label(l.text(Text::DiscardDetails));
-        ui.add_space(f32::from(size::SM));
-        ui.horizontal(|ui| {
-            let cancel = ui.button(l.text(Text::Cancel));
-            if !ui.memory(|m| m.has_focus(cancel.id) || m.focused().is_some()) {
-                cancel.request_focus();
-            }
-            if cancel.clicked() {
-                return Some(false);
-            }
-            if primary(ui, l.text(Text::Confirm), p).clicked() {
-                return Some(true);
-            }
-            None
-        })
-        .inner
+    let r = destructive_dialog(
+        ui,
+        "discard-draft",
+        p,
+        l.text(Text::Destructive),
+        (l.text(Text::Cancel), l.text(Text::Confirm)),
+        true,
+        |ui| {
+            ui.label(l.text(Text::DiscardDetails));
+        },
+    );
+    if r.inner.0 {
+        Some(true)
+    } else {
+        (r.inner.1 || r.should_close()).then_some(false)
+    }
+}
+
+pub(crate) fn destructive_dialog(
+    ui: &Ui,
+    id: &'static str,
+    p: Palette,
+    title: &str,
+    labels: (&str, &str),
+    enabled: bool,
+    body: impl FnOnce(&mut Ui),
+) -> egui::ModalResponse<(bool, bool)> {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let focus = Id::unique((id, title, "destructive-dialog-focus"));
+    let first_frame = ui.ctx().data_mut(|data| {
+        let last = data.get_temp::<u64>(focus);
+        data.insert_temp(focus, frame);
+        last.is_none_or(|last| frame.saturating_sub(last) > 1)
     });
-    r.inner.or_else(|| r.should_close().then_some(false))
+    modal(ui, id, p, title, |ui| {
+        body(ui);
+        ui.add_space(f32::from(size::SM));
+        ui.with_layout(
+            Layout::right_to_left(Align::Center).with_main_wrap(true),
+            |ui| {
+                let danger = Palette {
+                    accent: p.error,
+                    on_accent: p.background,
+                    ..p
+                };
+                let confirm = ui
+                    .add_enabled_ui(enabled, |ui| primary(ui, labels.1, danger))
+                    .inner;
+                let cancel = ui.button(labels.0);
+                if first_frame {
+                    cancel.request_focus();
+                }
+                // A key press carried into a newly opened modal must not confirm it.
+                (
+                    (!first_frame || confirm.clicked_by(egui::PointerButton::Primary))
+                        && confirm.clicked(),
+                    cancel.clicked(),
+                )
+            },
+        )
+        .inner
+    })
 }
 
 pub(crate) fn truncated(ui: &mut Ui, value: &str, width: f32, style: TextStyle) {
@@ -812,7 +875,7 @@ pub(crate) struct ListSelection {
     focused: Option<(Id, usize)>,
 }
 
-fn keyboard_target(current: usize, count: usize, key: Key) -> usize {
+pub(crate) fn keyboard_target(current: usize, count: usize, key: Key) -> usize {
     match key {
         Key::ArrowUp => current.saturating_sub(1),
         Key::ArrowDown => (current + 1).min(count - 1),
@@ -820,6 +883,64 @@ fn keyboard_target(current: usize, count: usize, key: Key) -> usize {
         Key::End => count - 1,
         _ => current,
     }
+}
+
+pub(crate) fn list_key(ui: &Ui, focus: Id) -> Option<Key> {
+    if !ui.memory(|memory| memory.has_focus(focus)) {
+        return None;
+    }
+    let key = [
+        Key::ArrowUp,
+        Key::ArrowDown,
+        Key::Home,
+        Key::End,
+        Key::Space,
+        Key::Enter,
+    ]
+    .into_iter()
+    .find(|key| ui.input_mut(|input| input.consume_key(Modifiers::NONE, *key)))?;
+    // egui derives directional focus from raw input before widgets consume it.
+    ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    Some(key)
+}
+
+pub(crate) fn list_focus(response: &Response, request: bool) -> bool {
+    if request || response.clicked_by(egui::PointerButton::Primary) {
+        response.request_focus();
+    }
+    if request || response.has_focus() {
+        response.ctx.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    vertical_arrows: true,
+                    horizontal_arrows: false,
+                    ..egui::EventFilter::default()
+                },
+            );
+        });
+        return true;
+    }
+    request
+}
+
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn reveal_list_index(
+    ui: &Ui,
+    scroll: ScrollArea,
+    id: impl egui::AsIdSalt,
+    index: usize,
+    row_height: f32,
+) -> ScrollArea {
+    let offset = index as f32 * (row_height + ui.spacing().item_spacing.y);
+    let previous =
+        egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new(id)))
+            .map_or(0.0, |state| state.clamped_offset().y);
+    scroll.vertical_scroll_offset(
+        previous
+            .min(offset)
+            .max(offset + row_height - ui.available_height().max(row_height)),
+    )
 }
 
 impl ListSelection {
@@ -1014,6 +1135,47 @@ mod tests {
     }
 
     #[test]
+    fn destructive_modal_focuses_cancel_and_aligns_confirmation_to_the_right() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let draw = |ui: &mut Ui| {
+            let response = destructive_dialog(
+                ui,
+                "test-destructive",
+                Palette::for_theme(egui::Theme::Dark),
+                "Confirm discard",
+                ("Cancel", "Discard"),
+                true,
+                |_| {},
+            );
+            assert!(!response.inner.0);
+        };
+        ctx.run_ui(egui::RawInput::default(), draw)
+            .textures_delta
+            .clear();
+        ctx.disable_accesskit();
+        ctx.enable_accesskit();
+        let mut output = ctx.run_ui(egui::RawInput::default(), draw);
+        output.textures_delta.clear();
+        let tree = output
+            .platform_output
+            .accesskit_update
+            .expect("confirmation accessibility tree");
+        let button = |label| {
+            tree.nodes
+                .iter()
+                .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+                .expect("button")
+        };
+        let (cancel, left) = button("Cancel");
+        let (_, right) = button("Discard");
+        assert_eq!(*cancel, tree.focus);
+        assert!(
+            left.bounds().expect("cancel bounds").x0 < right.bounds().expect("confirm bounds").x0
+        );
+    }
+
+    #[test]
     fn flat_button_keeps_hover_fill_and_keyboard_focus_distinct() {
         for theme in [egui::Theme::Dark, egui::Theme::Light] {
             let ctx = egui::Context::default();
@@ -1088,5 +1250,39 @@ mod tests {
         assert_eq!(draw([17, 43, 9]), Some(43));
         assert_eq!(draw([43, 9, 17]), Some(43));
         assert!(ctx.memory(|memory| memory.has_focus(id.with(43_usize))));
+    }
+}
+
+#[cfg(test)]
+mod link_style_tests {
+    use super::*;
+
+    #[test]
+    fn links_apply_accessibility_underline_at_rest() {
+        fn style(shape: &egui::Shape) -> Option<bool> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == "Fixture link" => Some(
+                    text.galley
+                        .job
+                        .sections
+                        .iter()
+                        .any(|section| section.format.underline.width > 0.0),
+                ),
+                egui::Shape::Vec(items) => items.iter().find_map(style),
+                _ => None,
+            }
+        }
+        let ctx = egui::Context::default();
+        for enabled in [false, true] {
+            set_underlined_links(&ctx, enabled);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                link(ui, "Fixture link");
+            });
+            output.textures_delta.clear();
+            assert_eq!(
+                output.shapes.iter().find_map(|shape| style(&shape.shape)),
+                Some(enabled)
+            );
+        }
     }
 }

@@ -16,7 +16,7 @@ secret-tool store --label='gitRUST OAuth App (development)' \
 cargo run --locked --release -p gitrust-app
 ```
 
-Click **Sign in with GitHub** in the welcome screen or the GitHub accounts screen. gitRUST registers its Linux desktop handler, then opens the default browser. Select an account, authorize access, and approve the browser prompt to open gitRUST. In the application, select **Refresh account and access** to list repositories. After restarting, use **Load saved accounts** to allow the keyring to unlock when necessary.
+Open the GitHub accounts screen, expand **Advanced settings**, and choose **Sign in with GitHub** there. gitRUST registers its Linux desktop handler, then opens the default browser. Select an account, authorize access, and approve the browser prompt to open gitRUST. In the application, select **Refresh account and access** to list repositories. After restarting, use **Load saved accounts** to allow the keyring to unlock when necessary.
 
 Use the build environment variable `GITRUST_GITHUB_OAUTH_CLIENT_ID` to bake the public ID into a distribution build. The developer credential provisioning above is separate. Public distribution of the exchange secret requires an explicit maintainer decision about the public-client model and an approved provisioning mechanism. [ADR-0013](adr/0013-native-browser-oauth.md)
 

@@ -1,4 +1,5 @@
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     thread,
 };
@@ -12,7 +13,7 @@ use gitrust_core::{
 use gitrust_providers::github::{Cancellation, DEVICE_URL};
 use gitrust_storage::{GithubBindings, Store};
 
-use super::Coordinator;
+use super::{Coordinator, WorkerEvent};
 use crate::github_actor::{self, Effect, Job, Message};
 
 struct CloneResult {
@@ -24,8 +25,10 @@ struct CloneResult {
 #[derive(Default)]
 pub(super) struct State {
     worker: Option<Sender<(Job, Cancellation)>>,
+    thread: Option<thread::JoinHandle<()>>,
     cancellation: Option<Cancellation>,
     bindings: GithubBindings,
+    local_catalog: std::collections::BTreeMap<PathBuf, RepositoryKey>,
     before: Option<(PathBuf, u64)>,
     authorizing_remote: bool,
     cloned: Option<CloneResult>,
@@ -43,12 +46,16 @@ impl Coordinator {
                 self.view.github.client_id = device;
                 self.view.github.browser_client_id = browser;
                 self.github.bindings = bindings;
+                self.view.github.pat_saved = store.pat_saved().unwrap_or(false);
                 if !self.view.github.client_id.is_empty()
                     || !self.view.github.browser_client_id.is_empty()
+                    || self.view.github.pat_saved
                 {
                     self.submit_github(Job::Action(Action::Restore {
                         device: self.view.github.client_id.clone(),
                         browser: self.view.github.browser_client_id.clone(),
+                        pat: self.view.github.pat_saved,
+                        interactive: false,
                     }));
                 }
             } else {
@@ -109,6 +116,22 @@ impl Coordinator {
             cancel.cancel();
         }
         self.github.worker.take();
+        if let Some(thread) = self.github.thread.take() {
+            let _ = thread.join();
+        }
+    }
+
+    pub(super) fn github_disconnected(&mut self) {
+        self.shutdown_github();
+        self.github.cancellation = None;
+        self.github.browser_url = None;
+        self.view.github.busy = false;
+        self.view.github.prompt = None;
+        self.view.github.browser_state = BrowserState::Failed;
+        self.view.github.notice = Some(Notice::Unavailable);
+        let authorize = std::mem::take(&mut self.github.authorizing_remote);
+        let before = self.github.before.take();
+        self.report_remote_authorization(authorize.then_some(before).flatten());
     }
 
     pub(super) fn github_code(&mut self, code: DevicePrompt) {
@@ -164,19 +187,53 @@ impl Coordinator {
             .navigation
             .as_ref()
             .and_then(|nav| nav.head.clone());
-        if let Some(repo) = &repo
-            && !self.view.github.local_repositories.contains(repo)
-        {
-            let mut repositories = self.view.github.local_repositories.to_vec();
-            repositories.push(repo.clone());
-            self.view.github.local_repositories = repositories.into();
+        if let Some(path) = &self.view.github.workspace {
+            if let Some(repo) = &repo {
+                self.github.local_catalog.insert(path.clone(), repo.clone());
+            } else {
+                self.github.local_catalog.remove(path);
+            }
         }
+        self.sync_local_catalog();
         self.view.github.workspace_repo = repo;
+    }
+
+    fn sync_local_catalog(&mut self) {
+        self.github.local_catalog.retain(|path, _| {
+            self.view
+                .active
+                .as_ref()
+                .is_some_and(|active| active.path == *path)
+                || self.view.recent.paths.contains(path)
+        });
+        let unique: std::collections::BTreeSet<_> =
+            self.github.local_catalog.values().cloned().collect();
+        self.view.github.local_repositories = unique.into_iter().collect();
+    }
+
+    pub(super) fn prune_github_workspace(&mut self, path: &Path) {
+        self.github.local_catalog.remove(path);
+        self.sync_local_catalog();
+        if self.github.bindings.remove(path).is_some() {
+            self.save_github();
+        }
     }
 
     pub(super) fn github_action(&mut self, action: Action) {
         match action {
             Action::Open(url) => open_browser(&url),
+            Action::OpenCheck(url) => {
+                if gitrust_providers::github::external_check_url_allowed(&url)
+                    && self.view.github.checks.as_ref().is_some_and(|checks| {
+                        checks
+                            .iter()
+                            .any(|check| check.details.as_ref() == Some(&url))
+                    })
+                {
+                    launch_browser(&url);
+                }
+            }
+
             Action::Cancel => self.cancel_github(),
             Action::ReopenBrowser => {
                 if self.view.github.browser_state == BrowserState::AwaitingBrowserAuthorization
@@ -201,6 +258,8 @@ impl Coordinator {
             Action::Restore { .. } => self.submit_github(Job::Action(Action::Restore {
                 device: self.view.github.client_id.clone(),
                 browser: self.view.github.browser_client_id.clone(),
+                pat: self.view.github.pat_saved,
+                interactive: true,
             })),
             Action::Create(plan)
                 if plan.local.as_ref().is_some_and(|local| {
@@ -323,15 +382,20 @@ impl Coordinator {
             let (sender, incoming) = crossbeam_channel::bounded(1);
             let events = self.events.clone();
             let inbox = self.github.inbox.clone();
-            if thread::Builder::new()
+            let worker = thread::Builder::new()
                 .name("gitrust-github".into())
-                .spawn(move || github_actor::run(&incoming, &events, inbox.as_ref()))
-                .is_err()
-            {
+                .spawn(move || {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        github_actor::run(&incoming, &events, inbox.as_ref());
+                    }));
+                    let _ = events.send(WorkerEvent::GithubDisconnected);
+                });
+            let Ok(worker) = worker else {
                 self.view.github.notice = Some(Notice::Unavailable);
                 return;
-            }
+            };
             self.github.worker = Some(sender);
+            self.github.thread = Some(worker);
         }
         let cancel = Cancellation::default();
         let authorizing_remote = matches!(&job, Job::Authorize { .. });
@@ -356,17 +420,10 @@ impl Coordinator {
         }
     }
 
-    pub(super) fn complete_github(&mut self, result: Message) {
-        let cancelled = self
-            .github
-            .cancellation
-            .take()
-            .is_some_and(|flag| flag.check().is_err());
-        let before = self.github.before.take();
-        let authorizing_remote = std::mem::take(&mut self.github.authorizing_remote);
+    fn apply_github_view(&mut self, view: View, cancelled: bool) {
         let previous_client = self.view.github.client_id.clone();
         self.github.browser_url = None;
-        let previous_view = std::mem::replace(&mut self.view.github, result.view);
+        let previous_view = std::mem::replace(&mut self.view.github, view);
         self.view.github.local_repositories = previous_view.local_repositories;
         self.view.github.workspace = previous_view.workspace;
         self.view.github.workspace_repo = previous_view.workspace_repo;
@@ -381,10 +438,31 @@ impl Coordinator {
             self.complete_welcome();
         }
         if self.view.github.active.is_some()
-            && (previous_client != self.view.github.client_id || previous_view.active.is_none())
+            && (previous_client != self.view.github.client_id
+                || previous_view.active.is_none()
+                || previous_view.pat_saved != self.view.github.pat_saved)
         {
             self.save_github();
         }
+        if previous_view.pat_saved != self.view.github.pat_saved
+            && self
+                .store
+                .as_ref()
+                .is_none_or(|store| store.save_pat_marker(self.view.github.pat_saved).is_err())
+        {
+            self.view.github.notice = Some(Notice::StorageUnavailable);
+        }
+    }
+
+    pub(super) fn complete_github(&mut self, result: Message) {
+        let cancelled = self
+            .github
+            .cancellation
+            .take()
+            .is_some_and(|flag| flag.check().is_err());
+        let before = self.github.before.take();
+        let authorizing_remote = std::mem::take(&mut self.github.authorizing_remote);
+        self.apply_github_view(result.view, cancelled);
         match result.effect {
             Effect::None => {}
             Effect::Open(url) => open_browser(&url),
@@ -471,6 +549,8 @@ impl Coordinator {
                 Notice::Timeout => RemoteNotice::Timeout,
                 Notice::Offline => RemoteNotice::Offline,
                 Notice::LocalGitFailed => RemoteNotice::Stale,
+                Notice::Reconnect | Notice::Expired | Notice::SignedOut => RemoteNotice::Reconnect,
+                Notice::SsoRequired => RemoteNotice::SsoRequired,
                 _ => RemoteNotice::Authentication,
             });
         }
@@ -540,10 +620,10 @@ fn open_browser(url: &str) {
     }
 }
 
-// The only query-bearing URL is generated from the private in-flight OAuth attempt.
+// Callers validate browser destinations or generate them from an in-flight OAuth attempt.
 pub(crate) fn launch_browser(url: &str) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     #[cfg(target_os = "linux")]
     let mut command = {
@@ -568,22 +648,55 @@ pub(crate) fn launch_browser(url: &str) -> bool {
         Command::new(root.join("explorer.exe"))
     };
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    if let Ok(mut child) = command
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
     {
-        let _ = thread::Builder::new().spawn(move || child.wait());
-        return true;
+        crate::desktop_processes::launch(command.arg(url)).is_ok()
     }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgetting_a_workspace_prunes_its_binding_and_resolved_repository() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().expect("profile");
+        let store = Store::at(dir.path(), dir.path());
+        let (events, _) = crossbeam_channel::bounded(1);
+        let (watch, _) = crossbeam_channel::bounded(1);
+        let (completion, _) = crossbeam_channel::bounded(1);
+        let mut coordinator = Coordinator::new(
+            Some(store),
+            Arc::new(Mutex::new(super::super::ViewUpdate::default())),
+            egui::Context::default(),
+            events,
+            watch,
+            completion,
+        );
+        let path = dir.path().join("repo");
+        let key = RepositoryKey::new("fixture", "sample").expect("repository key");
+        let id = AccountId {
+            method: gitrust_core::github::AuthMethod::Device,
+            number: 1,
+        };
+        coordinator.view.recent.paths.push(path.clone());
+        coordinator.github.bindings.insert(path.clone(), id);
+        coordinator.github.local_catalog.insert(path.clone(), key);
+        coordinator.sync_local_catalog();
+        assert_eq!(coordinator.view.github.local_repositories.len(), 1);
+        coordinator.prune_github_workspace(&path);
+        assert_eq!(coordinator.view.github.local_repositories.len(), 0);
+        assert!(!coordinator.github.bindings.contains_key(&path));
+        let (_, _, saved) = coordinator
+            .store
+            .as_ref()
+            .expect("store")
+            .load_github()
+            .expect("saved bindings");
+        assert!(!saved.contains_key(&path));
+    }
 
     #[test]
     fn opens_official_authorization_page_once_per_active_prompt() {

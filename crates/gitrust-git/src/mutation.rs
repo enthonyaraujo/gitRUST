@@ -1,8 +1,8 @@
 use std::{collections::HashSet, fmt, path::PathBuf, sync::Arc};
 
 use gitrust_core::changes::{
-    ChangeKey, ChangePreview, ChangeSide, ChangedPath, CommitDraft, PatchHunk, PatchLine, PatchRow,
-    PatchSelection,
+    ChangeKey, ChangePreview, ChangeSide, ChangedPath, CommitDraft, PartialActions, PatchHunk,
+    PatchLine, PatchRow, PatchSelection,
 };
 
 use crate::{
@@ -16,6 +16,9 @@ pub struct ChangePatch {
     pub(crate) key: ChangeKey,
     pub(crate) raw: Vec<u8>,
     pub(crate) file: Option<DiffFile>,
+    pub(crate) options: gitrust_core::changes::DiffOptions,
+    pub(crate) media: Option<Arc<gitrust_core::changes::BinaryDiff>>,
+    pub(crate) worktree_bytes: Option<Arc<[u8]>>,
 }
 
 impl fmt::Debug for ChangePatch {
@@ -89,28 +92,43 @@ impl ChangePatch {
             .max()
             .unwrap_or(0);
         let mut unified: Vec<_> = (0..metadata.len()).map(PatchRow::Metadata).collect();
-        let mut split = unified.clone();
         for (index, hunk) in hunks.iter().enumerate() {
-            project_hunk(index, &hunk.lines, &mut unified, &mut split);
+            project_hunk(index, &hunk.lines, &mut unified);
         }
         let metadata = metadata.into_iter().map(str::to_owned).collect();
+        let has_bidi = text.chars().any(gitrust_core::changes::bidi_control);
         ChangePreview {
             key: self.key.clone(),
             text,
             metadata,
             unified,
-            split,
+            split: std::sync::OnceLock::new(),
             columns,
             binary: self.file.as_ref().is_some_and(|file| file.binary),
-            partial: self.partial_file().is_some(),
+            media: self.media.clone(),
+            options: self.options,
+            has_bidi,
+            partial: match (self.partial_file(), self.worktree_bytes.as_ref()) {
+                (Some(_), Some(_)) => PartialActions::Worktree,
+                (Some(_), None) => PartialActions::Index,
+                _ => PartialActions::None,
+            },
             hunks,
         }
+    }
+
+    pub(crate) fn same_patch(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.raw == other.raw
+            && self.file == other.file
+            && self.options == other.options
     }
 
     fn partial_file(&self) -> Option<&DiffFile> {
         self.file.as_ref().filter(|file| {
             let regular = |mode| matches!(mode, 0o100_644 | 0o100_755);
-            self.key.side != ChangeSide::Conflict
+            self.options == gitrust_core::changes::DiffOptions::default()
+                && self.key.side != ChangeSide::Conflict
                 && !file.binary
                 && !file.hunks.is_empty()
                 && file.from.is_none()
@@ -126,6 +144,26 @@ impl ChangePatch {
     }
 
     pub(crate) fn subset(&self, selections: &[PatchSelection]) -> Result<Vec<u8>, GitError> {
+        self.build_subset(selections, self.key.side == ChangeSide::Staged)
+    }
+
+    pub(crate) fn reverse_subset(
+        &self,
+        selections: &[PatchSelection],
+    ) -> Result<Vec<u8>, GitError> {
+        if self.worktree_bytes.is_none() || self.key.side != ChangeSide::Unstaged {
+            return Err(GitError::UnsupportedRepositoryFeature(
+                "partial worktree discard",
+            ));
+        }
+        self.build_subset(selections, true)
+    }
+
+    fn build_subset(
+        &self,
+        selections: &[PatchSelection],
+        reverse: bool,
+    ) -> Result<Vec<u8>, GitError> {
         let file = self
             .partial_file()
             .ok_or(GitError::UnsupportedRepositoryFeature(
@@ -141,7 +179,6 @@ impl ChangePatch {
                     line: Some(line),
                 })
         };
-        let reverse = self.key.side == ChangeSide::Staged;
         let (base_mode, target_mode) = if reverse {
             (file.modes[1], file.modes[0])
         } else {
@@ -264,25 +301,17 @@ fn columns(text: &str) -> usize {
     })
 }
 
-fn project_hunk(
-    index: usize,
-    lines: &[PatchLine],
-    unified: &mut Vec<PatchRow>,
-    split: &mut Vec<PatchRow>,
-) {
+fn project_hunk(index: usize, lines: &[PatchLine], unified: &mut Vec<PatchRow>) {
     unified.push(PatchRow::Hunk(index));
-    split.push(PatchRow::Hunk(index));
     let mut first = 0;
     while first < lines.len() {
         let line = &lines[first];
         if line.old.is_some() && line.new.is_some() {
             let row = PatchRow::Lines(index, [Some(first); 2]);
             unified.push(row);
-            split.push(row);
             if !line.newline {
                 let row = PatchRow::NoNewline([true, true]);
                 unified.push(row);
-                split.push(row);
             }
             first += 1;
             continue;
@@ -301,15 +330,6 @@ fn project_hunk(
                 old.push(position);
             } else {
                 new.push(position);
-            }
-        }
-        for offset in 0..old.len().max(new.len()) {
-            let pair = [old.get(offset).copied(), new.get(offset).copied()];
-            split.push(PatchRow::Lines(index, pair));
-            let marker =
-                pair.map(|position| position.is_some_and(|position| !lines[position].newline));
-            if marker.into_iter().any(|missing| missing) {
-                split.push(PatchRow::NoNewline(marker));
             }
         }
         // Preserve Git's order in unified mode and associate each line with
@@ -372,6 +392,8 @@ pub enum MutationAction {
     Navigate(Box<crate::RefMutation>),
     /// Update the index from selected worktree paths.
     Stage(Vec<ChangeKey>),
+    /// Change the root ignore file.
+    Ignore(gitrust_core::changes::IgnoreEdit),
     /// Reset the selected entries in the index.
     Unstage(Vec<ChangeKey>),
     /// Apply only selected changes from an engine-issued patch.
@@ -381,20 +403,49 @@ pub enum MutationAction {
         /// Approved hunks and lines.
         selection: Vec<PatchSelection>,
     },
+    /// Reverse selected changes in a reviewed worktree file.
+    DiscardPartial {
+        /// Original, byte-preserving patch and worktree bytes.
+        patch: Arc<ChangePatch>,
+        /// Explicitly approved changes.
+        selection: Vec<PatchSelection>,
+    },
     /// Discard exactly the changes explicitly confirmed by the user.
-    Discard(Vec<ChangePatch>),
+    Discard {
+        /// Reviewed patches to discard.
+        patches: Vec<ChangePatch>,
+        /// Safe OS Trash default or explicit permanent deletion fallback.
+        mode: gitrust_core::changes::DiscardMode,
+    },
     /// Commit the index or rewrite HEAD if explicitly requested.
     Commit(CommitDraft),
+    /// Commit after explicitly accepting the oversized blob warning.
+    CommitReviewed(CommitDraft),
+    /// Soft-reset the latest commit on the active branch (`HEAD~1` or unborn on root commit).
+    UndoLastCommit {
+        /// Expected HEAD commit object ID for compare-and-swap protection.
+        expected_head: crate::ObjectId,
+    },
+    /// Resolve a conflicted path using ours or theirs and stage the resolution.
+    ResolveConflict {
+        /// Repository-relative conflicted path.
+        path: PathBuf,
+        /// Side to keep.
+        strategy: gitrust_core::changes::ConflictResolution,
+    },
 }
 
 impl fmt::Debug for MutationAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Stage(_) => "Stage",
+            Self::Ignore(_) => "Ignore",
             Self::Unstage(_) => "Unstage",
             Self::Partial { .. } => "Partial",
-            Self::Discard(_) => "Discard",
-            Self::Commit(_) => "Commit",
+            Self::Discard { .. } | Self::DiscardPartial { .. } => "Discard",
+            Self::Commit(_) | Self::CommitReviewed(_) => "Commit",
+            Self::UndoLastCommit { .. } => "UndoLastCommit",
+            Self::ResolveConflict { .. } => "ResolveConflict",
             Self::Navigate(_) => "Navigate",
         })
     }
@@ -404,8 +455,12 @@ impl Mutation {
     pub(crate) const fn safety_class(&self) -> OperationSafetyClass {
         if matches!(
             &self.action,
-            MutationAction::Discard(_)
+            MutationAction::Discard { .. }
+                | MutationAction::DiscardPartial { .. }
                 | MutationAction::Commit(CommitDraft { amend: true, .. })
+                | MutationAction::CommitReviewed(CommitDraft { amend: true, .. })
+                | MutationAction::UndoLastCommit { .. }
+                | MutationAction::ResolveConflict { .. }
                 | MutationAction::Navigate(_)
         ) {
             OperationSafetyClass::DestructiveWrite
@@ -420,6 +475,18 @@ impl Mutation {
 /// # Errors
 /// Returns an error for paths unrepresentable on the current platform.
 pub fn change_rows(status: &RepositoryStatus) -> Result<Vec<ChangedPath>, GitError> {
+    change_rows_with_conflicts(None, status)
+}
+
+/// Convert porcelain entries into rows and, when a worktree root is supplied,
+/// count on-disk `<<<<<<<` conflict markers for unmerged entries safely without following symlinks.
+///
+/// # Errors
+/// Returns an error for paths unrepresentable on the current platform.
+pub fn change_rows_with_conflicts(
+    worktree: Option<&std::path::Path>,
+    status: &RepositoryStatus,
+) -> Result<Vec<ChangedPath>, GitError> {
     let mut rows = Vec::with_capacity(status.entries.len());
     for entry in &status.entries {
         let path = entry.path.to_path_buf()?;
@@ -428,7 +495,7 @@ pub fn change_rows(status: &RepositoryStatus) -> Result<Vec<ChangedPath>, GitErr
             _ => None,
         };
         let modes = entry.modes.unwrap_or_default();
-        let mut add = |side, status, mode_changed| {
+        let mut add = |side, status, mode_changed, conflict| {
             rows.push(ChangedPath {
                 key: ChangeKey {
                     path: path.clone(),
@@ -439,11 +506,30 @@ pub fn change_rows(status: &RepositoryStatus) -> Result<Vec<ChangedPath>, GitErr
                     .then(|| sources.clone())
                     .flatten(),
                 mode_changed,
+                conflict,
             });
         };
         match entry.kind {
-            EntryKind::Untracked => add(ChangeSide::Untracked, '?', false),
-            EntryKind::Unmerged { .. } => add(ChangeSide::Conflict, 'U', false),
+            EntryKind::Untracked => add(ChangeSide::Untracked, '?', false, None),
+            EntryKind::Unmerged { modes, .. } => {
+                let ours_present = modes[1] != 0;
+                let theirs_present = modes[2] != 0;
+                let kind = if ours_present && theirs_present {
+                    gitrust_core::changes::ConflictKind::Content
+                } else {
+                    gitrust_core::changes::ConflictKind::ModifyDelete {
+                        ours_present,
+                        theirs_present,
+                    }
+                };
+                let markers = worktree.and_then(|root| count_conflict_markers(root, &path));
+                add(
+                    ChangeSide::Conflict,
+                    'U',
+                    false,
+                    Some(gitrust_core::changes::ConflictInfo { kind, markers }),
+                );
+            }
             EntryKind::Ignored => {}
             _ => {
                 if let Some(mark) = entry.index.and_then(change_letter) {
@@ -451,6 +537,7 @@ pub fn change_rows(status: &RepositoryStatus) -> Result<Vec<ChangedPath>, GitErr
                         ChangeSide::Staged,
                         mark,
                         modes[0] != modes[1] && modes[0] != 0 && modes[1] != 0,
+                        None,
                     );
                 }
                 if let Some(mark) = entry.worktree.and_then(change_letter) {
@@ -458,12 +545,50 @@ pub fn change_rows(status: &RepositoryStatus) -> Result<Vec<ChangedPath>, GitErr
                         ChangeSide::Unstaged,
                         mark,
                         modes[1] != modes[2] && modes[1] != 0 && modes[2] != 0,
+                        None,
                     );
                 }
             }
         }
     }
     Ok(rows)
+}
+
+fn count_conflict_markers(root: &std::path::Path, relative: &std::path::Path) -> Option<usize> {
+    use std::io::Read as _;
+    const MAX_MARKER_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+    let resource = crate::RepoPath::new(relative.to_path_buf()).ok()?;
+    let mut current = root.to_path_buf();
+    let mut parts = resource.as_path().components().peekable();
+    while let Some(part) = parts.next() {
+        current.push(part);
+        let meta = std::fs::symlink_metadata(&current).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        if parts.peek().is_none() {
+            if !meta.is_file() || meta.len() > MAX_MARKER_SCAN_BYTES {
+                return None;
+            }
+        } else if !meta.is_dir() {
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&current)
+        .ok()?
+        .take(MAX_MARKER_SCAN_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_MARKER_SCAN_BYTES || bytes.iter().take(8192).any(|&byte| byte == 0)
+    {
+        return None;
+    }
+    let count = bytes
+        .split(|&byte| byte == b'\n')
+        .filter(|line| line.starts_with(b"<<<<<<<"))
+        .count();
+    Some(count)
 }
 
 const fn change_letter(change: FileChange) -> Option<char> {

@@ -22,7 +22,7 @@ git --version
 
 ## 2. Platform System Dependencies
 
-During Stages 04–07, Linux is the development and automatic CI target. The Windows and macOS build definitions remain available for manual workflow dispatch through the deferred-platform option. Native tests, graphics validation, and compatibility fixes across all three platforms resume in Stage 08.
+Stage 08 runs the same check, test and release build on the Ubuntu, Windows and macOS GitHub-hosted runners. Format, Clippy, the Rust 1.97.1 check and tests, and the dependency audit also run on Linux. Native interactive graphics validation remains a separate release requirement.
 
 ### Linux (First-Class Platform: Wayland & X11)
 
@@ -107,6 +107,24 @@ cargo build --locked --workspace --release
 
 `cargo test --locked --workspace` runs real-Git integration tests in temporary repositories. Missing, invalid and older Git binaries fail the tests explicitly. The Linux MSRV job and the platform test jobs record `git --version` before running the suites. The currently published Linux, Windows and macOS images include versions above the floor. For a self-hosted runner, provision an updated native Git and prefer its installation directory in PATH before running the jobs. The test suite neither installs nor upgrades system Git. The Unix path fixture exercises tabs, newlines and literal pathspecs on Linux and macOS. Linux also exercises a non-UTF-8 filename on disk. The macOS fixture checks non-UTF-8 bytes at the parser boundary because the hosted filesystem rejects that filename. To verify the floor, prepend the absolute directory of a separately built Git 2.45.0 executable to the test process PATH and run `cargo test --locked -p gitrust-git --test inspection`. [Ubuntu runner](https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2604-Readme.md) · [Windows runner](https://github.com/actions/runner-images/blob/main/images/windows/Windows2025-VS2026-Readme.md) · [macOS runner](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md)
 
+### Local Trello access
+
+Run `python3 scripts/trello-gitrust.py` from the repository root to read the open cards in `Em andamento`, `A fazer`, and `Documentos Importantes` on the [gitRUST board](https://trello.com/b/xlfMvQY4/gitrust). The script returns the title, description, link, due date, and due date completion as JSON. Pass `--list 'A fazer'` to select one list, or repeat `--list` to select several. The script uses Python 3.10 or newer and its standard library.
+
+Use a [Trello API key and a token with the `read` scope](https://developer.atlassian.com/cloud/trello/guides/rest-api/authorization/) from an account with access to the board. Keep the JSON file outside the repository with permissions `600` on POSIX systems. It must contain `key` and `token` string fields. The script checks `$XDG_CONFIG_HOME/gitrust/trello.json` first and falls back to `$XDG_CONFIG_HOME/layout-studio/trello.json` when the first file is absent. The default configuration directory is `~/.config` when `XDG_CONFIG_HOME` is unset. Use `--config /absolute/path/to/trello.json` to select credentials explicitly.
+
+Local Codex chats running under the same OS account can reuse the file. Each teammate running the script under a different account or on another machine needs local credentials from a Trello account with access to the board. Read mode only sends GET requests.
+
+To update a card, authorize a separate Trello token with `read,write` using the same API key. On Linux, store the token in the system keyring through `secret-tool`. The command prompts for the token locally.
+
+```sh
+secret-tool store --label='gitRUST Trello write token' service gitrust-trello access write
+python3 scripts/trello-gitrust.py --update CARD_ID \
+  --move-to 'REVISÃO (BACK END)' --append-report /absolute/path/to/report.md
+```
+
+Use the eight-character ID from the card URL. The command keeps the original description, appends the report once, and verifies the list and description after the update. It accepts only open cards on gitRUST and permits moves to `Em andamento` or either review list. The write token is retrieved from the keyring and the API key is read from the existing local configuration.
+
 ## 4. Running the Desktop Application
 
 ```bash
@@ -149,21 +167,42 @@ For the minimum-version check use an isolated Git 2.45.0 build with its matching
 
 ### Stage 04 verification
 
-On Linux, run the locked stable and MSRV checks and tests, Clippy, the release build, and the dependency audit. The Git integration fixtures use disposable repositories and can be rerun with Git 2.45.0 first on `PATH`. Use the built native desktop app against another disposable repository to verify staging, partial operations, commits, amend and reviewed discard. OpenPGP and SSH signing use system tools only when selected. Automatic Windows and macOS CI jobs are suspended during Stages 04–07 and remain available through manual workflow dispatch.
+On Linux, run the locked stable and MSRV checks and tests, Clippy, the release build, and the dependency audit. The Git integration fixtures use disposable repositories and can be rerun with Git 2.45.0 first on `PATH`. Use the built native desktop app against another disposable repository to verify staging, partial operations, commits, amend and reviewed discard. OpenPGP and SSH signing use system tools only when selected. Stage 08 restores the automatic Windows and macOS CI jobs.
 
-[Changes and Commits](CHANGES_AND_COMMITS.md) · [Cross-platform validation](ROADMAP.md#stage-07--cross-platform-validation)
+[Changes and Commits](CHANGES_AND_COMMITS.md) · [Cross-platform validation](ROADMAP.md#stage-08--cross-platform-validation)
 
 ## Stage 06 remote integration fixtures
 
-On Linux, the workspace test suite uses Python 3 and OpenSSL for an ephemeral loopback HTTPS server backed by `git http-backend`. When OpenSSH server and key generation tools are available, the SSH fixture starts a temporary loopback server with disposable keys and invokes the application's native bridge. These fixtures require no provider account or access to a public service. Run both explicitly with:
+The workspace test suite uses Python 3 and OpenSSL on Linux, Windows and macOS for an ephemeral loopback HTTPS server backed by the same native Git executable used by the engine. CI sets `GITRUST_REQUIRE_HTTPS_FIXTURE=1` so missing tools fail the gate. The Linux OpenSSH fixture starts a temporary loopback server with disposable keys and invokes the application's native bridge when its tools are available. These fixtures require no provider account or access to a public service. Run both explicitly with:
 
 ```bash
 cargo test --locked -p gitrust-git --test inspection remotes:: -- --nocapture
 cargo test --locked -p gitrust-app --test remote_ssh -- --nocapture
 ```
 
-Fixtures report missing prerequisites on standard error. To validate the Git 2.45.0 floor, prepend an installed Git 2.45.0 with its matching transport helpers to the test command's `PATH`. The OpenSSH and Secret Service integration paths are Linux-first. Stage 08 covers platform trust stores, helper discovery, the SSH client path and native GUI validation on Windows and macOS.
+Fixtures report missing prerequisites on standard error. To validate the Git 2.45.0 floor, prepend an installed Git 2.45.0 with its matching transport helpers to the test command's `PATH`. For HTTPS, system helper selection discovers Linux libsecret, macOS osxkeychain, or Git Credential Manager in a system Git for Windows installation. The Git memory cache is available where the native `credential-cache` helper is installed. The application does not load repository-selected helpers.
+
+SSH uses OpenSSH installed in a trusted system location. Choose a key file or use an SSH agent. Compare a first connection's SHA-256 fingerprint with a trusted source before approving it. OpenSSH writes the approved key to its default `known_hosts` or the file selected in the authentication dialog. Changed keys stop the operation. A protected explicit identity can request its passphrase through a masked dialog for the current transfer. The Linux loopback fixture exercises first-use approval, rejection, key changes, and encrypted identities. Native Windows and macOS validation is tracked in the release checklist.
+
+The **Auto-fetch** preference is off by default. An enabled interval targets the active repository's upstream remote, then its origin or first eligible remote. The timer pauses when the window loses focus and restarts when focus returns. Background transfers do not request SSH approvals or private-key passphrases.
+
+If Git reports dubious ownership, inspect the canonical path in the approval dialog before proceeding. The approval applies to that directory in the current gitRUST session. It is passed to the necessary Git operations as an exact `safe.directory` value. User and system Git configuration files need no edits.
 
 ## Stage 07 GitHub fixtures
 
 Run `cargo test --locked -p gitrust-providers` for deterministic HTTPS policy and REST contract tests using controlled loopback responses. The Linux vault integration test is opt-in and requires an isolated Secret Service session. A live Device Flow requires the owner's [GitHub App](GITHUB_APP_SETUP.md).
+
+## Linux Tier 1 Packaging (Wave 7)
+
+Reproducible Linux packages (`.tar.gz`, `.deb`, `.rpm`, and optional `.AppImage`) plus an SPDX 2.3 SBOM, bundled third-party license notices, and `SHA256SUMS` are assembled by [`packaging/scripts/package_linux.py`](../packaging/scripts/package_linux.py). See [`packaging/README.md`](../packaging/README.md) for prerequisites, `SOURCE_DATE_EPOCH` usage, and container install/upgrade/uninstall checks.
+
+```bash
+desktop-file-validate packaging/linux/gitrust.desktop
+appstreamcli validate --pedantic --no-net packaging/linux/io.github.enthonyaraujo.gitrust.metainfo.xml
+SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
+python3 packaging/scripts/package_linux.py \
+  --binary target/release/gitrust \
+  --output-dir dist/linux \
+  --formats tarball deb rpm \
+  --require-validators
+```

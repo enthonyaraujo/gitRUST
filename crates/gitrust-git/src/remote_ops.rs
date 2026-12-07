@@ -15,7 +15,7 @@ use gitrust_core::{
 use crate::{
     AbortProof, GitError, HeadState, NavigationOutcome, ObjectId, ReferenceName, RemoteEndpoint,
     RepositoryCandidate, RepositoryStatus, TaskValue, TrustedRepository,
-    model::{records, split_once},
+    model::{path_from_bytes, records, split_once},
     transport::{Network, network_notice},
 };
 
@@ -24,6 +24,8 @@ use super::{
     write,
 };
 
+const REMOTE_STDERR_MIN: usize = 1024 * 1024;
+
 /// Observed local remote configuration and tracking state.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RemoteSnapshot {
@@ -31,8 +33,12 @@ pub struct RemoteSnapshot {
     pub entries: Vec<Remote>,
     /// Configured remote and upstream branch.
     pub upstream: Option<(String, String)>,
-    /// Current branch.
+    /// Last-fetched object ID of the remote-tracking upstream ref (`refs/remotes/<remote>/<branch>`).
+    pub upstream_oid: Option<ObjectId>,
+    /// Current branch display name (lossy UTF-8 when raw branch bytes are non-UTF-8).
     pub current: Option<String>,
+    /// Exact byte representation of the current local branch name (`refs/heads/<bytes>`).
+    pub current_bytes: Option<Vec<u8>>,
     /// Local divergence against the last known upstream.
     pub divergence: Option<(u64, u64)>,
     /// Whether status has staged, unstaged, untracked or conflicted changes.
@@ -108,6 +114,97 @@ struct Endpoints {
     push: Vec<Option<RemoteEndpoint>>,
 }
 
+struct ParsedRemoteConfig {
+    entries: Vec<Remote>,
+    upstream: Option<(String, String)>,
+    preference: Integration,
+}
+
+fn parse_remote_config(
+    stdout: &[u8],
+    current_bytes: Option<&[u8]>,
+) -> Result<ParsedRemoteConfig, GitError> {
+    let mut entries: BTreeMap<String, Endpoints> = BTreeMap::new();
+    let mut branch_remote = None;
+    let mut branch_merge = None;
+    let mut preference = Integration::FastForward;
+    let mut only_ff = false;
+    let branch_key = current_bytes.map(|bytes| {
+        let mut prefix = Vec::with_capacity(b"branch.".len() + bytes.len() + 1);
+        prefix.extend_from_slice(b"branch.");
+        prefix.extend_from_slice(bytes);
+        prefix.push(b'.');
+        prefix
+    });
+    for record in records(stdout)? {
+        let (raw_key, raw_value) = split_once(record, b'\n').unwrap_or((record, &[]));
+        if let Some(field) = branch_key
+            .as_deref()
+            .and_then(|prefix| raw_key.strip_prefix(prefix))
+        {
+            let value = std::str::from_utf8(raw_value).ok();
+            match field {
+                b"remote" => {
+                    branch_remote = value
+                        .filter(|name| remote_name(name).is_ok())
+                        .map(str::to_owned);
+                }
+                b"merge" => {
+                    branch_merge = value
+                        .and_then(|value| value.strip_prefix("refs/heads/"))
+                        .filter(|name| branch_name(name).is_ok())
+                        .map(str::to_owned);
+                }
+                _ => {}
+            }
+        }
+        let Ok(key) = std::str::from_utf8(raw_key) else {
+            continue;
+        };
+        let value = std::str::from_utf8(raw_value).ok();
+        if let Some((name, field)) = key
+            .strip_prefix("remote.")
+            .and_then(|key| key.rsplit_once('.'))
+            && remote_name(name).is_ok()
+        {
+            let entry = entries.entry(name.to_owned()).or_default();
+            let endpoint = value.and_then(|value| RemoteEndpoint::new(value).ok());
+            match field {
+                "url" => entry.fetch.push(endpoint),
+                "pushurl" => entry.push.push(endpoint),
+                _ => {}
+            }
+        }
+        match (key, value) {
+            ("pull.rebase", Some("true")) => preference = Integration::Rebase,
+            ("pull.rebase", Some("false")) => preference = Integration::Merge,
+            ("pull.ff", Some(value)) => only_ff = value == "only",
+            _ => {}
+        }
+    }
+    let entries = entries
+        .into_iter()
+        .map(|(name, urls)| {
+            let fetch = single_url(&urls.fetch);
+            let push = if urls.push.is_empty() {
+                fetch.clone()
+            } else {
+                single_url(&urls.push)
+            };
+            Remote { name, fetch, push }
+        })
+        .collect();
+    Ok(ParsedRemoteConfig {
+        entries,
+        upstream: branch_remote.zip(branch_merge),
+        preference: if only_ff {
+            Integration::FastForward
+        } else {
+            preference
+        },
+    })
+}
+
 impl Runner<'_> {
     pub(super) fn remotes(
         &self,
@@ -124,94 +221,51 @@ impl Runner<'_> {
                 "--list",
             ]),
         )?;
-        let mut entries: BTreeMap<String, Endpoints> = BTreeMap::new();
-        let mut branch_remote = None;
-        let mut branch_merge = None;
-        let mut preference = Integration::FastForward;
-        let mut only_ff = false;
-        let current = match self.head(repo, width)? {
+        let current_bytes = match self.head(repo, width)? {
             HeadState::Attached(name, _) | HeadState::Unborn(name) => name
                 .as_bytes()
                 .strip_prefix(b"refs/heads/")
-                .and_then(|name| std::str::from_utf8(name).ok())
-                .map(str::to_owned),
+                .map(<[u8]>::to_vec),
             HeadState::Detached(_) => None,
         };
-        let branch_key = current.as_ref().map(|name| format!("branch.{name}."));
-        for record in records(&output.stdout)? {
-            let (key, value) = split_once(record, b'\n').unwrap_or((record, &[]));
-            let Ok(key) = std::str::from_utf8(key) else {
-                continue;
-            };
-            let value = std::str::from_utf8(value).ok();
-            if let Some((name, field)) = key
-                .strip_prefix("remote.")
-                .and_then(|key| key.rsplit_once('.'))
-                && remote_name(name).is_ok()
-            {
-                let entry = entries.entry(name.to_owned()).or_default();
-                let endpoint = value.and_then(|value| RemoteEndpoint::new(value).ok());
-                match field {
-                    "url" => entry.fetch.push(endpoint),
-                    "pushurl" => entry.push.push(endpoint),
-                    _ => {}
-                }
-            }
-            if let Some(field) = branch_key
-                .as_ref()
-                .and_then(|prefix| key.strip_prefix(prefix))
-            {
-                match field {
-                    "remote" => {
-                        branch_remote = value
-                            .filter(|name| remote_name(name).is_ok())
-                            .map(str::to_owned);
-                    }
-                    "merge" => {
-                        branch_merge = value
-                            .and_then(|value| value.strip_prefix("refs/heads/"))
-                            .filter(|name| branch_name(name).is_ok())
-                            .map(str::to_owned);
-                    }
-                    _ => {}
-                }
-            }
-            match (key, value) {
-                ("pull.rebase", Some("true")) => preference = Integration::Rebase,
-                ("pull.rebase", Some("false")) => preference = Integration::Merge,
-                ("pull.ff", Some(value)) => only_ff = value == "only",
-                _ => {}
-            }
-        }
-        let entries = entries
-            .into_iter()
-            .map(|(name, urls)| {
-                let fetch = single_url(&urls.fetch);
-                let push = if urls.push.is_empty() {
-                    fetch.clone()
-                } else {
-                    single_url(&urls.push)
-                };
-                Remote { name, fetch, push }
-            })
-            .collect();
+        let parsed = parse_remote_config(&output.stdout, current_bytes.as_deref())?;
+        let current = current_bytes
+            .as_deref()
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
         let status = if repo.repository().worktree().is_some() {
             Some(self.fresh_status(repo, width, false)?)
         } else {
             None
         };
+        let upstream_oid = parsed.upstream.as_ref().and_then(|(remote, branch)| {
+            let tracking = format!("refs/remotes/{remote}/{branch}^{{commit}}");
+            let out = self
+                .run(
+                    Some(cwd),
+                    GitCommandSpec::new(Builtin::RevParse).args([
+                        "--verify",
+                        "--end-of-options",
+                        &tracking,
+                    ]),
+                    &[],
+                    self.limits,
+                )
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            super::object(strip_line_end(&out.stdout).ok()?, width).ok()
+        });
         Ok(RemoteSnapshot {
-            entries,
+            entries: parsed.entries,
             current,
-            upstream: branch_remote.zip(branch_merge),
+            current_bytes,
+            upstream: parsed.upstream,
+            upstream_oid,
             divergence: status.as_ref().and_then(|status| status.branch.divergence),
             worktree_dirty: status.is_some_and(|status| !status.entries.is_empty()),
             rebase: rebase_path(repo)?.is_some(),
-            preference: if only_ff {
-                Integration::FastForward
-            } else {
-                preference
-            },
+            preference: parsed.preference,
         })
     }
 
@@ -231,7 +285,29 @@ impl Runner<'_> {
         repo: &TrustedRepository,
         request: &RemoteRequest,
     ) -> Result<TaskValue, GitError> {
-        let (_, width, _) = self.prepare(repo)?;
+        let prepared = self.prepare(repo)?;
+        let width = prepared.width;
+        if prepared.safety.has_lfs
+            && matches!(
+                request.action,
+                RemoteAction::Pull(..)
+                    | RemoteAction::Push { .. }
+                    | RemoteAction::PushTags(..)
+                    | RemoteAction::ForcePushWithLease { .. }
+                    | RemoteAction::Publish { .. }
+                    | RemoteAction::RebaseLocal(_)
+                    | RemoteAction::CheckoutReview { .. }
+                    | RemoteAction::ContinueRebase
+                    | RemoteAction::ContinueRebaseOnDisk
+                    | RemoteAction::SkipRebase
+                    | RemoteAction::AbortRebase
+                    | RemoteAction::AbortRebaseConfirmed
+            )
+        {
+            return Err(GitError::UnsupportedRepositoryFeature(
+                "Git LFS mutations and pushes are disabled to prevent pointer corruption",
+            ));
+        }
         let snapshot = self.remotes(repo, width)?;
         if snapshot != request.expected {
             return Err(GitError::StaleSnapshot);
@@ -241,10 +317,28 @@ impl Runner<'_> {
         {
             return Err(GitError::StaleSnapshot);
         }
+        self.execute_remote_action(repo, width, request, &snapshot)
+    }
+
+    fn execute_remote_action(
+        &mut self,
+        repo: &TrustedRepository,
+        width: usize,
+        request: &RemoteRequest,
+        snapshot: &RemoteSnapshot,
+    ) -> Result<TaskValue, GitError> {
         let result = match &request.action {
             RemoteAction::Fetch(names, auth) => {
-                self.fetch_all(repo, request, &snapshot, names, auth)?
+                self.fetch_all(repo, request, snapshot, names, auth)?
             }
+            RemoteAction::FetchTags(name, auth) | RemoteAction::PushTags(name, auth) => {
+                self.transfer_tags(repo, request, selected(snapshot, name)?, auth)?
+            }
+            RemoteAction::DeleteRemoteBranch {
+                remote,
+                branch,
+                auth,
+            } => self.delete_remote_branch(repo, width, request, remote, branch, auth)?,
             RemoteAction::Pull(name, integration, auth) => {
                 self.pull(repo, width, request, name, *integration, auth)?
             }
@@ -253,7 +347,22 @@ impl Runner<'_> {
                 branch,
                 track,
                 auth,
-            } => self.push(repo, width, request, remote, branch, *track, auth)?,
+            } => self.push(repo, width, request, remote, branch, *track, None, auth)?,
+            RemoteAction::ForcePushWithLease {
+                remote,
+                branch,
+                expected_remote_oid,
+                auth,
+            } => self.push(
+                repo,
+                width,
+                request,
+                remote,
+                branch,
+                false,
+                Some(expected_remote_oid.as_str()),
+                auth,
+            )?,
             RemoteAction::Publish {
                 remote,
                 url,
@@ -270,6 +379,11 @@ impl Runner<'_> {
             RemoteAction::ContinueRebase | RemoteAction::AbortRebase => {
                 self.recover_rebase(repo, width, request)?
             }
+            RemoteAction::ContinueRebaseOnDisk
+            | RemoteAction::SkipRebase
+            | RemoteAction::AbortRebaseConfirmed => {
+                self.recover_rebase_on_disk(repo, width, request)?
+            }
             operation => {
                 if snapshot.rebase
                     || navigation::incompatible(repo)?
@@ -279,7 +393,7 @@ impl Runner<'_> {
                         "operation in progress",
                     ));
                 }
-                self.edit_remote(repo, &snapshot, operation)?;
+                self.edit_remote(repo, snapshot, operation)?;
                 RemoteResult::new(RemoteNotice::Updated)
             }
         };
@@ -299,7 +413,7 @@ impl Runner<'_> {
     ) -> Result<RemoteResult, GitError> {
         remote_name(name)?;
         branch_name(branch)?;
-        if request.expected.current.as_deref() != Some(branch)
+        if request.expected.current_bytes.as_deref() != Some(branch.as_bytes())
             || request
                 .status
                 .as_ref()
@@ -332,7 +446,7 @@ impl Runner<'_> {
         if selected(&updated.expected, name)?.push.as_deref() != Some(url) {
             return Err(GitError::StaleSnapshot);
         }
-        self.push(repo, width, &updated, name, branch, true, auth)
+        self.push(repo, width, &updated, name, branch, true, None, auth)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -512,6 +626,29 @@ impl Runner<'_> {
         Ok(())
     }
 
+    fn config_bytes(&self, cwd: &Path, key: &[u8], value: Option<&str>) -> Result<(), GitError> {
+        let key_os = path_from_bytes(key)?.into_os_string();
+        let command = GitCommandSpec::new(Builtin::Config).arg("--local");
+        if let Some(value) = value {
+            self.checked_local(
+                cwd,
+                command.args(["--replace-all", "--"]).arg(key_os).arg(value),
+            )
+            .map_err(sanitized)?;
+        } else {
+            let output = self.run(
+                Some(cwd),
+                command.args(["--unset-all", "--"]).arg(key_os),
+                &[],
+                self.limits,
+            )?;
+            if output.status.code() != Some(5) {
+                checked(output, false).map_err(sanitized)?;
+            }
+        }
+        Ok(())
+    }
+
     fn upstream(
         &self,
         cwd: &Path,
@@ -521,15 +658,19 @@ impl Runner<'_> {
     ) -> Result<(), GitError> {
         branch_name(branch)?;
         let current = snapshot
-            .current
-            .as_ref()
+            .current_bytes
+            .as_deref()
             .ok_or(GitError::InvalidReference)?;
-        self.config(cwd, &format!("branch.{current}.remote"), Some(remote))?;
-        self.config(
-            cwd,
-            &format!("branch.{current}.merge"),
-            Some(&format!("refs/heads/{branch}")),
-        )
+        let mut remote_key = Vec::with_capacity(b"branch..remote".len() + current.len());
+        remote_key.extend_from_slice(b"branch.");
+        remote_key.extend_from_slice(current);
+        remote_key.extend_from_slice(b".remote");
+        let mut merge_key = Vec::with_capacity(b"branch..merge".len() + current.len());
+        merge_key.extend_from_slice(b"branch.");
+        merge_key.extend_from_slice(current);
+        merge_key.extend_from_slice(b".merge");
+        self.config_bytes(cwd, &remote_key, Some(remote))?;
+        self.config_bytes(cwd, &merge_key, Some(&format!("refs/heads/{branch}")))
     }
 
     fn transfer(
@@ -546,7 +687,10 @@ impl Runner<'_> {
             Some(cwd),
             command,
             &[],
-            self.limits,
+            process::ProcessLimits {
+                stderr: self.limits.stderr.max(REMOTE_STDERR_MIN),
+                ..self.limits
+            },
             process::Policy::Network(&network, request.progress.as_ref()),
             &network.options,
         );
@@ -600,19 +744,151 @@ impl Runner<'_> {
         Ok(())
     }
 
+    fn delete_remote_branch(
+        &mut self,
+        repo: &TrustedRepository,
+        width: usize,
+        request: &RemoteRequest,
+        name: &str,
+        branch: &gitrust_core::navigation::Reference,
+        auth: &Auth,
+    ) -> Result<RemoteResult, GitError> {
+        remote_name(name)?;
+        let location = repo.repository().location();
+        let remote = selected(&request.expected, name)?;
+        let endpoint = endpoint(remote.push.as_deref())?;
+        let prefix = format!("refs/remotes/{name}/");
+        let short = branch
+            .name
+            .strip_prefix(prefix.as_bytes())
+            .ok_or(GitError::InvalidReference)?;
+        if !branch.remote || short == b"HEAD" {
+            return Err(GitError::InvalidReference);
+        }
+        let mut target = b"refs/heads/".to_vec();
+        target.extend_from_slice(short);
+        ReferenceName::new(&target)?;
+        let tip = crate::RefTip {
+            name: ReferenceName::new(&branch.name)?,
+            id: ObjectId::new(&branch.commit)?,
+        };
+        let refs = self.branches(repo, width)?;
+        let reviewed = navigation::tip_in(&refs, &tip)?;
+        if !reviewed.remote_tracking || reviewed.symbolic {
+            return Err(GitError::InvalidReference);
+        }
+        self.validate_tracking_refs(repo, name)?;
+        repo.validate_reflogs(self.control)?;
+
+        let mut lease = b"--force-with-lease=".to_vec();
+        lease.extend_from_slice(&target);
+        lease.push(b':');
+        lease.extend_from_slice(tip.id.as_str().as_bytes());
+        target.insert(0, b':');
+        let command = GitCommandSpec::new(Builtin::Push)
+            .args([
+                "--porcelain",
+                "--no-verify",
+                "--no-follow-tags",
+                "--recurse-submodules=no",
+            ])
+            .arg(path_from_bytes(&lease)?.into_os_string())
+            .args(["--", endpoint.as_str()])
+            .arg(path_from_bytes(&target)?.into_os_string());
+        self.transfer(location, command, &endpoint, auth, request, true)?;
+
+        let tracking = GitCommandSpec::new(Builtin::UpdateRef)
+            .args(["--no-deref", "-d", "--"])
+            .arg(path_from_bytes(tip.name.as_bytes())?.into_os_string())
+            .arg(tip.id.as_str());
+        let updated = self.checked_local(location, tracking).is_ok()
+            || self
+                .run(
+                    Some(location),
+                    GitCommandSpec::new(Builtin::ShowRef)
+                        .args(["--verify", "--quiet", "--"])
+                        .arg(path_from_bytes(tip.name.as_bytes())?.into_os_string()),
+                    &[],
+                    self.limits,
+                )
+                .is_ok_and(|out| out.status.code() == Some(1));
+        Ok(RemoteResult::new(if updated {
+            RemoteNotice::BranchDeleted
+        } else {
+            RemoteNotice::BranchDeletedRefreshRequired
+        }))
+    }
+
+    fn transfer_tags(
+        &self,
+        repo: &TrustedRepository,
+        request: &RemoteRequest,
+        remote: &Remote,
+        auth: &Auth,
+    ) -> Result<RemoteResult, GitError> {
+        let push = matches!(request.action, RemoteAction::PushTags(..));
+        let endpoint = endpoint(if push {
+            remote.push.as_deref()
+        } else {
+            remote.fetch.as_deref()
+        })?;
+        self.validate_ref_namespace(repo, "refs/tags", None)?;
+        if push {
+            self.check_push_size(repo.repository().location(), &remote.name, "--tags", auth)?;
+        }
+        let command = if push {
+            GitCommandSpec::new(Builtin::Push).args([
+                "--atomic",
+                "--porcelain",
+                "--no-verify",
+                "--no-follow-tags",
+                "--recurse-submodules=no",
+                "--progress",
+            ])
+        } else {
+            GitCommandSpec::new(Builtin::Fetch).args([
+                "--atomic",
+                "--no-tags",
+                "--no-prune",
+                "--no-prune-tags",
+                "--no-write-fetch-head",
+                "--no-auto-maintenance",
+                "--no-recurse-submodules",
+                "--refmap=",
+                "--progress",
+            ])
+        };
+        self.transfer(
+            repo.repository().location(),
+            command.args(["--", endpoint.as_str(), "refs/tags/*:refs/tags/*"]),
+            &endpoint,
+            auth,
+            request,
+            push,
+        )?;
+        Ok(RemoteResult::new(if push {
+            RemoteNotice::Pushed
+        } else {
+            RemoteNotice::Fetched
+        }))
+    }
+
     fn validate_tracking_refs(
         &self,
         repo: &TrustedRepository,
         remote: &str,
     ) -> Result<(), GitError> {
-        let root = repo
-            .repository()
-            .identity()
-            .common_dir()
-            .join("refs/remotes")
-            .join(remote);
-        let prefix = format!("refs/remotes/{remote}/");
-        let mut pending = vec![root];
+        let namespace = format!("refs/remotes/{remote}");
+        self.validate_ref_namespace(repo, &namespace, Some(&format!("{namespace}/")))
+    }
+
+    pub(super) fn validate_ref_namespace(
+        &self,
+        repo: &TrustedRepository,
+        namespace: &str,
+        symbolic_prefix: Option<&str>,
+    ) -> Result<(), GitError> {
+        let mut pending = vec![repo.repository().identity().common_dir().join(namespace)];
         while let Some(path) = pending.pop() {
             self.control.check()?;
             let meta = match fs::symlink_metadata(&path) {
@@ -627,16 +903,12 @@ impl Runner<'_> {
                 }
             } else if meta.is_file() {
                 if let Some(target) = bounded(&path)?.strip_prefix(b"ref: ")
-                    && !target.starts_with(prefix.as_bytes())
+                    && symbolic_prefix.is_none_or(|prefix| !target.starts_with(prefix.as_bytes()))
                 {
-                    return Err(GitError::SecurityPolicyViolation(
-                        "tracking reference outside its namespace",
-                    ));
+                    return Err(GitError::security("unsafe symbolic reference"));
                 }
             } else {
-                return Err(GitError::SecurityPolicyViolation(
-                    "unsafe tracking reference",
-                ));
+                return Err(GitError::security("unsafe reference file"));
             }
         }
         Ok(())
@@ -671,6 +943,7 @@ impl Runner<'_> {
                 Auth {
                     known_hosts: auth.known_hosts.clone(),
                     identity: auth.identity.clone(),
+                    ssh_interaction: auth.ssh_interaction.clone(),
                     ..Auth::default()
                 }
             } else {
@@ -700,6 +973,7 @@ impl Runner<'_> {
         remote: &str,
         target: &str,
         track: bool,
+        force_with_lease_oid: Option<&str>,
         auth: &Auth,
     ) -> Result<RemoteResult, GitError> {
         branch_name(target)?;
@@ -720,23 +994,33 @@ impl Runner<'_> {
             .as_ref()
             .and_then(|status| status.branch.oid.as_ref())
             != Some(&head)
-            || snapshot.current.as_ref().is_none_or(|name| {
-                reference.as_bytes().strip_prefix(b"refs/heads/") != Some(name.as_bytes())
-            })
+            || snapshot
+                .current_bytes
+                .as_deref()
+                .is_none_or(|name| reference.as_bytes().strip_prefix(b"refs/heads/") != Some(name))
         {
             return Err(GitError::StaleSnapshot);
         }
+        self.check_push_size(cwd, &remote.name, head.as_str(), auth)?;
         let refspec = format!("{}:refs/heads/{target}", head.as_str());
-        let command = GitCommandSpec::new(Builtin::Push).args([
+        let mut command = GitCommandSpec::new(Builtin::Push).args([
             "--porcelain",
             "--no-verify",
             "--no-follow-tags",
             "--recurse-submodules=no",
             "--progress",
-            "--",
-            endpoint.as_str(),
-            &refspec,
         ]);
+        if let Some(expected_oid) = force_with_lease_oid {
+            let expected = super::object(expected_oid.as_bytes(), width)?;
+            if snapshot.upstream_oid.as_ref() != Some(&expected) {
+                return Err(GitError::StaleSnapshot);
+            }
+            command = command.arg(format!(
+                "--force-with-lease=refs/heads/{target}:{}",
+                expected.as_str()
+            ));
+        }
+        let command = command.args(["--", endpoint.as_str(), &refspec]);
         let lines = self.transfer(cwd, command, &endpoint, auth, request, true)?;
         if track
             && (self.prepare(repo).is_err()
@@ -755,6 +1039,30 @@ impl Runner<'_> {
                 RemoteNotice::Pushed
             },
         ))
+    }
+
+    fn check_push_size(
+        &self,
+        cwd: &Path,
+        remote: &str,
+        source: &str,
+        auth: &Auth,
+    ) -> Result<(), GitError> {
+        if auth.allow_large_objects {
+            return Ok(());
+        }
+        remote_name(remote)?;
+        let tracking = format!("--remotes={remote}");
+        let command = GitCommandSpec::new(Builtin::RevList).args([
+            "--objects",
+            "--no-object-names",
+            source,
+            "--not",
+            &tracking,
+            "--",
+        ]);
+        let objects = self.checked_local(cwd, command)?;
+        self.check_object_sizes(cwd, &objects.stdout)
     }
 
     fn pull(
@@ -784,10 +1092,7 @@ impl Runner<'_> {
             .as_ref()
             .filter(|(remote, _)| remote == name)
             .ok_or(GitError::Remote(RemoteNotice::NoUpstream))?;
-        if !prior.entries.is_empty()
-            || (integration == Integration::Rebase
-                && !self.fresh_status(repo, width, true)?.entries.is_empty())
-        {
+        if !prior.entries.is_empty() {
             return Err(GitError::MergeDirty);
         }
         let HeadState::Attached(reference, head) = self.head(repo, width)? else {
@@ -926,19 +1231,40 @@ impl Runner<'_> {
                 "--",
             ]),
         )?;
-        if !merges.stdout.is_empty() || !self.fresh_status(repo, width, true)?.entries.is_empty() {
+        if !merges.stdout.is_empty() {
             return Err(GitError::UnsupportedRepositoryFeature(
                 "rebase needs a clean worktree and linear commits",
             ));
+        }
+        if !self.fresh_status(repo, width, false)?.entries.is_empty()
+            || self.tree_additions_collide_with_worktree(repo, head, tip)?
+        {
+            return Err(GitError::MergeDirty);
         }
         let rewritten = self.checked_local(
             cwd,
             GitCommandSpec::new(Builtin::RevList).args(["--end-of-options", &range, "--"]),
         )?;
-        for id in super::terminated_lines(&rewritten.stdout)? {
-            let (_, signed) = self.read_commit(cwd, super::object(id, width)?)?;
-            if signed {
-                return Err(GitError::Remote(RemoteNotice::SignedRebase));
+        let ids = super::terminated_lines(&rewritten.stdout)?
+            .map(|id| super::object(id, width))
+            .collect::<Result<Vec<_>, _>>()?;
+        for chunk in ids.chunks(500) {
+            let mut input = Vec::with_capacity(chunk.len() * (width + 1));
+            for id in chunk {
+                input.extend_from_slice(id.as_str().as_bytes());
+                input.push(b'\n');
+            }
+            let output = self.run(
+                Some(cwd),
+                GitCommandSpec::new(Builtin::CatFile).arg("--batch"),
+                &input,
+                self.limits,
+            )?;
+            let output = checked(output, false)?;
+            for commit in crate::history::commits(&output.stdout, chunk.to_vec())? {
+                if commit.signing.is_some() {
+                    return Err(GitError::Remote(RemoteNotice::SignedRebase));
+                }
             }
         }
         let command = GitCommandSpec::new(Builtin::Rebase).args([
@@ -953,6 +1279,46 @@ impl Runner<'_> {
             tip.as_str(),
         ]);
         self.rebase_command(repo, width, command, author, None)
+    }
+
+    pub(super) fn tree_additions_collide_with_worktree(
+        &self,
+        repo: &TrustedRepository,
+        head: &ObjectId,
+        tip: &ObjectId,
+    ) -> Result<bool, GitError> {
+        let Some(worktree) = repo.repository().worktree() else {
+            return Ok(false);
+        };
+        let output = self.checked_local(
+            worktree,
+            GitCommandSpec::new(Builtin::Diff).args([
+                "--name-only",
+                "--diff-filter=AR",
+                "-z",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-relative",
+                "--ignore-submodules=all",
+                head.as_str(),
+                tip.as_str(),
+                "--",
+            ]),
+        )?;
+        for raw_path in records(&output.stdout)? {
+            if raw_path.is_empty() {
+                continue;
+            }
+            let relative = crate::RepoPath::new(path_from_bytes(raw_path)?)?;
+            let candidate = worktree.join(relative.as_path());
+            match fs::symlink_metadata(&candidate) {
+                Ok(_) => return Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(GitError::io(error)),
+            }
+        }
+        Ok(false)
     }
 
     fn recover_rebase(
@@ -1000,6 +1366,47 @@ impl Runner<'_> {
         )
     }
 
+    fn recover_rebase_on_disk(
+        &self,
+        repo: &TrustedRepository,
+        width: usize,
+        request: &RemoteRequest,
+    ) -> Result<RemoteResult, GitError> {
+        let Some(rebase_dir) = rebase_path(repo)? else {
+            return Err(GitError::StaleSnapshot);
+        };
+        repo.validate_rebase_metadata(self.control)?;
+        let (flag, success) = match request.action {
+            RemoteAction::ContinueRebaseOnDisk => ("--continue", RemoteNotice::Integrated),
+            RemoteAction::SkipRebase => ("--skip", RemoteNotice::Integrated),
+            RemoteAction::AbortRebaseConfirmed => ("--abort", RemoteNotice::RebaseAborted),
+            _ => return Err(GitError::InvalidArgument("rebase recovery action")),
+        };
+        if flag != "--abort" {
+            if rebase_dir.file_name().is_some_and(|n| n == "rebase-merge") {
+                validate_rebase_merge_instructions(&rebase_dir, width)?;
+            }
+            if flag == "--continue" {
+                let current = self.fresh_status(repo, width, false)?;
+                if current
+                    .entries
+                    .iter()
+                    .any(|entry| matches!(entry.kind, crate::EntryKind::Unmerged { .. }))
+                {
+                    return Err(GitError::MergeDirty);
+                }
+            }
+        }
+        let (draft, _) = self.draft(repo, width, false)?;
+        self.rebase_command(
+            repo,
+            width,
+            GitCommandSpec::new(Builtin::Rebase).arg(flag),
+            &draft.author,
+            Some(success),
+        )
+    }
+
     fn rebase_command(
         &self,
         repo: &TrustedRepository,
@@ -1014,10 +1421,8 @@ impl Runner<'_> {
             command,
             &[],
             self.limits,
-            process::Policy::Author(&identity, false),
+            process::Policy::Author(&identity, process::SigningEnv::None),
             &[
-                "-c".into(),
-                "core.editor=/usr/bin/true".into(),
                 "-c".into(),
                 "maintenance.auto=false".into(),
                 "-c".into(),
@@ -1028,7 +1433,7 @@ impl Runner<'_> {
         )?;
         if !output.status.success() && rebase_path(repo)?.is_some() {
             let mut result = RemoteResult::new(RemoteNotice::RebasePending);
-            result.rebase = Some(Arc::new(self.rebase_proof(repo, width)?));
+            result.rebase = self.rebase_proof(repo, width).ok().map(Arc::new);
             return Ok(result);
         }
         checked(output, false)?;
@@ -1118,16 +1523,45 @@ fn bounded(path: &Path) -> Result<Vec<u8>, GitError> {
     Ok(bytes)
 }
 
-fn rebase_path(repo: &TrustedRepository) -> Result<Option<PathBuf>, GitError> {
-    let path = repo.repository().git_dir().join("rebase-merge");
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_dir() => Ok(Some(path)),
-        Ok(_) => Err(GitError::SecurityPolicyViolation(
-            "redirected rebase metadata",
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(GitError::io(error)),
+fn validate_rebase_merge_instructions(path: &Path, width: usize) -> Result<(), GitError> {
+    for file in ["git-rebase-todo", "done"] {
+        let entry = path.join(file);
+        if matches!(fs::symlink_metadata(&entry), Err(err) if err.kind() == io::ErrorKind::NotFound)
+        {
+            continue;
+        }
+        let bytes = bounded(&entry)?;
+        for line in bytes.split(|&byte| byte == b'\n') {
+            if line.is_empty() || line.starts_with(b"#") {
+                continue;
+            }
+            let Some(id) = line
+                .strip_prefix(b"pick ")
+                .and_then(|line| line.split(|&byte| byte == b' ').next())
+            else {
+                return Err(GitError::UnsupportedRepositoryFeature(
+                    "rebase contains non-pick instructions",
+                ));
+            };
+            if id.len() < 4 || id.len() > width || !id.iter().all(u8::is_ascii_hexdigit) {
+                return Err(GitError::StaleSnapshot);
+            }
+        }
     }
+    Ok(())
+}
+
+fn rebase_path(repo: &TrustedRepository) -> Result<Option<PathBuf>, GitError> {
+    for name in ["rebase-merge", "rebase-apply"] {
+        let path = repo.repository().git_dir().join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => return Ok(Some(path)),
+            Ok(_) => return Err(GitError::security("redirected rebase metadata")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(GitError::io(error)),
+        }
+    }
+    Ok(None)
 }
 
 fn single_url(values: &[Option<RemoteEndpoint>]) -> Option<String> {

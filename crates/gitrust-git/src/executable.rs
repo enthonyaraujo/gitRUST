@@ -104,18 +104,23 @@ impl GitExecutable {
 
     fn discover_in(directories: impl IntoIterator<Item = PathBuf>) -> Result<Self, GitError> {
         let filename = if cfg!(windows) { "git.exe" } else { "git" };
+        let mut rejected = GitError::GitNotFound;
         for dir in directories
             .into_iter()
             .filter(|dir| dir.is_absolute() && allowed_path(dir))
         {
             let candidate = dir.join(filename);
             match fs::symlink_metadata(&candidate) {
-                Ok(_) => return Self::from_absolute(&candidate),
+                Ok(_) if !trusted_path_directory(&dir) => rejected = GitError::InvalidExecutable,
+                Ok(_) => match Self::from_absolute(&candidate) {
+                    Ok(executable) => return Ok(executable),
+                    Err(error) => rejected = error,
+                },
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(GitError::io(e)),
             }
         }
-        Err(GitError::GitNotFound)
+        Err(rejected)
     }
 
     /// Validate an administrator-selected absolute executable without using a shell.
@@ -188,7 +193,11 @@ fn native_file(path: &Path) -> Result<bool, GitError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o111 == 0 {
+        let mode = meta.permissions().mode();
+        if mode & 0o111 == 0
+            || mode & 0o022 != 0
+            || !path.parent().is_some_and(trusted_path_directory)
+        {
             return Ok(false);
         }
     }
@@ -217,6 +226,51 @@ fn native_file(path: &Path) -> Result<bool, GitError> {
     ));
     #[cfg(not(any(windows, target_os = "macos")))]
     return Ok(magic == *b"\x7fELF");
+}
+
+#[cfg(unix)]
+fn trusted_path_directory(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let user = rustix::process::geteuid().as_raw();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let user = fs::metadata(path).map_or(0, |metadata| metadata.uid());
+
+    path.ancestors().all(|part| {
+        fs::metadata(part).is_ok_and(|meta| {
+            meta.is_dir()
+                && (meta.uid() == 0 || meta.uid() == user)
+                && (meta.mode() & 0o022 == 0
+                    || (part != path && meta.uid() == 0 && meta.mode() & 0o1000 != 0))
+        })
+    })
+}
+
+#[cfg(windows)]
+fn trusted_path_directory(path: &Path) -> bool {
+    let Ok(candidate) = fs::canonicalize(path) else {
+        return false;
+    };
+    [
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "SystemRoot",
+    ]
+    .into_iter()
+    .filter_map(std::env::var_os)
+    .chain(
+        std::env::var_os("LOCALAPPDATA")
+            .map(|home| PathBuf::from(home).join("Programs/Git").into_os_string()),
+    )
+    .filter_map(|base| fs::canonicalize(base).ok())
+    .any(|base| candidate.starts_with(base))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn trusted_path_directory(_path: &Path) -> bool {
+    true
 }
 
 fn canonical_executable(path: &Path) -> Result<PathBuf, GitError> {
@@ -276,5 +330,21 @@ mod tests {
             GitExecutable::from_absolute(Path::new("git")),
             Err(GitError::InvalidExecutable)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignores_a_writable_path_shim_and_uses_a_trusted_git() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let trusted = GitExecutable::discover().expect("trusted Git in PATH");
+        let directory = tempfile::tempdir().expect("unsafe fixture path");
+        let shim = directory.path().join("git");
+        fs::write(&shim, b"fixture shim").expect("shim");
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o777))
+            .expect("shared directory");
+        let fallback = trusted.path().parent().expect("parent").to_owned();
+        let found = GitExecutable::discover_in([directory.path().into(), fallback])
+            .expect("skip unsafe entry");
+        assert_eq!(found.path(), trusted.path());
     }
 }

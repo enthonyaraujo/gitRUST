@@ -3,7 +3,7 @@ use egui::{
     TextEdit, TextFormat, Ui, vec2,
 };
 use gitrust_core::{
-    changes::ChangesCommand,
+    changes::{ChangesCommand, ChangesView},
     workspaces::{Checkout, Workspace},
 };
 
@@ -60,11 +60,24 @@ fn append_trailer(description: &mut String, trailer: &str) {
     description.push_str(trailer);
 }
 
+fn subject_counter(title: &str, p: Palette) -> egui::RichText {
+    let count = title.trim().chars().count();
+    let color = match count {
+        0..=50 => p.muted,
+        51..=72 => p.warning,
+        _ => p.error,
+    };
+    egui::RichText::new(format!("{count} / 50 / 72"))
+        .color(color)
+        .small()
+}
+
 impl ChangesUi {
     pub(super) fn composer(
         &mut self,
         ui: &mut Ui,
         workspace: &Workspace,
+        view: &ChangesView,
         l: Language,
         p: Palette,
         enabled: bool,
@@ -75,28 +88,43 @@ impl ChangesUi {
         };
         let valid = enabled
             && !self.draft.title.trim().is_empty()
-            && (self.counts[0] > 0 || self.draft.amend)
+            && (self.counts[0] > 0 || self.draft.amend || self.draft.options.allow_empty)
             && !matches!(workspace.checkout, Checkout::Detached(_))
             && workspace
                 .changes
                 .is_none_or(|counts| counts.conflicted == 0);
+        let large_object = view.notice == Some(gitrust_core::changes::ChangesNotice::LargeObject);
         let commit = Panel::bottom("commit-submission")
-            .exact_size(33.0)
-            .frame(c::panel(p.surface, 1))
+            .default_size(0.0)
+            .min_size(0.0)
+            .frame(c::panel(p.surface, 8))
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 7.0);
+                if large_object {
+                    ui.checkbox(
+                        &mut self.large_commit,
+                        l.local(
+                            "Commit with blobs over 100 MiB",
+                            "Fazer commit com blobs acima de 100 MiB",
+                        ),
+                    );
+                }
                 commit_button(ui, branch, self.draft.amend, valid, l, p)
             })
             .inner;
         ScrollArea::vertical()
             .id_salt("commit-fields")
             .show(ui, |ui| {
-                ui.add_enabled_ui(enabled, |ui| self.composer_fields(ui, l, p));
+                Frame::new().inner_margin(8).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 7.0);
+                    ui.add_enabled_ui(enabled, |ui| self.composer_fields(ui, l, p));
+                });
             });
         if commit && self.draft.amend {
             self.amend_confirmation = self.seen_version;
             return None;
         }
-        commit.then(|| ChangesCommand::Commit(self.make_draft()))
+        commit.then(|| self.commit_command())
     }
 
     fn composer_fields(&mut self, ui: &mut Ui, l: Language, p: Palette) {
@@ -117,8 +145,13 @@ impl ChangesUi {
                 &mut self.draft.title,
             );
         });
+        ui.label(subject_counter(&self.draft.title, p))
+            .on_hover_text(l.local(
+                "Subject length: 50 recommended, 72 maximum recommended",
+                "Tamanho do resumo: 50 recomendado, máximo recomendado de 72",
+            ));
         let description = l.local("Description", "Descrição");
-        let height = (ui.available_height() - 40.0).clamp(34.0, 132.0);
+        let height = (ui.available_height() - 66.0).max(34.0);
         Frame::new()
             .fill(p.background)
             .stroke(Stroke::new(1.0, p.border))
@@ -304,6 +337,18 @@ fn commit_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_counter_uses_characters_and_exposes_both_thresholds() {
+        let p = Palette::for_theme(egui::Theme::Dark);
+        for count in [50, 51, 72, 73] {
+            let title = format!(" {} ", "á".repeat(count));
+            assert_eq!(
+                subject_counter(&title, p).text(),
+                format!("{count} / 50 / 72")
+            );
+        }
+    }
 
     #[test]
     fn coauthors_are_validated_and_form_one_trailer_block() {

@@ -1,7 +1,9 @@
 use egui::{
     Button, FontId, Id, Label, Margin, Panel, RichText, ScrollArea, Stroke, Ui, pos2, vec2,
 };
-use gitrust_core::navigation::{BranchBase, Details, HistoryRow, Merge, Pagination, SignatureKind};
+use gitrust_core::navigation::{
+    BranchBase, Details, HistoryQuery, HistoryRow, Merge, Pagination, SignatureKind,
+};
 
 use super::super::repositories::{WorkspaceLayout, single_pane};
 use super::{
@@ -9,6 +11,7 @@ use super::{
 };
 use crate::{
     components as c,
+    diff::DiffView,
     i18n::{Language, Text},
     theme::{Palette, size, weight},
 };
@@ -21,6 +24,35 @@ pub(super) enum Search {
     Closed,
     Open,
     Focus,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SearchField {
+    #[default]
+    Message,
+    Author,
+    Sha,
+    Path,
+}
+
+impl SearchField {
+    fn label(self, l: Language) -> &'static str {
+        match self {
+            Self::Message => l.local("Message", "Mensagem"),
+            Self::Author => l.local("Author", "Autor"),
+            Self::Sha => l.local("Commit SHA", "SHA do commit"),
+            Self::Path => l.local("File path", "Caminho do arquivo"),
+        }
+    }
+
+    fn query(self, text: &str) -> HistoryQuery {
+        match self {
+            Self::Message => HistoryQuery::Message(text.to_owned()),
+            Self::Author => HistoryQuery::Author(text.to_owned()),
+            Self::Sha => HistoryQuery::Sha(text.to_owned()),
+            Self::Path => HistoryQuery::Path(text.into()),
+        }
+    }
 }
 
 impl NavigationUi {
@@ -68,19 +100,15 @@ impl NavigationUi {
                 ],
                 p,
             );
-            let chosen = match self.pane {
-                Pane::Revisions => self.revisions(ui, view, l, p),
+            command = match self.pane {
+                Pane::Revisions => self.revisions(ui, view, writable && layout.readable, l, p),
                 Pane::Details => self.details(ui, view, writable, l),
-                Pane::Diff => {
-                    self.patch(ui, view, l, p);
-                    None
-                }
+                Pane::Diff => self.patch(ui, view, l, p),
             };
-            command = chosen;
         } else {
             layout.sidebar_width = Some(c::repository_sidebar(ui, p, layout.delta, |ui| {
                 layout.tabs(ui, l, p);
-                command = self.revisions(ui, view, l, p);
+                command = self.revisions(ui, view, writable && layout.readable, l, p);
             }));
             let inspector = if ui.available_width() >= 590.0 && ui.available_height() >= 245.0 {
                 c::panel(p.background, 0)
@@ -108,8 +136,7 @@ impl NavigationUi {
                 );
                 if show_patch {
                     self.pane = Pane::Diff;
-                    self.patch(ui, view, l, p);
-                    None
+                    self.patch(ui, view, l, p)
                 } else {
                     self.details(ui, view, writable, l)
                 }
@@ -120,13 +147,18 @@ impl NavigationUi {
             return None;
         }
         if command.is_none() {
-            if view.pagination == Pagination::Initial {
+            if view.search_results.is_none() && view.pagination == Pagination::Initial {
                 command = Some(Command::More);
-            } else if self.selected.is_none() && view.details.is_none() && !view.history.is_empty()
-            {
-                let revision = &view.history[0].revision;
-                self.selected = Some(revision.id.clone());
-                command = Some(Command::Details(revision.id.clone(), None));
+            } else if self.selected.is_none() && view.details.is_none() {
+                let rows = view
+                    .search_results
+                    .as_ref()
+                    .map_or(&view.history, |results| &results.rows);
+                if let Some(entry) = rows.first() {
+                    let revision = &entry.revision;
+                    self.selected = Some(revision.id.clone());
+                    command = Some(Command::Details(revision.id.clone(), None));
+                }
             }
         }
         if let Some(Command::Details(id, _)) = &command {
@@ -139,36 +171,22 @@ impl NavigationUi {
         &mut self,
         ui: &mut Ui,
         view: &NavigationView,
+        writable: bool,
         l: Language,
         p: Palette,
     ) -> Option<Command> {
-        let (changed, command) = self.history_controls(ui, view, l, p);
-        if command.is_some() {
-            return command;
+        if let Some(command) = self.history_controls(ui, view, l, p) {
+            self.selected = None;
+            return Some(command);
         }
-        let changed_rows = self
-            .rows
+        let rows = view
+            .search_results
             .as_ref()
-            .is_none_or(|rows| !Arc::ptr_eq(rows, &view.history));
-        if changed || changed_rows {
-            self.rows = Some(view.history.clone());
-            let needle = self.query.trim().to_lowercase();
-            self.visible = view
-                .history
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| {
-                    let commit = &entry.revision;
-                    commit.subject.to_lowercase().contains(&needle)
-                        || commit.author.name.to_lowercase().contains(&needle)
-                        || commit.id.contains(&needle)
-                })
-                .map(|(index, _)| index)
-                .collect();
-        }
+            .map_or(&view.history, |results| &results.rows);
+        let changed_rows = self.rows.as_ref().is_none_or(|old| !Arc::ptr_eq(old, rows));
         if changed_rows {
-            let lanes = view
-                .history
+            self.rows = Some(rows.clone());
+            let lanes = rows
                 .iter()
                 .map(|row| {
                     row.edges
@@ -184,7 +202,19 @@ impl NavigationUi {
             };
         }
         let mut action = None;
-        if view.pagination == Pagination::More {
+        if let Some(results) = &view.search_results {
+            if results.rows.is_empty() {
+                ui.label(l.local("No matching commits", "Nenhum commit encontrado"));
+            } else if results.truncated {
+                ui.colored_label(
+                    p.muted,
+                    l.local(
+                        "Showing the first 200 matches. Refine your search.",
+                        "Mostrando os primeiros 200 resultados. Refine a busca.",
+                    ),
+                );
+            }
+        } else if view.pagination == Pagination::More {
             action = Panel::bottom("history-pagination")
                 .frame(c::panel(p.surface, 0))
                 .show(ui, |ui| {
@@ -205,32 +235,132 @@ impl NavigationUi {
                 ),
             );
         }
-        if self.visible.is_empty() && view.pagination != Pagination::Initial {
-            ui.label(l.local(
-                "No matching loaded commits",
-                "Nenhum commit carregado corresponde à busca",
-            ));
+        self.revision_list(ui, view, rows, writable, l, p)
+            .or(action)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn revision_list(
+        &mut self,
+        ui: &mut Ui,
+        view: &NavigationView,
+        rows: &[HistoryRow],
+        writable: bool,
+        l: Language,
+        p: Palette,
+    ) -> Option<Command> {
+        let mut action = None;
+        let mut target = None;
+        if !view.busy
+            && let Some((focus, key)) = self.list_focus.as_ref()
+            && let Some(pressed) = c::list_key(ui, *focus)
+            && let Some(old) = rows.iter().position(|row| row.revision.id == *key)
+        {
+            let index = c::keyboard_target(old, rows.len(), pressed);
+            let id = rows[index].revision.id.clone();
+            self.selected = Some(id.clone());
+            if pressed == egui::Key::Enter {
+                self.pane = Pane::Details;
+            }
+            action = Some(Command::Details(id, None));
+            target = Some(index);
         }
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            ScrollArea::vertical()
+            let mut scroll = ScrollArea::vertical()
                 .id_salt("real-history-rows")
-                .auto_shrink([false; 2])
-                .show_rows(ui, HISTORY_ROW_HEIGHT, self.visible.len(), |ui, range| {
-                    for index in range {
-                        let entry = &view.history[self.visible[index]];
-                        ui.push_id(&entry.revision.id, |ui| {
-                            if self.revision_row(ui, view, entry, self.visible[index], l, p)
-                                && !view.busy
+                .auto_shrink([false; 2]);
+            if let Some(index) = target {
+                scroll = c::reveal_list_index(
+                    ui,
+                    scroll,
+                    "real-history-rows",
+                    index,
+                    HISTORY_ROW_HEIGHT,
+                );
+            }
+            scroll.show_rows(ui, HISTORY_ROW_HEIGHT, rows.len(), |ui, range| {
+                for index in range {
+                    let entry = &rows[index];
+                    ui.push_id(&entry.revision.id, |ui| {
+                        let previous = index.checked_sub(1).and_then(|previous| rows.get(previous));
+                        let row = self.revision_row(ui, view, entry, previous, l, p);
+                        if c::list_focus(&row, target == Some(index)) {
+                            self.list_focus = Some((row.id, entry.revision.id.clone()));
+                        }
+                        if row.clicked() && !view.busy {
+                            action = Some(Command::Details(entry.revision.id.clone(), None));
+                            self.pane = Pane::Details;
+                        }
+                        row.context_menu(|ui| {
+                            if ui
+                                .button(l.local("Copy commit SHA", "Copiar SHA do commit"))
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(entry.revision.id.clone());
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !view.busy,
+                                    Button::new(
+                                        l.local("Open commit details", "Abrir detalhes do commit"),
+                                    ),
+                                )
+                                .clicked()
                             {
                                 action = Some(Command::Details(entry.revision.id.clone(), None));
                                 self.pane = Pane::Details;
+                                ui.close();
                             }
+                            if let Some(selected) = revision_actions(ui, view, entry, writable, l) {
+                                action = Some(selected);
+                            }
+                            self.commit_actions(ui, view, entry, writable, l);
                         });
-                    }
-                });
+                    });
+                }
+            });
         });
         action
+    }
+
+    fn commit_actions(
+        &mut self,
+        ui: &mut Ui,
+        view: &NavigationView,
+        entry: &HistoryRow,
+        writable: bool,
+        l: Language,
+    ) {
+        ui.separator();
+        let enabled = writable && !view.busy && view.merge == Merge::None;
+        ui.add_enabled_ui(enabled, |ui| {
+            let id = &entry.revision.id;
+            if ui
+                .button(l.local("Check out commit…", "Abrir commit…"))
+                .clicked()
+            {
+                self.open(view, Form::CheckoutDetached(id.clone()));
+                ui.close();
+            }
+            if ui.button(l.local("Create tag…", "Criar tag…")).clicked() {
+                self.open(view, Form::CreateTag(id.clone()));
+                ui.close();
+            }
+            if let Some(tags) = view.tags.get(id) {
+                for tag in tags {
+                    ui.push_id(tag.name.as_ref(), |ui| {
+                        let text =
+                            format!("{} {}…", l.local("Delete tag", "Excluir tag"), tag.label);
+                        if ui.button(text).clicked() {
+                            self.open(view, Form::DeleteTag(tag.clone()));
+                            ui.close();
+                        }
+                    });
+                }
+            }
+        });
     }
 
     fn history_controls(
@@ -239,7 +369,7 @@ impl NavigationUi {
         view: &NavigationView,
         l: Language,
         p: Palette,
-    ) -> (bool, Option<Command>) {
+    ) -> Option<Command> {
         let mut all_refs = view.all_refs;
         let (compare, ()) = egui::Sides::new().shrink_left().truncate().show(
             ui,
@@ -263,7 +393,10 @@ impl NavigationUi {
                 );
                 egui::Popup::menu(&tools).show(|ui| {
                     if ui
-                        .button(l.local("Filter loaded commits…", "Filtrar commits carregados…"))
+                        .button(l.local(
+                            "Search repository history…",
+                            "Pesquisar histórico do repositório…",
+                        ))
                         .clicked()
                     {
                         self.search = Search::Focus;
@@ -282,43 +415,71 @@ impl NavigationUi {
             self.open_menu(view, MenuCommand::Compare);
         }
         if all_refs != view.all_refs && !view.busy {
-            return (false, Some(Command::UseAllRefs(all_refs)));
+            return Some(Command::UseAllRefs(all_refs));
         }
-        let search = Id::unique("history-search");
+        self.full_history_search(ui, view, l, p)
+    }
+
+    fn full_history_search(
+        &mut self,
+        ui: &mut Ui,
+        view: &NavigationView,
+        l: Language,
+        p: Palette,
+    ) -> Option<Command> {
+        let id = Id::unique("history-search");
         if self.search == Search::Focus {
             self.search = Search::Open;
-            ui.memory_mut(|memory| memory.request_focus(search));
+            ui.memory_mut(|memory| memory.request_focus(id));
         }
-        let mut changed = false;
-        if self.search == Search::Open {
-            egui::Sides::new().shrink_left().show(
-                ui,
-                |ui| {
-                    changed = c::search(ui, search, l, p, &mut self.query)
-                        .on_hover_text(
-                            l.local("Search loaded commits", "Pesquisar commits carregados"),
-                        )
-                        .changed();
-                },
-                |ui| {
-                    if c::icon_button(
-                        ui,
-                        c::Icon::Close,
-                        l.local("Clear commit filter", "Limpar filtro de commits"),
-                        p,
-                    )
-                    .clicked()
-                    {
-                        self.search = Search::Closed;
+        if self.search == Search::Closed {
+            return None;
+        }
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("history-search-field")
+                .selected_text(self.search_field.label(l))
+                .show_ui(ui, |ui| {
+                    for field in [
+                        SearchField::Message,
+                        SearchField::Author,
+                        SearchField::Sha,
+                        SearchField::Path,
+                    ] {
+                        ui.selectable_value(&mut self.search_field, field, field.label(l));
                     }
-                },
-            );
+                });
+            if c::icon_button(
+                ui,
+                c::Icon::Close,
+                l.local("Close search", "Fechar busca"),
+                p,
+            )
+            .clicked()
+                && !view.busy
+            {
+                self.search = Search::Closed;
+                self.query.clear();
+            }
+        });
+        if self.search == Search::Closed {
+            return Some(Command::ClearSearch);
         }
-        if self.search == Search::Closed && !self.query.is_empty() {
-            self.query.clear();
-            changed = true;
-        }
-        (changed, None)
+        let field = c::search(ui, id, l, p, &mut self.query);
+        let needle = if self.search_field == SearchField::Path {
+            self.query.as_str()
+        } else {
+            self.query.trim()
+        };
+        let enabled = !view.busy && !needle.is_empty();
+        let enter = (field.has_focus() || field.lost_focus())
+            && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        let submit = ui
+            .add_enabled(
+                enabled,
+                Button::new(l.local("Search all refs", "Buscar em todas as referências")),
+            )
+            .clicked();
+        (enabled && (enter || submit)).then(|| Command::Search(self.search_field.query(needle)))
     }
 
     fn revision_row(
@@ -326,10 +487,10 @@ impl NavigationUi {
         ui: &mut Ui,
         view: &NavigationView,
         entry: &HistoryRow,
-        index: usize,
+        previous: Option<&HistoryRow>,
         l: Language,
         p: Palette,
-    ) -> bool {
+    ) -> egui::Response {
         let (rect, response) = ui.allocate_exact_size(
             vec2(ui.available_width(), HISTORY_ROW_HEIGHT),
             egui::Sense::click(),
@@ -367,11 +528,11 @@ impl NavigationUi {
             rect.bottom() - 0.5,
             Stroke::new(1.0, p.divider),
         );
-        let unfiltered = self.query.trim().is_empty();
+        let unfiltered = view.search_results.is_none();
         draw_graph(
             ui,
             egui::Rect::from_min_size(rect.min, vec2(self.graph_width, rect.height())),
-            (unfiltered && index > 0).then(|| &view.history[index - 1]),
+            previous.filter(|_| unfiltered),
             entry,
             unfiltered,
             p,
@@ -389,6 +550,8 @@ impl NavigationUi {
             meta.push_str(" · ");
             meta.push_str(&reference.label);
         }
+        let tags = view.tags.get(&commit.id).map_or(&[][..], Vec::as_slice);
+        let (accessible_summary, reserved) = history_tag_badge(&painter, rect, tags, &summary, p);
         let x = rect.left() + self.graph_width + 2.0;
         for (caption, y, font, color) in [
             (&summary, 4.0, FontId::new(14.0, weight()), p.text),
@@ -398,28 +561,34 @@ impl NavigationUi {
                 caption.clone(),
                 font,
                 color,
-                (rect.right() - x - 6.0).max(0.0),
+                (rect.right() - x - 6.0 - if y < 10.0 { reserved } else { 0.0 }).max(0.0),
             );
             job.wrap.max_rows = 1;
             painter.galley(pos2(x, rect.top() + y), painter.layout_job(job), color);
         }
         response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &summary)
+            egui::WidgetInfo::selected(
+                egui::Role::Button,
+                ui.is_enabled(),
+                selected,
+                &accessible_summary,
+            )
         });
-        response
-            .on_hover_ui(|ui| {
-                ui.strong(&commit.subject);
-                ui.label(format!("{} · {}", commit.author.name, commit.author.time));
-                ui.monospace(&commit.id);
-                for reference in view
-                    .refs
-                    .iter()
-                    .filter(|reference| reference.commit == commit.id)
-                {
-                    ui.colored_label(p.accent, &reference.label);
-                }
-            })
-            .clicked()
+        response.on_hover_ui(|ui| {
+            ui.strong(&commit.subject);
+            ui.label(format!("{} · {}", commit.author.name, commit.author.time));
+            ui.monospace(&commit.id);
+            for tag in tags.iter().take(8) {
+                ui.colored_label(p.accent, &tag.label);
+            }
+            for reference in view
+                .refs
+                .iter()
+                .filter(|reference| reference.commit == commit.id)
+            {
+                ui.colored_label(p.accent, &reference.label);
+            }
+        })
     }
 
     fn details(
@@ -467,6 +636,20 @@ impl NavigationUi {
         let Some(detail) = &view.details else {
             return self.details(ui, view, writable, l);
         };
+        if self
+            .diff_stats
+            .as_ref()
+            .is_none_or(|stats| !Arc::ptr_eq(&stats.source, detail))
+        {
+            let stats =
+                detail.files.iter().filter_map(|file| file.lines).reduce(
+                    |(a, r), (plus, minus)| (a.saturating_add(plus), r.saturating_add(minus)),
+                );
+            self.diff_stats = Some(super::DiffStats {
+                source: detail.clone(),
+                totals: stats,
+            });
+        }
         let metadata = self.inspector_header(ui, view, detail, writable, l, p);
         let files = Panel::left("history-files")
             .resizable(true)
@@ -477,19 +660,22 @@ impl NavigationUi {
                 commit_files(ui, detail, view, l, ui.available_height(), p)
             })
             .inner;
-        ui.scope(|ui| {
-            if detail.files.is_empty() {
-                ui.label(l.local(
-                    "No changed files in this comparison",
-                    "Nenhum arquivo alterado nesta comparação",
-                ));
-            } else if view.busy && view.patch.is_none() {
-                c::loading(ui, l.local("Loading…", "Carregando…"), None);
-            } else {
-                self.patch(ui, view, l, p);
-            }
-        });
-        let action = metadata.or(files);
+        let advanced = ui
+            .scope(|ui| {
+                if detail.files.is_empty() {
+                    ui.label(l.local(
+                        "No changed files in this comparison",
+                        "Nenhum arquivo alterado nesta comparação",
+                    ));
+                } else if view.busy && view.patch.is_none() {
+                    c::loading(ui, l.local("Loading…", "Carregando…"), None);
+                } else {
+                    return self.patch(ui, view, l, p);
+                }
+                None
+            })
+            .inner;
+        let action = metadata.or(files).or(advanced);
         if allow_initial_patch
             && action.is_none()
             && !view.busy
@@ -557,14 +743,9 @@ impl NavigationUi {
                     {
                         ui.ctx().copy_text(detail.revision.id.clone());
                     }
-                    let (added, removed) = detail
-                        .files
-                        .iter()
-                        .filter_map(|file| file.lines)
-                        .fold((0_u64, 0_u64), |(a, r), (plus, minus)| {
-                            (a.saturating_add(plus), r.saturating_add(minus))
-                        });
-                    if detail.files.iter().any(|file| file.lines.is_some()) {
+                    if let Some((added, removed)) =
+                        self.diff_stats.as_ref().and_then(|stats| stats.totals)
+                    {
                         ui.label(RichText::new(format!("+{added}")).small().color(p.success));
                         ui.label(RichText::new(format!("−{removed}")).small().color(p.error));
                     }
@@ -607,14 +788,30 @@ impl NavigationUi {
         }
     }
 
-    fn patch(&mut self, ui: &mut Ui, view: &NavigationView, l: Language, p: Palette) {
+    fn patch(
+        &mut self,
+        ui: &mut Ui,
+        view: &NavigationView,
+        l: Language,
+        p: Palette,
+    ) -> Option<Command> {
         let Some(patch) = &view.patch else {
             ui.label(l.local(
                 "Select a changed file in commit details",
                 "Selecione um arquivo alterado nos detalhes do commit",
             ));
-            return;
+            return None;
         };
+        if let Some(options) = DiffView::option_controls(ui, patch, l)
+            && let Some(detail) = &view.details
+        {
+            return Some(Command::PatchOptions(
+                detail.revision.id.clone(),
+                detail.parent.clone(),
+                patch.key.path.clone(),
+                options,
+            ));
+        }
         self.diff.show_commit(
             ui,
             Id::unique(("history-patch", &patch.key)),
@@ -623,7 +820,88 @@ impl NavigationUi {
             l,
             p,
         );
+        None
     }
+}
+
+fn history_tag_badge(
+    painter: &egui::Painter,
+    row: egui::Rect,
+    tags: &[gitrust_core::navigation::Tag],
+    summary: &str,
+    p: Palette,
+) -> (String, f32) {
+    let Some(first) = tags.first() else {
+        return (summary.to_owned(), 0.0);
+    };
+    let label = if tags.len() > 1 {
+        format!("{} +{}", first.label, tags.len() - 1)
+    } else {
+        first.label.clone()
+    };
+    let accessible = format!("{summary} · Tag: {label}");
+    let mut job = egui::text::LayoutJob::simple(
+        label,
+        FontId::proportional(12.0),
+        p.accent,
+        row.width() * 0.35,
+    );
+    job.wrap.max_rows = 1;
+    let galley = painter.layout_job(job);
+    let width = galley.size().x + 12.0;
+    let badge = egui::Rect::from_min_size(
+        pos2(row.right() - width - 5.0, row.top() + 5.0),
+        vec2(width, 18.0),
+    );
+    painter.rect_filled(badge, 4.0, p.background);
+    painter.galley(badge.min + vec2(6.0, 1.0), galley, p.accent);
+    (accessible, width + 4.0)
+}
+
+fn revision_actions(
+    ui: &mut Ui,
+    view: &NavigationView,
+    entry: &HistoryRow,
+    writable: bool,
+    l: Language,
+) -> Option<Command> {
+    let (pick, revert) = if entry.revision.parents.len() > 1 {
+        (
+            l.local(
+                "Cherry-pick using first parent",
+                "Aplicar cherry-pick pelo primeiro pai",
+            ),
+            l.local("Revert using first parent", "Reverter pelo primeiro pai"),
+        )
+    } else {
+        (
+            l.local("Cherry-pick commit", "Aplicar cherry-pick"),
+            l.local("Revert commit", "Reverter commit"),
+        )
+    };
+    let enabled = writable && !view.busy && view.merge == Merge::None && view.head.is_some();
+    let attached = view.refs.iter().any(|branch| branch.current);
+    if view.head.as_ref() == Some(&entry.revision.id)
+        && ui
+            .add_enabled(
+                enabled && attached,
+                Button::new(l.local("Amend commit…", "Alterar commit…")),
+            )
+            .clicked()
+    {
+        ui.close();
+        return Some(Command::Amend(entry.revision.id.clone()));
+    }
+    if ui.add_enabled(enabled, Button::new(pick)).clicked() {
+        ui.close();
+        return Some(Command::CherryPick(entry.revision.id.clone()));
+    }
+    ui.add_enabled(enabled, Button::new(revert))
+        .clicked()
+        .then(|| {
+            ui.close();
+            Command::Revert(entry.revision.id.clone())
+        })
 }
 
 fn commit_files(

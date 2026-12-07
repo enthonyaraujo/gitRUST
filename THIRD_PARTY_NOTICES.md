@@ -33,7 +33,7 @@ The existing `egui` / `epaint_default_fonts` fallback configuration (`(MIT OR Ap
 4. **`emoji-icon-font.ttf`**
    - Licensed under the **MIT License**.
 
-Full upstream font license texts are distributed in the `epaint_default_fonts` crate source archive (`crates/epaint_default_fonts/fonts/` in <https://github.com/emilk/egui>) and must accompany binary release archives produced in Stage 10 (`cargo-about` / release bundle notices).
+Full upstream font license texts are distributed in the `epaint_default_fonts` crate source archive (`crates/epaint_default_fonts/fonts/` in <https://github.com/emilk/egui>) and are automatically bundled into `/usr/share/licenses/gitrust/fonts/epaint_default_fonts/` (and `share/licenses/gitrust/fonts/epaint_default_fonts/` in portable archives) by [`packaging/scripts/collect_notices.py`](packaging/scripts/collect_notices.py) and [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
 ---
 
@@ -79,6 +79,16 @@ Local mutations add no Cargo dependencies or bundled assets. Git remains a separ
 
 Stage 06 adds no Cargo dependencies. HTTPS and smart Git are supplied by the installed Git executable and its transport helper. SSH uses the installed OpenSSH client. Git's credential cache and an installed Git Secret Service helper are opt-in runtime tools. These programs are invoked from the system and are not redistributed with the application. Python 3, OpenSSL and the OpenSSH server are used only by the Linux loopback test fixtures.
 
-## GitHub integration
+## GitHub integration and native windowing additions
 
-`ureq` and its rustls stack supply native HTTPS transport with `rustls-native-certs` for system trust roots, `serde` and `serde_json` decode wire and vault records, and `secret-service` supplies encrypted Linux desktop vault I/O. The application uses the workspace's existing `image` PNG decoder for bounded avatar images.
+- `ureq` and its `rustls` stack (with `ring` `0.17.14`, `Apache-2.0 AND ISC` — whose `LICENSE`, `LICENSE-BoringSSL`, `LICENSE-other-bits`, and `third_party/fiat/LICENSE` notices are bundled in every release package under `ring/`) supply native HTTPS transport with `rustls-native-certs` for system trust roots.
+- `serde` and `serde_json` decode wire and vault records; `base64`, `getrandom`, `sha2`, `subtle` (`BSD-3-Clause`), and `form_urlencoded` support OAuth/PKCE encoding and constant-time comparison.
+- `sha2` also fingerprints Git config and HEAD files for Linux read validation without retaining their raw contents in the cache.
+- `zeroize` (MIT OR Apache-2.0) clears credential buffers owned by gitRUST on drop. The package was already present in the lockfile through the TLS stack.
+- `secret-service` supplies encrypted Linux desktop vault I/O (`gitrust-storage` also targets native Windows Credential Manager and macOS Keychain); `winit` (`Apache-2.0`, Linux `wayland-csd-adwaita`) supplies client-side Wayland decoration fallback; `image` supplies bounded PNG avatar and embedded window-icon decoding.
+- `trash` (`5.4.0`, `MIT`) and `urlencoding` (`2.1.3`, `MIT`) provide cross-platform OS Trash / Recycle Bin integration for safe untracked file discard (FreeDesktop.org Trash on Linux, Finder Trash on macOS, Recycle Bin on Windows).
+
+## Linux Tier 1 packaging and redistribution bundle
+
+- [`packaging/scripts/collect_notices.py`](packaging/scripts/collect_notices.py) bundles `LICENSE`, `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_CRATES.txt` (sorted resolved crate inventory and upstream `NOTICE` files), `licenses/APACHE-2.0.txt`, Adobe `SourceSans3-LICENSE.md` and `SourceCodePro-LICENSE.md`, `epaint_default_fonts` font licenses (`Hack-Regular.txt`, `OFL.txt`, `UFL.txt`, `egui-icons.txt`, `emoji-icon-font-mit-license.txt`), and `ring` notices into every `.deb`, `.rpm`, `.tar.gz`, and `.AppImage` artifact.
+- The optional portable `.AppImage` distribution prepends the pinned `AppImage/type2-runtime` `20251108` (`runtime-x86_64`, MIT License, verified by SHA-256) to a reproducible SquashFS image of the staged `gitrust` AppDir. The `.deb`, `.rpm`, and `.tar.gz` distributions do not include the AppImage runtime.

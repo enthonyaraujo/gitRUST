@@ -27,7 +27,7 @@ pub struct Page<T> {
 }
 
 pub struct Client {
-    agent: ureq::Agent,
+    agent: Option<ureq::Agent>,
     api: &'static str,
     oauth: &'static str,
 }
@@ -46,28 +46,40 @@ impl Default for Client {
 
 impl Client {
     fn new(https: bool, api: &'static str, oauth: &'static str) -> Self {
-        let certificates = rustls_native_certs::load_native_certs();
-        let roots = ureq::tls::RootCerts::from(
-            certificates
-                .certs
-                .iter()
-                .map(|cert| ureq::tls::Certificate::from_der(cert.as_ref()).to_owned()),
-        );
-        let tls = ureq::tls::TlsConfig::builder().root_certs(roots).build();
-        let config = ureq::Agent::config_builder()
-            .tls_config(tls)
-            .https_only(https)
-            .proxy(None)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(12)))
-            .timeout_connect(Some(Duration::from_secs(5)))
-            .build();
-        Self {
-            agent: config.into(),
+        let certificates = rustls_native_certs::load_native_certs().certs;
+        Self::with_roots(
+            https,
             api,
             oauth,
-        }
+            certificates
+                .iter()
+                .map(|cert| ureq::tls::Certificate::from_der(cert.as_ref()).to_owned())
+                .collect(),
+        )
+    }
+
+    fn with_roots(
+        https: bool,
+        api: &'static str,
+        oauth: &'static str,
+        roots: Vec<ureq::tls::Certificate<'static>>,
+    ) -> Self {
+        let agent = (!https || !roots.is_empty()).then(|| {
+            let tls = ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::from(roots))
+                .build();
+            ureq::Agent::config_builder()
+                .tls_config(tls)
+                .https_only(https)
+                .proxy(None)
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(12)))
+                .timeout_connect(Some(Duration::from_secs(5)))
+                .build()
+                .into()
+        });
+        Self { agent, api, oauth }
     }
 
     fn rest<T: DeserializeOwned>(
@@ -88,7 +100,23 @@ impl Client {
         token: Option<&str>,
         stop: &Cancellation,
     ) -> Result<Response<T>, Notice> {
+        let body = body
+            .map(|value| serde_json::to_vec(&value).map(zeroize::Zeroizing::new))
+            .transpose()
+            .map_err(|_| Notice::InvalidInput)?;
+        self.send(origin, path, body, token, stop)
+    }
+
+    fn send<T: DeserializeOwned>(
+        &self,
+        origin: &str,
+        path: &str,
+        body: Option<zeroize::Zeroizing<Vec<u8>>>,
+        token: Option<&str>,
+        stop: &Cancellation,
+    ) -> Result<Response<T>, Notice> {
         stop.check()?;
+        let agent = self.agent.as_ref().ok_or(Notice::TlsUnavailable)?;
         let url = format!("{origin}{path}");
         let mutation = body.is_some() && token.is_some();
         let configure = |headers: &mut ureq::http::HeaderMap| -> Result<(), Notice> {
@@ -109,20 +137,17 @@ impl Client {
                 );
             }
             if let Some(token) = token {
-                let mut header = HeaderValue::from_str(&format!("Bearer {token}"))
-                    .map_err(|_| Notice::Reconnect)?;
+                let value = zeroize::Zeroizing::new(format!("Bearer {token}"));
+                let mut header =
+                    HeaderValue::from_str(value.as_str()).map_err(|_| Notice::Reconnect)?;
                 header.set_sensitive(true);
                 headers.insert(ureq::http::header::AUTHORIZATION, header);
             }
             Ok(())
         };
         let mut response = if let Some(body) = body {
-            let mut request = self
-                .agent
-                .post(&url)
-                .header("Content-Type", "application/json");
+            let mut request = agent.post(&url).header("Content-Type", "application/json");
             configure(request.headers_mut().ok_or(Notice::InvalidInput)?)?;
-            let body = serde_json::to_vec(&body).map_err(|_| Notice::InvalidInput)?;
             request.send(body.as_slice()).map_err(|error| {
                 if mutation {
                     Notice::UnknownMutation
@@ -132,7 +157,7 @@ impl Client {
             })?
         } else {
             let request = || {
-                let mut request = self.agent.get(&url);
+                let mut request = agent.get(&url);
                 configure(request.headers_mut().ok_or(Notice::InvalidInput)?)?;
                 request.call().map_err(|error| network_error(&error))
             };
@@ -162,25 +187,39 @@ impl Client {
             .headers()
             .get("link")
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|links| links.split(',').any(|link| link.ends_with("rel=\"next\"")));
+            .is_some_and(|links| {
+                links
+                    .split(',')
+                    .any(|link| link.trim().ends_with("rel=\"next\""))
+            });
         let bytes = response
             .body_mut()
             .with_config()
             .limit(4 * 1024 * 1024)
             .read_to_vec()
             .map_err(|_| Notice::InvalidResponse)?;
+        let bytes = zeroize::Zeroizing::new(bytes);
         let body = serde_json::from_slice(&bytes).map_err(|_| Notice::InvalidResponse)?;
         Ok(Response { body, more })
     }
 
     /// Read a small public profile image without an Authorization header.
     pub fn avatar(&self, account: u64, stop: &Cancellation) -> Result<Vec<u8>, Notice> {
+        self.avatar_at("https://avatars.githubusercontent.com", account, stop)
+    }
+
+    fn avatar_at(
+        &self,
+        origin: &str,
+        account: u64,
+        stop: &Cancellation,
+    ) -> Result<Vec<u8>, Notice> {
         stop.check()?;
         let mut response = self
             .agent
-            .get(format!(
-                "https://avatars.githubusercontent.com/u/{account}?s=64"
-            ))
+            .as_ref()
+            .ok_or(Notice::TlsUnavailable)?
+            .get(format!("{origin}/u/{account}?s=64"))
             .header("User-Agent", "gitRUST")
             .header("Accept", "image/png")
             .call()
@@ -220,11 +259,47 @@ impl Client {
                 let profile = installation.account.model()?;
                 Ok(Organization {
                     login: profile.login,
-                    installation: installation.id,
+                    installation: Some(installation.id),
                 })
             })
             .collect::<Result<_, Notice>>()?;
         Ok(Page { items, next })
+    }
+
+    pub fn organizations(
+        &self,
+        token: &str,
+        page: u32,
+        stop: &Cancellation,
+    ) -> Result<Page<Organization>, Notice> {
+        let response =
+            self.rest::<Vec<wire::Profile>>(&paged("/user/orgs", page), None, token, stop)?;
+        let next = response.next(page);
+        let items = response
+            .body
+            .into_iter()
+            .map(|org| {
+                Ok(Organization {
+                    login: org.model()?.login,
+                    installation: None,
+                })
+            })
+            .collect::<Result<_, Notice>>()?;
+        Ok(Page { items, next })
+    }
+
+    pub fn organization_repositories(
+        &self,
+        token: &str,
+        login: &str,
+        page: u32,
+        stop: &Cancellation,
+    ) -> Result<Page<Repository>, Notice> {
+        RepositoryKey::new(login, "repo").ok_or(Notice::InvalidInput)?;
+        let path = paged(&format!("/orgs/{login}/repos"), page);
+        let Response { body, more } =
+            self.rest::<Vec<wire::Repository>>(&path, None, token, stop)?;
+        models(body, more, page)
     }
 
     pub fn repositories(
@@ -487,18 +562,71 @@ impl Client {
 
 pub const DEVICE_URL: &str = "https://github.com/login/device";
 
+fn https_browser_url(value: &str) -> Option<url::Url> {
+    if value.len() > 4096
+        || !value.starts_with("https://")
+        || value.bytes().any(|b| b <= b' ' || b == 127 || b == b'\\')
+        || value
+            .strip_prefix("https://")?
+            .split(['/', '?', '#'])
+            .next()?
+            .contains('@')
+    {
+        return None;
+    }
+    let url = url::Url::parse(value).ok()?;
+    (url.host_str().is_some() && url.username().is_empty() && url.password().is_none())
+        .then_some(url)
+}
+
 #[must_use]
 pub fn browser_url_allowed(value: &str) -> bool {
-    let Some(path) = value.strip_prefix("https://github.com/") else {
+    let Some((url, rest)) = https_browser_url(value).zip(value.strip_prefix("https://github.com/"))
+    else {
         return false;
     };
-    !path.is_empty()
-        && value.len() <= 4096
-        && !path.starts_with('/')
-        && !path.split('/').any(|segment| matches!(segment, "." | ".."))
-        && !path
-            .bytes()
-            .any(|byte| byte <= b' ' || byte == 127 || b"\\?#".contains(&byte))
+    let Some(path) = rest.split(['?', '#']).next() else {
+        return false;
+    };
+    if path.is_empty()
+        || path.starts_with('/')
+        || !path.split('/').next().is_some_and(|first| {
+            first
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+        || path.split('/').any(|part| {
+            matches!(
+                part.to_ascii_lowercase().replace("%2e", ".").as_str(),
+                "." | ".."
+            )
+        })
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    url.query_pairs().all(|(name, value)| {
+        !value.is_empty()
+            && seen.insert(name.to_string())
+            && match name.as_ref() {
+                "pr" | "check_suite_id" => {
+                    value.len() <= 20 && value.bytes().all(|b| b.is_ascii_digit())
+                }
+                "check_suite_focus" => matches!(value.as_ref(), "true" | "false"),
+                "branch" => reference(&value).is_ok(),
+                _ => false,
+            }
+    })
+}
+
+#[must_use]
+pub fn external_check_url_allowed(value: &str) -> bool {
+    https_browser_url(value).is_some_and(|url| {
+        url.host_str() != Some("github.com")
+            && url.port().is_none()
+            && matches!(url.host(), Some(url::Host::Domain(domain)) if domain.contains('.') && !domain.ends_with(".localhost"))
+    })
 }
 
 fn check_status(
@@ -527,7 +655,7 @@ fn check_status(
 }
 
 fn validate_sha(revision: &str) -> Result<(), Notice> {
-    if revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if matches!(revision.len(), 40 | 64) && revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         Ok(())
     } else {
         Err(Notice::InvalidInput)
@@ -587,7 +715,7 @@ struct Response<T> {
 
 impl<T> Response<T> {
     fn next(&self, page: u32) -> Option<u32> {
-        self.more.then_some(page.max(1).saturating_add(1))
+        self.more.then(|| page.max(1).checked_add(1)).flatten()
     }
 }
 
@@ -602,7 +730,7 @@ fn models(
         .collect::<Result<_, _>>()?;
     Ok(Page {
         items,
-        next: more.then_some(page.max(1).saturating_add(1)),
+        next: more.then(|| page.max(1).checked_add(1)).flatten(),
     })
 }
 

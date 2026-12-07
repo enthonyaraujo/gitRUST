@@ -1,4 +1,13 @@
 use super::*;
+
+#[test]
+fn an_empty_native_trust_store_blocks_https_before_connecting() {
+    let client = Client::with_roots(true, PUBLIC_API, PUBLIC_DEVICE, Vec::new());
+    assert!(matches!(
+        client.profile("fixture", &Cancellation::default()),
+        Err(Notice::TlsUnavailable)
+    ));
+}
 use std::{
     io::{BufRead as _, BufReader, Read as _, Write as _},
     net::TcpListener,
@@ -61,8 +70,22 @@ fn server(replies: Vec<Reply>) -> (Client, mpsc::Receiver<String>, thread::JoinH
             request.push_str(&String::from_utf8_lossy(&body));
             let _ = received.send(request);
             let payload = reply.body.to_string();
-            write!(input.get_mut(), "HTTP/1.1 {} Fixture\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\n{}",
-                reply.code, payload.len(), reply.headers, payload).expect("response");
+            let result = write!(
+                input.get_mut(),
+                "HTTP/1.1 {} Fixture\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\n{}",
+                reply.code,
+                payload.len(),
+                reply.headers,
+                payload
+            );
+            if let Err(error) = result {
+                assert!(matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                ));
+            }
         }
     });
     (Client::new(false, origin, origin), read, worker)
@@ -88,6 +111,143 @@ fn device(expires: u64) -> Value {
 fn token(label: &str) -> Value {
     json!({"access_token": format!("fixture-{label}"), "refresh_token": format!("refresh-{label}"),
         "expires_in": 5, "refresh_token_expires_in":30})
+}
+
+#[test]
+fn public_lookup_uses_no_token_and_rejects_mismatched_or_private_results() {
+    let mut public = repo();
+    public["private"] = json!(false);
+    let mut wrong = public.clone();
+    wrong["name"] = json!("wrong-project");
+    let (client, requests, worker) = server(vec![
+        reply("GET", "/repos/owner/private-project", 200, public),
+        reply("GET", "/repos/owner/private-project", 200, wrong),
+        reply("GET", "/repos/owner/private-project", 200, repo()),
+    ]);
+    let stop = Cancellation::default();
+    assert!(
+        !client
+            .public_repository(&repository(), &stop)
+            .expect("public repository")
+            .private
+    );
+    assert_eq!(
+        client.public_repository(&repository(), &stop),
+        Err(Notice::InvalidResponse)
+    );
+    assert_eq!(
+        client.public_repository(&repository(), &stop),
+        Err(Notice::NoAccess)
+    );
+    worker.join().expect("completed public responses");
+    assert_eq!(
+        requests
+            .try_iter()
+            .filter(|request| !request.to_ascii_lowercase().contains("authorization:"))
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn fork_sync_rejects_invalid_branch_and_never_retries_uncertain_writes() {
+    let (client, requests, worker) = server(vec![
+        reply(
+            "POST",
+            "/repos/owner/private-project/merge-upstream",
+            200,
+            json!({"merge_type":"fast-forward"}),
+        ),
+        reply(
+            "POST",
+            "/repos/owner/private-project/merge-upstream",
+            502,
+            json!({}),
+        ),
+    ]);
+    let stop = Cancellation::default();
+    for invalid in ["", "-bad", "a..b", "topic//nested"] {
+        assert_eq!(
+            client.sync_fork("fixture", &repository(), invalid, &stop),
+            Err(Notice::InvalidInput)
+        );
+    }
+    let branch = "topic/nested";
+    assert_eq!(
+        client.sync_fork("fixture", &repository(), branch, &stop),
+        Ok(())
+    );
+    assert_eq!(
+        client.sync_fork("fixture", &repository(), branch, &stop),
+        Err(Notice::UnknownMutation)
+    );
+    worker.join().expect("completed mutation responses");
+    let requests: Vec<_> = requests.try_iter().collect();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.ends_with(r#"{"branch":"topic/nested"}"#))
+    );
+}
+
+#[test]
+fn avatar_download_is_anonymous_bounded_and_does_not_follow_redirects() {
+    let mut redirect = reply("GET", "/u/42?s=64", 302, json!({}));
+    redirect.headers = "Location: https://outside.invalid/avatar\r\n";
+    let oversized = "x".repeat(1024 * 1024);
+    let (client, requests, worker) = server(vec![
+        reply("GET", "/u/42?s=64", 200, json!([1, 2, 3])),
+        redirect,
+        reply("GET", "/u/42?s=64", 200, json!(oversized)),
+    ]);
+    let origin = client.api;
+    let stop = Cancellation::default();
+    assert_eq!(
+        client
+            .avatar_at(origin, 42, &stop)
+            .expect("small avatar payload"),
+        b"[1,2,3]"
+    );
+    assert_eq!(
+        client.avatar_at(origin, 42, &stop),
+        Err(Notice::Unavailable)
+    );
+    assert_eq!(
+        client.avatar_at(origin, 42, &stop),
+        Err(Notice::InvalidResponse)
+    );
+    worker.join().expect("completed avatar responses");
+    for request in requests.try_iter() {
+        let request = request.to_ascii_lowercase();
+        assert!(request.contains("accept: image/png"));
+        assert!(!request.contains("authorization:"));
+    }
+}
+
+#[test]
+fn rest_enforces_body_limit_and_page_numbers_do_not_wrap() {
+    let (client, _, worker) = server(vec![reply(
+        "GET",
+        "/user",
+        200,
+        json!("x".repeat(4 * 1024 * 1024)),
+    )]);
+    assert_eq!(
+        client.profile("fixture", &Cancellation::default()),
+        Err(Notice::InvalidResponse)
+    );
+    worker.join().expect("completed oversized response");
+    assert_eq!(
+        Response {
+            body: (),
+            more: true
+        }
+        .next(u32::MAX),
+        None
+    );
+    let page: Page<Repository> = models(Vec::new(), true, u32::MAX).expect("valid final page");
+    assert_eq!(page.next, None);
 }
 
 const CLIENT: &str = "Iv23fixtureId";
@@ -250,6 +410,96 @@ fn private_repository_pages_do_not_follow_returned_urls_or_cross_account_tokens(
             .contains("authorization: bearer second-account")
     );
     assert!(!requests[2].contains("first-account"));
+}
+
+#[test]
+fn organization_pages_and_sha256_checks_use_constrained_routes() {
+    let revision = "d".repeat(64);
+    let mut first = reply(
+        "GET",
+        "/user/orgs?per_page=30&page=1",
+        200,
+        json!([profile(4, "fixture-org")]),
+    );
+    first.headers = "Link: <https://unapproved.invalid/page>; rel=\"next\"   , <https://unapproved.invalid/end>; rel=\"last\"\r\n";
+    let (client, _, worker) = server(vec![
+        first,
+        reply("GET", "/user/orgs?per_page=30&page=2", 200, json!([])),
+        reply(
+            "GET",
+            "/orgs/fixture-org/repos?per_page=30&page=1",
+            200,
+            json!([repo()]),
+        ),
+        reply(
+            "GET",
+            "/repos/owner/private-project/commits/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/check-runs?per_page=30&page=1",
+            200,
+            json!({"check_runs":[{"name":"CI","status":"completed","conclusion":"success","details_url":"https://ci.example.org/build/42"}]}),
+        ),
+        reply(
+            "GET",
+            "/repos/owner/private-project/commits/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/status?per_page=30&page=1",
+            200,
+            json!({"statuses":[]}),
+        ),
+    ]);
+    let stop = Cancellation::default();
+    let page = client
+        .organizations("fixture", 1, &stop)
+        .expect("organizations");
+    assert_eq!(page.items[0].login, "fixture-org");
+    assert_eq!(page.items[0].installation, None);
+    assert_eq!(page.next, Some(2));
+    let next = client
+        .organizations("fixture", 2, &stop)
+        .expect("next page");
+    assert_eq!(next.items.len(), 0);
+    assert!(
+        client
+            .organization_repositories("fixture", "fixture-org", 1, &stop)
+            .expect("org repositories")
+            .items[0]
+            .private
+    );
+    let key = RepositoryKey::new("owner", "private-project").expect("valid repo");
+    let checks = client
+        .checks("fixture", &key, &revision, &stop)
+        .expect("SHA-256");
+    assert_eq!(
+        checks[0].details.as_deref(),
+        Some("https://ci.example.org/build/42")
+    );
+    assert_eq!(validate_sha(&"g".repeat(64)), Err(Notice::InvalidInput));
+    worker.join().expect("fixture complete");
+}
+
+#[test]
+fn browser_policy_limits_query_parameters_and_separates_external_ci() {
+    assert!(browser_url_allowed(
+        "https://github.com/owner/repo/actions?branch=topic%2Ffeature&pr=42"
+    ));
+    for url in [
+        "https://github.com/owner/repo/actions?pr=4&pr=5",
+        "https://github.com/owner/repo/actions?pr=%2F%2Fevil.invalid",
+        "https://github.com/%2e%2e/owner",
+        "https://github.com/%2F%2Fexternal.test",
+        "https://github.com/owner/repo/actions?redirect=https://external.test",
+    ] {
+        assert!(!browser_url_allowed(url), "{url}");
+    }
+    assert!(external_check_url_allowed(
+        "https://builds.example.org/pr/42?view=summary"
+    ));
+    for url in [
+        "http://builds.example.org/pr/42",
+        "https://github.com/login?return_to=https://external.test",
+        "https://user@builds.example.org/pr/42",
+        "https://127.0.0.1/pr/42",
+        "https://builds.example.org:444/pr/42",
+    ] {
+        assert!(!external_check_url_allowed(url), "{url}");
+    }
 }
 
 #[test]
@@ -596,4 +846,43 @@ fn interrupted_exchange_and_required_sso_are_reported() {
         Notice::SsoRequired
     );
     worker.join().expect("fixture requests");
+}
+
+#[test]
+fn personal_token_validates_the_profile_without_entering_diagnostics() {
+    let (client, requests, worker) = server(vec![
+        reply("GET", "/user", 200, profile(13, "fixture")),
+        reply("GET", "/user", 401, json!({})),
+    ]);
+    let stop = Cancellation::default();
+    let value = "ghp_example_only";
+    let session = client
+        .personal_session(value, &stop)
+        .expect("personal session");
+    assert_eq!(session.profile().id, 13);
+    assert!(!session.needs_refresh());
+    assert!(!format!("{session:?}").contains(value));
+    let encoded = session.for_vault().expect("encode vault record");
+    assert_eq!(
+        Session::from_vault(13, &encoded).expect("restore").access(),
+        value
+    );
+    assert!(matches!(
+        client.personal_session(value, &stop),
+        Err(Notice::Reconnect)
+    ));
+    assert!(matches!(
+        client.personal_session("unsupported", &stop),
+        Err(Notice::InvalidInput)
+    ));
+    worker.join().expect("server");
+    assert_eq!(requests.try_iter().count(), 2);
+}
+
+#[test]
+fn authorization_settings_are_fixed_github_destinations() {
+    use gitrust_core::github::AuthMethod;
+    for method in [AuthMethod::Device, AuthMethod::Browser, AuthMethod::Pat] {
+        assert!(browser_url_allowed(method.authorization_settings()));
+    }
 }

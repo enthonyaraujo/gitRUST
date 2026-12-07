@@ -97,66 +97,8 @@ impl Desktop {
             self.repository_button(ui, p, l, initial_popup, repo_width);
             self.branch_button(ui, p, l, block_width, active, initial_popup);
             if let Some(managed) = self.managed.as_mut().filter(|_| active) {
-                let push = managed
-                    .pending_push()
-                    .map(|(remote, count)| (remote.name.clone(), count))
-                    .filter(|_| {
-                        !matches!(managed.fetch, super::fetch::FetchState::Fetching { .. })
-                    });
-                let response = if let Some((name, count)) = push {
-                    let response = c::context_button(
-                        ui,
-                        (block_width - 30.0).max(50.0),
-                        Icon::Push,
-                        &format!("{} {name}", commands::Command::Push.label(l)),
-                        &format!(
-                            "↑ {count} {}",
-                            if count == 1 { "commit" } else { "commits" }
-                        ),
-                        managed.remote_dialog(commands::Command::Push).is_some(),
-                        p,
-                    );
-                    if response.clicked() {
-                        managed.start_remote(commands::Command::Push);
-                    }
-                    if ui
-                        .add_enabled_ui(managed.can_fetch(), |ui| {
-                            c::icon_button(ui, Icon::Sync, l.text(Text::Fetch), p)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        managed.start_fetch(ui.ctx());
-                    }
-                    response
-                } else {
-                    managed
-                        .fetch_button(ui, block_width, l, p)
-                        .unwrap_or_else(|| {
-                            let (label, detail) = if managed.view.remotes.is_some() {
-                                (
-                                    l.local("Publish repository", "Publicar repositório"),
-                                    "GitHub",
-                                )
-                            } else {
-                                (l.text(Text::Remote), l.local("Loading…", "Carregando…"))
-                            };
-                            let response = c::context_button(
-                                ui,
-                                block_width,
-                                Icon::Sync,
-                                label,
-                                detail,
-                                managed.can_publish(),
-                                p,
-                            );
-                            if response.clicked() {
-                                self.screen = Screen::Github;
-                                managed.github.publish_workspace(&managed.view.github);
-                            }
-                            response
-                        })
-                };
+                let response =
+                    Self::remote_toolbar_button(ui, managed, block_width, p, l, &mut self.screen);
                 // Only the repository settings command opens this menu.
                 egui::Popup::menu(&response)
                     .id(Id::unique(remotes::REMOTE_POPUP))
@@ -174,6 +116,96 @@ impl Desktop {
             }
         });
         self.open_popup = None;
+    }
+
+    fn remote_toolbar_button(
+        ui: &mut Ui,
+        managed: &mut super::repositories::ManagerUi,
+        block_width: f32,
+        p: Palette,
+        l: Language,
+        screen: &mut Screen,
+    ) -> egui::Response {
+        let promoted = (!matches!(managed.fetch, super::fetch::FetchState::Fetching { .. }))
+            .then(|| {
+                managed.toolbar_remote().map(|state| match state {
+                    super::repositories::ToolbarRemote::Push(remote, ahead) => (
+                        commands::Command::Push,
+                        Icon::Push,
+                        format!("{} {}", commands::Command::Push.label(l), remote.name),
+                        format!(
+                            "↑ {ahead} {}",
+                            if ahead == 1 { "commit" } else { "commits" }
+                        ),
+                    ),
+                    super::repositories::ToolbarRemote::Pull(remote, behind) => (
+                        commands::Command::Pull,
+                        Icon::Sync,
+                        format!("{} {}", commands::Command::Pull.label(l), remote.name),
+                        format!(
+                            "↓ {behind} {}",
+                            if behind == 1 { "commit" } else { "commits" }
+                        ),
+                    ),
+                    super::repositories::ToolbarRemote::Diverged(remote, ahead, behind) => (
+                        commands::Command::Pull,
+                        Icon::Sync,
+                        format!("{} {}", commands::Command::Pull.label(l), remote.name),
+                        format!("↓ {behind} ↑ {ahead}"),
+                    ),
+                })
+            })
+            .flatten();
+        if let Some((command, icon, label, detail)) = promoted {
+            let response = c::context_button(
+                ui,
+                (block_width - 30.0).max(50.0),
+                icon,
+                &label,
+                &detail,
+                managed.remote_dialog(command).is_some(),
+                p,
+            );
+            if response.clicked() {
+                managed.start_remote(command);
+            }
+            if ui
+                .add_enabled_ui(managed.can_fetch(), |ui| {
+                    c::icon_button(ui, Icon::Sync, l.text(Text::Fetch), p)
+                })
+                .inner
+                .clicked()
+            {
+                managed.start_fetch(ui.ctx());
+            }
+            return response;
+        }
+        managed
+            .fetch_button(ui, block_width, l, p)
+            .unwrap_or_else(|| {
+                let (label, detail) = if managed.view.remotes.is_some() {
+                    (
+                        l.local("Publish repository", "Publicar repositório"),
+                        "GitHub",
+                    )
+                } else {
+                    (l.text(Text::Remote), l.local("Loading…", "Carregando…"))
+                };
+                let response = c::context_button(
+                    ui,
+                    block_width,
+                    Icon::Sync,
+                    label,
+                    detail,
+                    managed.can_publish(),
+                    p,
+                );
+                if response.clicked() {
+                    *screen = Screen::Github;
+                    managed.github.publish_workspace(&managed.view.github);
+                }
+                response
+            })
     }
 
     fn branch_button(
@@ -230,12 +262,8 @@ impl Desktop {
                     }
                 }
             });
-        } else if let Some(managed) = self.managed.as_mut().filter(|_| active)
-            && popup
-                .show(|ui| managed.branch_popup(ui, l, p))
-                .is_some_and(|result| result.inner)
-        {
-            self.screen = Screen::Github;
+        } else if let Some(managed) = self.managed.as_mut().filter(|_| active) {
+            popup.show(|ui| managed.branch_popup(ui, l, p));
         }
     }
 }

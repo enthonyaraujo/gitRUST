@@ -28,13 +28,15 @@ fn engine(options: EngineOptions) -> GitEngine {
     GitEngine::new(executable().clone(), options).expect("start executor")
 }
 
+const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 fn fixture_command(path: &Path) -> Command {
     let mut command = Command::new(executable().path());
     command
         .current_dir(path)
         .env_clear()
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
@@ -132,6 +134,7 @@ fn trust(engine: &GitEngine, path: &Path) -> TrustedRepository {
     identify(engine, path).authorize_local_metadata()
 }
 
+#[track_caller]
 fn inspect(engine: &GitEngine, repo: &TrustedRepository, operation: Inspection) -> TaskValue {
     submit(engine, Request::Inspect(repo.clone(), operation))
         .result
@@ -159,15 +162,15 @@ fn diff(
     let TaskValue::Diff(value) = report.result.expect("diff succeeds") else {
         panic!("expected diff");
     };
+    let process = report
+        .processes
+        .first()
+        .expect("diff diagnostics available");
     assert_eq!(
-        report
-            .processes
-            .first()
-            .expect("raw diff available")
-            .status
-            .code(),
+        process.status.code(),
         Some(i32::from(!value.files.is_empty()))
     );
+    assert_eq!(process.stdout.capacity(), 0, "raw diff buffer retained");
     value
 }
 
@@ -873,7 +876,7 @@ fn notification_arrives_after_the_result_is_available() {
     let fixture = Fixture::new(&[]);
     let engine = engine(EngineOptions::default());
     let repo = trust(&engine, fixture.path());
-    let (completed, notifications) = std::sync::mpsc::channel();
+    let (completed, notifications) = crossbeam_channel::bounded(1);
     let task = engine
         .submit_notifying(Request::Inspect(repo, Inspection::Info), completed)
         .expect("notifyable request");
@@ -889,6 +892,30 @@ fn notification_arrives_after_the_result_is_available() {
         Ok(TaskValue::Info(_))
     ));
     assert!(task.try_take().is_none());
+}
+
+#[test]
+fn a_full_completion_channel_does_not_block_terminal_reports() {
+    let fixture = Fixture::new(&[]);
+    let engine = engine(EngineOptions {
+        workers: 1,
+        ..EngineOptions::default()
+    });
+    let repo = trust(&engine, fixture.path());
+    let (completed, notifications) = crossbeam_channel::bounded(1);
+    let first = engine
+        .submit_notifying(
+            Request::Inspect(repo.clone(), Inspection::Info),
+            completed.clone(),
+        )
+        .expect("first task");
+    let first_id = first.id();
+    let second = engine
+        .submit_notifying(Request::Inspect(repo, Inspection::Info), completed)
+        .expect("second task");
+    assert!(first.wait().expect("first report").result.is_ok());
+    assert!(second.wait().expect("second report").result.is_ok());
+    assert_eq!(notifications.try_recv().expect("existing wake"), first_id);
 }
 
 #[cfg(unix)]
@@ -1077,6 +1104,10 @@ fn start_clone_waiting_for_tls(
             Err(error) => panic!("accept probe: {error}"),
         }
     };
+    // Winsock may inherit nonblocking mode from the listening socket.
+    stream
+        .set_nonblocking(false)
+        .expect("blocking handshake probe");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("bounded handshake probe");
@@ -1160,9 +1191,9 @@ fn public_https_clone_materializes_and_validates_a_workspace() {
 
 mod writes {
     use super::*;
-    use gitrust_core::changes::{
-        ChangeKey, ChangeSide, CommitAuthor, CommitDraft, CommitSigning, PatchSelection,
-    };
+    #[cfg(unix)]
+    use gitrust_core::changes::CommitSigning;
+    use gitrust_core::changes::{ChangeKey, ChangeSide, CommitAuthor, CommitDraft, PatchSelection};
     use gitrust_git::{ChangePatch, Mutation, MutationAction, change_rows};
     use std::{fmt::Write as _, sync::Arc};
 
@@ -1232,6 +1263,55 @@ mod writes {
             patch: Arc::new(patch),
             selection: vec![PatchSelection { hunk, line }],
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlinks_in_control_metadata_and_untracked_discards_are_refused() {
+        use gitrust_core::changes::DiscardMode;
+
+        let f = Fixture::new(&[]);
+        f.commit("base");
+        let outside = tempfile::tempdir().expect("separate directory");
+        let target = outside.path().join("data");
+        fs::write(&target, b"outside data").expect("fixture bytes");
+        let alias = f.path().join("alias");
+        fs::hard_link(&target, &alias).expect("hard-link fixture");
+
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+        let patches = review(&e, &r, vec![key(ChangeSide::Untracked, "alias")]);
+        for mode in [DiscardMode::Permanent, DiscardMode::Trash] {
+            assert!(matches!(
+                write(
+                    &e,
+                    &r,
+                    MutationAction::Discard {
+                        patches: patches.clone(),
+                        mode
+                    }
+                ),
+                Err(GitError::StaleSnapshot)
+            ));
+            assert_eq!(
+                fs::read(&alias).expect("linked worktree file"),
+                b"outside data"
+            );
+        }
+
+        let config = f.path().join(".git/config");
+        let external = outside.path().join("config");
+        fs::rename(&config, &external).expect("move fixture configuration");
+        fs::hard_link(&external, &config).expect("linked metadata fixture");
+        let report = submit(&e, Request::Inspect(r, Inspection::Workspace));
+        assert!(matches!(
+            report.result,
+            Err(GitError::SecurityPolicyViolation(_))
+        ));
+        assert_eq!(
+            fs::read(&target).expect("outside file remains intact"),
+            b"outside data"
+        );
     }
 
     #[test]
@@ -1324,7 +1404,7 @@ mod writes {
         let staged = key(ChangeSide::Staged, name);
         let patch = preview(&e, &r, unstaged.clone());
         let data = patch.display();
-        assert!(data.partial);
+        assert_ne!(data.partial, gitrust_core::changes::PartialActions::None);
         assert_eq!(data.hunks.len(), 2);
         assert!(data.text.contains("\\ No newline"));
         let add = data.hunks[0]
@@ -1473,7 +1553,14 @@ mod writes {
         assert!(reviewed[1].display().binary);
         f.write("tracked", b"changed since review\n");
         assert!(matches!(
-            write(&e, &r, MutationAction::Discard(reviewed)),
+            write(
+                &e,
+                &r,
+                MutationAction::Discard {
+                    patches: reviewed,
+                    mode: gitrust_core::changes::DiscardMode::Permanent,
+                },
+            ),
             Err(GitError::StaleSnapshot)
         ));
         assert!(f.path().join("new").exists());
@@ -1491,27 +1578,40 @@ mod writes {
         ));
         assert_eq!(fs::read(&lock).expect("lock preserved"), b"external lock");
         fs::remove_file(lock).expect("release fixture lock");
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         write(
             &e,
             &r,
-            MutationAction::Discard(review(&e, &r, vec![key1, key2])),
+            MutationAction::Discard {
+                patches: review(&e, &r, vec![key1, key2]),
+                mode: gitrust_core::changes::DiscardMode::Permanent,
+            },
         )
         .expect("confirmed discard");
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        write(&e, &r, MutationAction::Discard(review(&e, &r, vec![key1])))
-            .expect("confirmed discard");
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        write(
+            &e,
+            &r,
+            MutationAction::Discard {
+                patches: review(&e, &r, vec![key1]),
+                mode: gitrust_core::changes::DiscardMode::Permanent,
+            },
+        )
+        .expect("confirmed discard");
         assert_eq!(
             fs::read(f.path().join("tracked")).expect("worktree"),
             b"index\n"
         );
         assert_eq!(f.git(["show", ":tracked"]).stdout, b"index\n");
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         assert!(!f.path().join("new").exists());
         write(
             &e,
             &r,
-            MutationAction::Discard(review(&e, &r, vec![key(ChangeSide::Staged, "tracked")])),
+            MutationAction::Discard {
+                patches: review(&e, &r, vec![key(ChangeSide::Staged, "tracked")]),
+                mode: gitrust_core::changes::DiscardMode::Permanent,
+            },
         )
         .expect("confirmed staged discard");
         assert_eq!(
@@ -1522,7 +1622,7 @@ mod writes {
     }
 
     #[test]
-    fn binary_rename_and_non_utf8_paths_are_whole_file_changes() {
+    fn binary_rename_and_native_paths_are_whole_file_changes() {
         let f = Fixture::new(&[]);
         let e = engine(EngineOptions::default());
         f.write("old", b"old\0binary\n");
@@ -1535,14 +1635,23 @@ mod writes {
         assert_eq!(renamed.from.as_deref(), Some(Path::new("old")));
         let patch = preview(&e, &r, key.clone());
         assert!(patch.display().text.contains("rename from old"));
-        assert!(!patch.display().partial);
+        assert_eq!(
+            patch.display().partial,
+            gitrust_core::changes::PartialActions::None
+        );
         write(&e, &r, MutationAction::Unstage(vec![key]))
             .expect("unstage original and destination");
         assert_eq!(f.git(["diff", "--cached", "--name-only"]).stdout, []);
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
-            let raw = PathBuf::from(OsStr::from_bytes(b"name\xff [literal]"));
+            // APFS requires valid UTF-8 filenames.
+            let bytes = if cfg!(target_os = "macos") {
+                "name-🦀 [literal]".as_bytes()
+            } else {
+                b"name\xff [literal]"
+            };
+            let raw = PathBuf::from(OsStr::from_bytes(bytes));
             f.write(&raw, b"native");
             let native = super::writes::key(ChangeSide::Untracked, &raw);
             write(&e, &r, MutationAction::Stage(vec![native])).expect("native bytes");
@@ -1553,6 +1662,227 @@ mod writes {
                     .any(|line| line == raw.as_os_str().as_bytes())
             );
         }
+    }
+
+    #[test]
+    fn discard_review_reuses_status_for_multiple_staged_paths() {
+        let fixture = Fixture::new(&[]);
+        let engine = engine(EngineOptions::default());
+        fixture.write("old", b"rename content\n");
+        fixture.write("tracked", b"original\n");
+        fixture.commit("baseline");
+        let repo = trust(&engine, fixture.path());
+        fixture.git(["mv", "old", "renamed file"]);
+        fixture.write("tracked", b"replacement\n");
+        fixture.git(["add", "--", "tracked"]);
+        let renamed = key(ChangeSide::Staged, "renamed file");
+        let modified = key(ChangeSide::Staged, "tracked");
+        let report = submit(
+            &engine,
+            Request::Inspect(
+                repo,
+                Inspection::DiscardReview(vec![renamed.clone(), modified.clone()]),
+            ),
+        );
+        assert_eq!(report.processes.len(), 1, "one status diagnostic");
+        assert_eq!(report.processes[0].status.code(), Some(0));
+        assert_eq!(report.processes[0].stdout.capacity(), 0);
+        let TaskValue::DiscardReview(patches) = report.result.expect("review succeeds") else {
+            panic!("expected review");
+        };
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches[0].key(), &renamed);
+        assert!(patches[0].display().text.contains("rename from old"));
+        assert_eq!(patches[1].key(), &modified);
+        assert!(patches[1].display().text.contains("+replacement"));
+    }
+
+    #[test]
+    fn stages_and_commits_with_a_split_index() {
+        let fixture = Fixture::new(&[]);
+        fixture.write("tracked", b"base\n");
+        fixture.commit("base");
+        fixture.git(["config", "core.splitIndex", "true"]);
+        fixture.git(["update-index", "--split-index"]);
+        assert_ne!(fixture.git(["rev-parse", "--shared-index-path"]).stdout, []);
+        let engine = engine(EngineOptions::default());
+        let repo = trust(&engine, fixture.path());
+        fixture.write("tracked", b"updated\n");
+        write(
+            &engine,
+            &repo,
+            MutationAction::Stage(vec![key(ChangeSide::Unstaged, "tracked")]),
+        )
+        .expect("stage from split index");
+        fixture.git(["update-index", "--split-index"]);
+        write(
+            &engine,
+            &repo,
+            MutationAction::Commit(CommitDraft {
+                title: "Update split index fixture".into(),
+                author: author(),
+                ..CommitDraft::default()
+            }),
+        )
+        .expect("commit from split index");
+        assert_eq!(fixture.git(["show", "HEAD:tracked"]).stdout, b"updated\n");
+        assert_eq!(fixture.git(["config", "core.splitIndex"]).stdout, b"true\n");
+    }
+
+    #[test]
+    fn stages_with_an_index_larger_than_sixty_four_mib() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let fixture = Fixture::new(&[]);
+        fixture.write("tracked", b"base\n");
+        fixture.commit("base");
+        let index_path = fixture.path().join(".git/index");
+        let mut index = fs::OpenOptions::new()
+            .write(true)
+            .open(index_path)
+            .expect("index");
+        // Append an optional extension to a valid SHA-1 index using Git's zero checksum form.
+        let bytes = 64_u32 * 1024 * 1024;
+        index.seek(SeekFrom::End(-20)).expect("checksum offset");
+        index.write_all(b"TEST").expect("extension signature");
+        index
+            .write_all(&bytes.to_be_bytes())
+            .expect("extension size");
+        index
+            .seek(SeekFrom::Current(i64::from(bytes)))
+            .expect("extension content");
+        index.write_all(&[0; 20]).expect("skip checksum marker");
+        assert!(index.metadata().expect("index size").len() > u64::from(bytes));
+        drop(index);
+        // The fixture checks the index size limit. Give the hosted Windows
+        // runner time to scan the 64 MiB index and its transactional copy.
+        let engine = engine(EngineOptions {
+            timeout: std::time::Duration::from_secs(120),
+            ..EngineOptions::default()
+        });
+        let repo = trust(&engine, fixture.path());
+        fixture.write("tracked", b"updated\n");
+        write(
+            &engine,
+            &repo,
+            MutationAction::Stage(vec![key(ChangeSide::Unstaged, "tracked")]),
+        )
+        .expect("stage with large index");
+        assert_eq!(fixture.git(["show", ":tracked"]).stdout, b"updated\n");
+    }
+
+    #[test]
+    fn projects_split_rows_only_when_requested() {
+        use gitrust_core::changes::PatchRow;
+        let fixture = Fixture::new(&[]);
+        fixture.write("tracked", b"original");
+        fixture.commit("base");
+        let engine = engine(EngineOptions::default());
+        let repo = trust(&engine, fixture.path());
+        fixture.write("tracked", b"replacement\nextra");
+        let display = preview(&engine, &repo, key(ChangeSide::Unstaged, "tracked")).display();
+        assert!(display.split.get().is_none());
+        let before = display.clone();
+        assert_eq!(
+            display.split_rows(),
+            &[
+                PatchRow::Hunk(0),
+                PatchRow::Lines(0, [Some(0), Some(1)]),
+                PatchRow::NoNewline([true, false]),
+                PatchRow::Lines(0, [None, Some(2)]),
+                PatchRow::NoNewline([false, true]),
+            ]
+        );
+        assert!(display.split.get().is_some());
+        assert_eq!(display, before);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preflight_read_cache_rejects_config_changes_across_workers() {
+        use std::io::Write as _;
+        let fixture = Fixture::new(&[]);
+        let engine = engine(EngineOptions {
+            workers: 4,
+            ..EngineOptions::default()
+        });
+        let repo = trust(&engine, fixture.path());
+        let _ = status(&engine, &repo, false);
+        let _ = status(&engine, &repo, false);
+        let config_path = fixture.path().join(".git/config");
+        let mut config = fs::OpenOptions::new()
+            .append(true)
+            .open(config_path)
+            .expect("config");
+        config
+            .write_all(b"\n[include]\npath = missing-fixture\n")
+            .expect("external edit");
+        drop(config);
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                engine
+                    .submit(Request::Inspect(
+                        repo.clone(),
+                        Inspection::Status {
+                            include_ignored: false,
+                        },
+                    ))
+                    .expect("submit cached read")
+            })
+            .collect();
+        for task in tasks {
+            assert!(matches!(
+                task.wait().expect("worker report").result,
+                Err(GitError::SecurityPolicyViolation(_))
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preflight_read_cache_revalidates_config_and_nested_metadata_links() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new(&[]);
+        fixture.write("tracked", b"content\n");
+        fixture.commit("base");
+        let engine = engine(EngineOptions::default());
+        let repo = trust(&engine, fixture.path());
+        let git_dir = repo.repository().git_dir();
+        let config = git_dir.join("config");
+        let original = git_dir.join("config.fixture");
+        let _ = status(&engine, &repo, false);
+        fs::rename(&config, &original).expect("move config");
+        symlink(&original, &config).expect("link config");
+        let inspect_status = || {
+            submit(
+                &engine,
+                Request::Inspect(
+                    repo.clone(),
+                    Inspection::Status {
+                        include_ignored: false,
+                    },
+                ),
+            )
+            .result
+        };
+        assert!(matches!(
+            inspect_status(),
+            Err(GitError::SecurityPolicyViolation(_))
+        ));
+        fs::remove_file(&config).expect("remove config link");
+        fs::rename(&original, &config).expect("restore config");
+        let _ = status(&engine, &repo, false);
+
+        let nested = fs::read_dir(git_dir.join("objects"))
+            .expect("object entries")
+            .filter_map(Result::ok)
+            .find(|entry| entry.file_name().len() == 2)
+            .expect("loose object directory")
+            .path();
+        symlink(&config, nested.join("fixture-link")).expect("link nested metadata");
+        assert!(matches!(
+            inspect_status(),
+            Err(GitError::SecurityPolicyViolation(_))
+        ));
     }
 
     #[test]
@@ -1702,11 +2032,956 @@ mod writes {
         .expect("signed amend");
         assert_ne!(f.oid("HEAD"), old);
     }
+
+    #[test]
+    fn benign_real_world_config_keys_open_and_disallowed_key_reports_name_without_value() {
+        let f = Fixture::new(&[]);
+        f.commit("base");
+        for (key, value) in [
+            ("pull.rebase", "true"),
+            ("pull.ff", "only"),
+            ("core.autocrlf", "input"),
+            ("core.editor", "vim"),
+            ("core.longpaths", "true"),
+            ("core.quotepath", "false"),
+            ("user.signingkey", "KEYID123"),
+            ("commit.gpgsign", "true"),
+            ("gpg.format", "ssh"),
+            ("merge.conflictstyle", "zdiff3"),
+            ("diff.algorithm", "histogram"),
+            ("push.autosetupremote", "true"),
+            ("fetch.prune", "true"),
+            ("rebase.autostash", "true"),
+            ("color.ui", "auto"),
+            ("branch.main.vscode-merge-base", "origin/main"),
+            ("remote.origin.gh-resolved", "base"),
+        ] {
+            f.git(["config", "--local", key, value]);
+        }
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+        let TaskValue::Workspace(info, _) =
+            submit(&e, Request::Inspect(r.clone(), Inspection::Workspace))
+                .result
+                .expect("benign real-world config keys must open cleanly")
+        else {
+            panic!("expected workspace inspection");
+        };
+        assert_eq!(
+            info.safety,
+            gitrust_core::workspaces::RepositorySafety::default()
+        );
+
+        f.git([
+            "config",
+            "--local",
+            "core.fsmonitor",
+            "SECRET_VALUE_MUST_NOT_LEAK",
+        ]);
+        let err = submit(&e, Request::Inspect(r, Inspection::Info))
+            .result
+            .expect_err("disallowed key must fail closed");
+        match err {
+            GitError::SecurityPolicyViolation(rule) => {
+                assert!(rule.contains("core.fsmonitor"), "missing key name: {rule}");
+                assert!(
+                    !rule.contains("SECRET_VALUE_MUST_NOT_LEAK"),
+                    "config value leaked: {rule}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shallow_and_skipped_hooks_are_detected_and_hooks_never_execute() {
+        let f = Fixture::new(&[]);
+        f.commit("base");
+        let head = f.oid("HEAD");
+        f.write(".git/shallow", format!("{}\n", head.as_str()));
+        let marker = f.path().join("hook-ran");
+        let hook_path = f.path().join(".git/hooks/pre-commit");
+        fs::create_dir_all(f.path().join(".git/hooks")).expect("hooks dir");
+        fs::write(
+            &hook_path,
+            format!("#!/bin/sh\ntouch \"{}\"\nexit 1\n", marker.display()),
+        )
+        .expect("write hook");
+        fs::write(f.path().join(".git/hooks/pre-commit.sample"), "#!/bin/sh\n")
+            .expect("write sample hook");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).expect("chmod hook");
+            fs::set_permissions(
+                f.path().join(".git/hooks/pre-commit.sample"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .expect("chmod sample");
+        }
+
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+        let TaskValue::Workspace(info, _) =
+            submit(&e, Request::Inspect(r.clone(), Inspection::Workspace))
+                .result
+                .expect("shallow repository with hooks opens")
+        else {
+            panic!("expected workspace inspection");
+        };
+        assert!(info.safety.is_shallow);
+        assert_eq!(info.safety.skipped_hooks, 1);
+
+        f.write("file.txt", b"hello\n");
+        write(
+            &e,
+            &r,
+            MutationAction::Stage(vec![key(ChangeSide::Untracked, "file.txt")]),
+        )
+        .expect("stage");
+        write(
+            &e,
+            &r,
+            MutationAction::Commit(CommitDraft {
+                title: "Commit with skipped hook".into(),
+                author: author(),
+                ..CommitDraft::default()
+            }),
+        )
+        .expect("commit without running local hooks");
+        assert!(!marker.exists(), "local hook must never execute");
+    }
+
+    #[test]
+    fn submodules_are_detected_and_submodule_mutations_blocked_while_regular_files_work() {
+        let sub = Fixture::new(&[]);
+        sub.commit("sub base");
+        let f = Fixture::new(&[]);
+        f.commit("root base");
+        let output = fixture_command(f.path())
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .args(["-c", "protocol.file.allow=always", "submodule", "add", "--"])
+            .arg(sub.path())
+            .arg("deps/sub")
+            .output()
+            .expect("add submodule");
+        assert!(
+            output.status.success(),
+            "submodule add failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        f.git(["commit", "-m", "add submodule"]);
+
+        // Advance the submodule checkout so Git reports a modified gitlink entry.
+        let sub_work = f.path().join("deps/sub");
+        fs::write(sub_work.join("next.txt"), b"advance\n").expect("write sub file");
+        let out = fixture_command(&sub_work)
+            .args(["add", "next.txt"])
+            .output()
+            .expect("stage sub");
+        assert!(out.status.success());
+        let out = fixture_command(&sub_work)
+            .args(["commit", "-m", "sub advance"])
+            .output()
+            .expect("commit sub");
+        assert!(out.status.success());
+
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+        let TaskValue::Workspace(info, status) =
+            submit(&e, Request::Inspect(r.clone(), Inspection::Workspace))
+                .result
+                .expect("submodule repo opens")
+        else {
+            panic!("expected workspace inspection");
+        };
+        assert!(info.safety.has_submodules);
+        assert!(!info.safety.has_lfs);
+        assert!(
+            status
+                .expect("worktree status")
+                .entries
+                .iter()
+                .all(|entry| entry.path.as_bytes() != b"deps/sub"),
+            "submodule changes must stay read-only and excluded from mutable status"
+        );
+
+        let err = write(
+            &e,
+            &r,
+            MutationAction::Stage(vec![key(ChangeSide::Unstaged, "deps/sub")]),
+        )
+        .expect_err("submodule staging must fail closed");
+        assert!(
+            matches!(
+                err,
+                GitError::InvalidArgument(_)
+                    | GitError::StaleSnapshot
+                    | GitError::UnsupportedRepositoryFeature(
+                        "submodule mutations are not supported yet"
+                    )
+            ),
+            "unexpected submodule mutation error: {err:?}"
+        );
+
+        // Regular files in the same repository still work normally.
+        f.write("regular.txt", b"ok\n");
+        write(
+            &e,
+            &r,
+            MutationAction::Stage(vec![key(ChangeSide::Untracked, "regular.txt")]),
+        )
+        .expect("stage regular file");
+        write(
+            &e,
+            &r,
+            MutationAction::Commit(CommitDraft {
+                title: "Regular commit".into(),
+                author: author(),
+                ..CommitDraft::default()
+            }),
+        )
+        .expect("commit regular file");
+    }
+
+    #[test]
+    fn git_lfs_is_detected_and_mutations_fail_closed() {
+        let f = Fixture::new(&[]);
+        f.commit("base");
+        f.write(
+            ".gitattributes",
+            "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        );
+        f.write("data.txt", b"payload\n");
+        f.git(["branch", "topic"]);
+
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+        let TaskValue::Workspace(info, _) =
+            submit(&e, Request::Inspect(r.clone(), Inspection::Workspace))
+                .result
+                .expect("LFS repository opens read-only")
+        else {
+            panic!("expected workspace inspection");
+        };
+        assert!(info.safety.has_lfs);
+
+        let stage_err = write(
+            &e,
+            &r,
+            MutationAction::Stage(vec![key(ChangeSide::Untracked, "data.txt")]),
+        )
+        .expect_err("LFS staging must fail closed");
+        assert!(matches!(
+            stage_err,
+            GitError::UnsupportedRepositoryFeature(_)
+        ));
+
+        let switch_err = write(
+            &e,
+            &r,
+            MutationAction::Navigate(Box::new(gitrust_git::RefMutation::Switch(
+                gitrust_git::RefTip {
+                    name: ReferenceName::new(b"refs/heads/topic").expect("ref"),
+                    id: f.oid("topic"),
+                },
+            ))),
+        )
+        .expect_err("LFS branch switch must fail closed");
+        assert!(matches!(
+            switch_err,
+            GitError::UnsupportedRepositoryFeature(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_on_safety_metadata_are_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().expect("outside");
+        let target = outside.path().join("target");
+        fs::write(&target, b"outside").expect("write target");
+
+        for rel in [
+            ".git/shallow",
+            ".gitmodules",
+            ".gitattributes",
+            ".git/hooks",
+        ] {
+            let f = Fixture::new(&[]);
+            f.commit("base");
+            let path = f.path().join(rel);
+            if path.is_dir() {
+                fs::remove_dir_all(&path).expect("remove existing dir");
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("parent dir");
+            }
+            symlink(&target, &path).expect("create symlink");
+            let e = engine(EngineOptions::default());
+            let r = trust(&e, f.path());
+            let result = submit(&e, Request::Inspect(r, Inspection::Workspace)).result;
+            assert!(
+                matches!(result, Err(GitError::SecurityPolicyViolation(_))),
+                "expected symlink rejection for {rel}, got {result:?}"
+            );
+        }
+
+        // A symlink inside .git/hooks is never followed or counted as a regular hook.
+        let f = Fixture::new(&[]);
+        f.commit("base");
+        let hook_link = f.path().join(".git/hooks/pre-commit");
+        fs::create_dir_all(f.path().join(".git/hooks")).expect("hooks dir");
+        symlink(&target, &hook_link).expect("create hook symlink");
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+        let TaskValue::Workspace(info, _) = submit(&e, Request::Inspect(r, Inspection::Workspace))
+            .result
+            .expect("repo with symlinked hook entry opens without following target")
+        else {
+            panic!("expected workspace inspection");
+        };
+        assert_eq!(info.safety.skipped_hooks, 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Exercise normal undo, root undo, stale CAS, and merge rejection.
+    fn undo_last_commit_soft_resets_normal_and_root_commits_and_rejects_stale_or_merge() {
+        let f = Fixture::new(&[]);
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+
+        f.write("root.txt", b"root content\n");
+        write(
+            &e,
+            &r,
+            MutationAction::Stage(vec![key(ChangeSide::Untracked, "root.txt")]),
+        )
+        .expect("stage root");
+        write(
+            &e,
+            &r,
+            MutationAction::Commit(CommitDraft {
+                title: "Initial title".into(),
+                description: "Initial body".into(),
+                author: author(),
+                ..CommitDraft::default()
+            }),
+        )
+        .expect("root commit");
+        let root_oid = f.oid("HEAD");
+
+        f.write("second.txt", b"second content\n");
+        write(
+            &e,
+            &r,
+            MutationAction::Stage(vec![key(ChangeSide::Untracked, "second.txt")]),
+        )
+        .expect("stage second");
+        write(
+            &e,
+            &r,
+            MutationAction::Commit(CommitDraft {
+                title: "Second title".into(),
+                description: "Second body".into(),
+                author: author(),
+                ..CommitDraft::default()
+            }),
+        )
+        .expect("second commit");
+        let second_oid = f.oid("HEAD");
+        f.write("keep.txt", b"untouched\n");
+
+        // Stale expected_head fails closed.
+        assert!(matches!(
+            write(
+                &e,
+                &r,
+                MutationAction::UndoLastCommit {
+                    expected_head: root_oid.clone(),
+                },
+            ),
+            Err(GitError::StaleSnapshot)
+        ));
+        assert_eq!(f.oid("HEAD"), second_oid);
+
+        // Undo second commit moves HEAD back to root_oid, keeps second.txt staged and keep.txt intact.
+        let undone = write(
+            &e,
+            &r,
+            MutationAction::UndoLastCommit {
+                expected_head: second_oid,
+            },
+        )
+        .expect("undo second commit");
+        assert!(matches!(
+            undone,
+            TaskValue::UndoneCommit { ref title, ref description }
+                if title == "Second title" && description == "Second body"
+        ));
+        assert_eq!(f.oid("HEAD"), root_oid);
+        assert_eq!(
+            fs::read(f.path().join("keep.txt")).expect("keep"),
+            b"untouched\n"
+        );
+        let st = status(&e, &r, false);
+        assert!(st.entries.iter().any(|entry| {
+            entry.path.as_bytes() == b"second.txt" && entry.index == Some(FileChange::Added)
+        }));
+
+        // Undo root commit leaves branch unborn with all files staged.
+        let undone_root = write(
+            &e,
+            &r,
+            MutationAction::UndoLastCommit {
+                expected_head: root_oid,
+            },
+        )
+        .expect("undo root commit");
+        assert!(matches!(
+            undone_root,
+            TaskValue::UndoneCommit { ref title, ref description }
+                if title == "Initial title" && description == "Initial body"
+        ));
+        let TaskValue::Info(info) = inspect(&e, &r, Inspection::Info) else {
+            panic!("expected info");
+        };
+        assert!(matches!(info.head, HeadState::Unborn(_)));
+        let st = status(&e, &r, false);
+        assert!(st.entries.iter().any(|entry| {
+            entry.path.as_bytes() == b"root.txt" && entry.index == Some(FileChange::Added)
+        }));
+
+        // Merge commits cannot be undone via UndoLastCommit.
+        let mf = Fixture::new(&[]);
+        mf.write("base", "base\n");
+        mf.commit("base");
+        mf.git(["switch", "-c", "topic"]);
+        mf.write("topic", "topic\n");
+        mf.commit("topic");
+        mf.git(["switch", "main"]);
+        mf.write("main", "main\n");
+        mf.commit("main");
+        mf.git(["merge", "--no-ff", "topic", "-m", "merge topic"]);
+        let mr = trust(&e, mf.path());
+        let merge_oid = mf.oid("HEAD");
+        assert!(matches!(
+            write(
+                &e,
+                &mr,
+                MutationAction::UndoLastCommit {
+                    expected_head: merge_oid,
+                },
+            ),
+            Err(GitError::UnsupportedRepositoryFeature(
+                "undoing a merge commit"
+            ))
+        ));
+    }
+
+    #[test]
+    fn discard_all_with_staged_and_unstaged_on_same_file_restores_both_atomically() {
+        use gitrust_core::changes::DiscardMode;
+
+        let f = Fixture::new(&[]);
+        f.write("both.txt", b"head\n");
+        f.commit("base");
+        f.write("both.txt", b"staged\n");
+        f.git(["add", "--", "both.txt"]);
+        f.write("both.txt", b"unstaged\n");
+        f.write("added.txt", b"newly staged\n");
+        f.git(["add", "--", "added.txt"]);
+        f.write("extra.txt", b"untracked\n");
+
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+
+        // Discarding ONLY staged while unstaged exists on the same file must still fail closed.
+        let staged_only = submit(
+            &e,
+            Request::Inspect(
+                r.clone(),
+                Inspection::DiscardReview(vec![key(ChangeSide::Staged, "both.txt")]),
+            ),
+        )
+        .result;
+        assert!(matches!(
+            staged_only,
+            Err(GitError::UnsupportedRepositoryFeature(
+                "staged discard would overwrite unstaged content"
+            ))
+        ));
+
+        // Discarding all rows together (including staged + unstaged for both.txt) succeeds cleanly.
+        let all_keys = vec![
+            key(ChangeSide::Staged, "both.txt"),
+            key(ChangeSide::Unstaged, "both.txt"),
+            key(ChangeSide::Staged, "added.txt"),
+            key(ChangeSide::Untracked, "extra.txt"),
+        ];
+        let patches = review(&e, &r, all_keys);
+        write(
+            &e,
+            &r,
+            MutationAction::Discard {
+                patches,
+                mode: DiscardMode::Permanent,
+            },
+        )
+        .expect("discard all");
+        assert_eq!(
+            fs::read(f.path().join("both.txt")).expect("both"),
+            b"head\n"
+        );
+        assert_eq!(f.git(["show", ":both.txt"]).stdout, b"head\n");
+        assert!(!f.path().join("added.txt").exists());
+        assert!(!f.path().join("extra.txt").exists());
+        assert_eq!(status(&e, &r, false).entries.len(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "invoked in a child process with an isolated XDG_DATA_HOME"]
+    fn fixture_isolated_trash_discard_child() {
+        use gitrust_core::changes::DiscardMode;
+
+        let mode = std::env::var("GITRUST_TRASH_TEST_CASE").expect("test case");
+        let f = Fixture::new(&[]);
+        f.commit("base");
+        f.write("untracked.txt", b"recoverable payload\n");
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+        let patches = review(&e, &r, vec![key(ChangeSide::Untracked, "untracked.txt")]);
+
+        match mode.as_str() {
+            "trash_ok" => {
+                write(
+                    &e,
+                    &r,
+                    MutationAction::Discard {
+                        patches,
+                        mode: DiscardMode::Trash,
+                    },
+                )
+                .expect("move untracked file to isolated OS Trash");
+                assert!(!f.path().join("untracked.txt").exists());
+                let xdg = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("XDG_DATA_HOME"));
+                assert_eq!(
+                    fs::read(xdg.join("Trash/files/untracked.txt")).expect("trashed file bytes"),
+                    b"recoverable payload\n"
+                );
+                let info = fs::read_to_string(xdg.join("Trash/info/untracked.txt.trashinfo"))
+                    .expect("trashinfo");
+                assert!(info.contains("[Trash Info]") && info.contains("untracked.txt"));
+            }
+            "trash_unavailable" => {
+                let err = write(
+                    &e,
+                    &r,
+                    MutationAction::Discard {
+                        patches: patches.clone(),
+                        mode: DiscardMode::Trash,
+                    },
+                )
+                .expect_err("unavailable Trash must fail closed");
+                assert!(matches!(err, GitError::TrashUnavailable), "got {err:?}");
+                assert_eq!(
+                    fs::read(f.path().join("untracked.txt")).expect("file preserved on failure"),
+                    b"recoverable payload\n"
+                );
+                // Explicit permanent fallback succeeds afterwards.
+                write(
+                    &e,
+                    &r,
+                    MutationAction::Discard {
+                        patches,
+                        mode: DiscardMode::Permanent,
+                    },
+                )
+                .expect("explicit permanent fallback");
+                assert!(!f.path().join("untracked.txt").exists());
+            }
+            other => panic!("unknown case {other}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn discard_untracked_moves_to_isolated_os_trash_and_fails_closed_when_unavailable() {
+        let exe = std::env::current_exe().expect("test binary");
+
+        // Case 1: valid isolated XDG_DATA_HOME moves file to Trash/files with .trashinfo.
+        let isolated_xdg = tempfile::tempdir().expect("isolated XDG_DATA_HOME");
+        let ok_out = Command::new(&exe)
+            .args([
+                "--exact",
+                "writes::fixture_isolated_trash_discard_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("XDG_DATA_HOME", isolated_xdg.path())
+            .env("GITRUST_TRASH_TEST_CASE", "trash_ok")
+            .output()
+            .expect("spawn trash_ok child");
+        assert!(
+            ok_out.status.success(),
+            "trash_ok child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&ok_out.stdout),
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+
+        // Case 2: invalid XDG_DATA_HOME (regular file instead of directory) fails closed with
+        // TrashUnavailable, preserves file untouched, then allows explicit Permanent fallback.
+        let blocked = tempfile::tempdir().expect("blocked dir");
+        let blocking_file = blocked.path().join("not-a-dir");
+        fs::write(&blocking_file, b"block").expect("blocking file");
+        let fail_out = Command::new(&exe)
+            .args([
+                "--exact",
+                "writes::fixture_isolated_trash_discard_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("XDG_DATA_HOME", &blocking_file)
+            .env("HOME", &blocking_file)
+            .env("GITRUST_TRASH_TEST_CASE", "trash_unavailable")
+            .output()
+            .expect("spawn trash_unavailable child");
+        assert!(
+            fail_out.status.success(),
+            "trash_unavailable child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&fail_out.stdout),
+            String::from_utf8_lossy(&fail_out.stderr)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Exercise marker counting, content Ours/Theirs, and modify/delete resolution.
+    fn guided_conflict_resolution_counts_markers_and_resolves_content_and_modify_delete() {
+        use gitrust_core::changes::{ConflictKind, ConflictResolution};
+        use gitrust_git::change_rows_with_conflicts;
+
+        let f = Fixture::new(&[]);
+        f.write("both.txt", "line1\nctx1\nctx2\nctx3\nctx4\nline6\n");
+        f.write("ours_keep.txt", "orig\n");
+        f.write("mod_del.txt", "base\n");
+        f.commit("base");
+
+        f.git(["switch", "-c", "topic"]);
+        f.write("both.txt", "topic1\nctx1\nctx2\nctx3\nctx4\ntopic6\n");
+        f.write("ours_keep.txt", "topic_ours\n");
+        f.git(["rm", "--", "mod_del.txt"]);
+        f.commit("topic edits");
+
+        f.git(["switch", "main"]);
+        f.write("both.txt", "main1\nctx1\nctx2\nctx3\nctx4\nmain6\n");
+        f.write("ours_keep.txt", "main_ours\n");
+        f.write("mod_del.txt", "main modified\n");
+        f.commit("main edits");
+
+        let merge = fixture_command(f.path())
+            .args(["merge", "topic"])
+            .output()
+            .expect("start conflicting merge");
+        assert!(!merge.status.success(), "expected merge conflict");
+
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+        let st = status(&e, &r, false);
+        let rows = change_rows_with_conflicts(Some(f.path()), &st).expect("rows with conflicts");
+
+        let both_row = rows
+            .iter()
+            .find(|row| row.key == key(ChangeSide::Conflict, "both.txt"))
+            .expect("both.txt conflict");
+        let both_info = both_row.conflict.expect("conflict info");
+        assert_eq!(both_info.kind, ConflictKind::Content);
+        assert_eq!(both_info.markers, Some(2));
+
+        let mod_del_row = rows
+            .iter()
+            .find(|row| row.key == key(ChangeSide::Conflict, "mod_del.txt"))
+            .expect("mod_del.txt conflict");
+        assert_eq!(
+            mod_del_row.conflict.expect("mod_del info").kind,
+            ConflictKind::ModifyDelete {
+                ours_present: true,
+                theirs_present: false,
+            }
+        );
+
+        // Resolve content conflict with Theirs.
+        write(
+            &e,
+            &r,
+            MutationAction::ResolveConflict {
+                path: "both.txt".into(),
+                strategy: ConflictResolution::Theirs,
+            },
+        )
+        .expect("resolve both.txt with theirs");
+        assert_eq!(
+            fs::read(f.path().join("both.txt")).expect("resolved both"),
+            b"topic1\nctx1\nctx2\nctx3\nctx4\ntopic6\n"
+        );
+
+        // Resolve content conflict with Ours.
+        write(
+            &e,
+            &r,
+            MutationAction::ResolveConflict {
+                path: "ours_keep.txt".into(),
+                strategy: ConflictResolution::Ours,
+            },
+        )
+        .expect("resolve ours_keep.txt with ours");
+        assert_eq!(
+            fs::read(f.path().join("ours_keep.txt")).expect("resolved ours"),
+            b"main_ours\n"
+        );
+
+        // Resolve modify/delete conflict choosing Theirs (deletion).
+        write(
+            &e,
+            &r,
+            MutationAction::ResolveConflict {
+                path: "mod_del.txt".into(),
+                strategy: ConflictResolution::Theirs,
+            },
+        )
+        .expect("resolve mod_del.txt with theirs deletion");
+        assert!(!f.path().join("mod_del.txt").exists());
+
+        let after = status(&e, &r, false);
+        assert!(
+            after
+                .entries
+                .iter()
+                .all(|entry| !matches!(entry.kind, EntryKind::Unmerged { .. })),
+            "all conflicts should now be resolved: {:?}",
+            after.entries
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_ssh_signing_config_prefills_commit_draft_and_signs_cleanly() {
+        let Some(signer) = ["/usr/bin/ssh-keygen", "/usr/local/bin/ssh-keygen"]
+            .into_iter()
+            .map(Path::new)
+            .find(|path| path.is_file())
+        else {
+            return;
+        };
+        let f = Fixture::new(&[]);
+        let keys = tempfile::tempdir().expect("test keys");
+        let key_path = keys.path().join("auto_signing_key");
+        assert!(
+            Command::new(signer)
+                .env_clear()
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(&key_path)
+                .status()
+                .expect("generate disposable ssh key")
+                .success()
+        );
+        f.git(["config", "--local", "commit.gpgsign", "true"]);
+        f.git(["config", "--local", "gpg.format", "ssh"]);
+        let key_str = key_path.to_str().expect("utf8 tempdir path");
+        f.git(["config", "--local", "user.signingkey", key_str]);
+
+        let e = engine(EngineOptions::default());
+        let r = trust(&e, f.path());
+        let TaskValue::CommitDraft(mut draft, _) = submit(
+            &e,
+            Request::Inspect(r.clone(), Inspection::CommitDraft { amend: false }),
+        )
+        .result
+        .expect("inspect commit draft with local ssh signing") else {
+            panic!("expected commit draft");
+        };
+        assert_eq!(draft.signing, CommitSigning::Ssh(key_path));
+
+        f.write("signed.txt", b"signed via prefilled draft\n");
+        write(
+            &e,
+            &r,
+            MutationAction::Stage(vec![key(ChangeSide::Untracked, "signed.txt")]),
+        )
+        .expect("stage signed.txt");
+        draft.title = "Prefilled SSH signed commit".into();
+        draft.author = author();
+        write(&e, &r, MutationAction::Commit(draft)).expect("commit with prefilled ssh draft");
+        let raw_commit = f.git(["cat-file", "commit", "HEAD"]);
+        assert!(
+            String::from_utf8_lossy(&raw_commit.stdout)
+                .contains("gpgsig -----BEGIN SSH SIGNATURE-----"),
+            "commit should carry an SSH signature"
+        );
+    }
 }
 
 #[path = "support/navigation.rs"]
 mod navigation;
 
-#[cfg(target_os = "linux")]
 #[path = "support/remotes.rs"]
 mod remotes;
+
+#[test]
+fn repository_templates_publish_initial_commit_and_guard_nested_destinations() {
+    use gitrust_core::{changes::CommitAuthor, workspaces::RepositoryTemplates};
+    use gitrust_git::CreateRepository;
+    let space = tempfile::tempdir().expect("destination parent");
+    let destination = space.path().join("sample");
+    let service = engine(EngineOptions::default());
+    let create = CreateRepository::new(destination.clone(), "main".into())
+        .expect("create")
+        .with_templates(RepositoryTemplates {
+            readme: true,
+            ignore: true,
+            attributes: true,
+            license_holder: Some("Fixture Owner".into()),
+            initial_author: Some(CommitAuthor {
+                name: "Fixture".into(),
+                email: "test@example.invalid".into(),
+            }),
+        });
+    assert!(matches!(
+        submit(&service, Request::Create(create)).result,
+        Ok(TaskValue::Provisioned(_))
+    ));
+    let git = |args: &[&str]| {
+        fixture_command(&destination)
+            .args(args)
+            .output()
+            .expect("inspect template repo")
+    };
+    assert_eq!(
+        git(&["log", "-1", "--format=%s"]).stdout,
+        b"Initial commit\n"
+    );
+    assert_eq!(git(&["show", "HEAD:README.md"]).stdout, b"# sample\n");
+    assert!(git(&["show", "HEAD:.gitignore"]).status.success());
+    assert!(git(&["show", "HEAD:.gitattributes"]).status.success());
+    assert!(
+        String::from_utf8_lossy(&git(&["show", "HEAD:LICENSE"]).stdout)
+            .contains("Copyright (c) Fixture Owner")
+    );
+    let nested = destination.join("nested");
+    let request =
+        CreateRepository::new(nested.clone(), "main".into()).expect("syntactically valid");
+    assert!(matches!(
+        submit(&service, Request::Create(request)).result,
+        Err(GitError::NestedRepository)
+    ));
+    assert!(!nested.exists());
+}
+
+#[test]
+fn persistent_identity_uses_explicit_config_files() {
+    let home = tempfile::tempdir().expect("isolated home");
+    let output = Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--ignored",
+            "--exact",
+            "fixture_persistent_git_identity",
+            "--nocapture",
+        ])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("GITRUST_IDENTITY_FIXTURE", home.path())
+        .output()
+        .expect("isolated child");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "isolated HOME set by persistent_identity_uses_explicit_config_files"]
+fn fixture_persistent_git_identity() {
+    use gitrust_core::workspaces::{GitIdentity, IdentityEdit};
+    let home =
+        PathBuf::from(std::env::var_os("GITRUST_IDENTITY_FIXTURE").expect("fixture directory"));
+    let file = home.join(".gitconfig");
+    fs::write(home.join("included"), "[user]\n\tname = Wrong Name\n").expect("include fixture");
+    fs::write(
+        &file,
+        "[include]\n\tpath = included\n[alias]\n\tcustom = !exit 10\n[user]\n\tname = Initial\n",
+    )
+    .expect("config fixture");
+    let engine = engine(EngineOptions::default());
+    let read = |repository| {
+        let TaskValue::Identity(value) = submit(&engine, Request::Identity(repository, None))
+            .result
+            .expect("identity read")
+        else {
+            panic!("identity result")
+        };
+        value
+    };
+    let save = |repository, expected, value| {
+        submit(
+            &engine,
+            Request::Identity(repository, Some(Box::new(IdentityEdit { expected, value }))),
+        )
+        .result
+    };
+    let global = read(None);
+    assert_eq!(global.name, "Initial");
+    let replacement = GitIdentity {
+        name: "New Name".into(),
+        email: "author@example.invalid".into(),
+        branch: "trunk".into(),
+    };
+    let saved = save(None, global.clone(), replacement.clone()).expect("save global identity");
+    assert!(matches!(saved, TaskValue::Identity(_)));
+    assert_eq!(read(None), replacement);
+    assert!(matches!(
+        save(None, global, GitIdentity::default()),
+        Err(GitError::StaleSnapshot)
+    ));
+    let config = fs::read_to_string(&file).expect("preserved config");
+    assert!(config.contains("path = included"));
+    assert!(config.contains("custom = !exit 10"));
+    let repo = Fixture::new(&[]);
+    let trusted = trust(&engine, repo.path());
+    let local = GitIdentity {
+        name: "Local Author".into(),
+        ..GitIdentity::default()
+    };
+    assert!(matches!(
+        save(
+            Some(trusted.clone()),
+            read(Some(trusted.clone())),
+            local.clone()
+        ),
+        Ok(TaskValue::Identity(_))
+    ));
+    assert_eq!(read(Some(trusted.clone())), local);
+    let TaskValue::CommitDraft(draft, _) =
+        inspect(&engine, &trusted, Inspection::CommitDraft { amend: false })
+    else {
+        panic!("commit identity")
+    };
+    assert_eq!(draft.author.name, "Local Author");
+    assert_eq!(draft.author.email, "author@example.invalid");
+    let destination = home.join("new-repo");
+    let request = gitrust_git::CreateRepository::new(destination.clone(), String::new())
+        .expect("valid creation");
+    assert!(matches!(
+        submit(&engine, Request::Create(request)).result,
+        Ok(TaskValue::Provisioned(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(destination.join(".git/HEAD")).expect("created branch"),
+        "ref: refs/heads/trunk\n"
+    );
+    assert!(!home.join(".gitconfig.lock").exists());
+}

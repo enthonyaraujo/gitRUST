@@ -1,4 +1,4 @@
-use std::{fmt, io, process::ExitStatus, time::Duration};
+use std::{borrow::Cow, fmt, io, process::ExitStatus, time::Duration};
 
 pub(crate) const MAX_RECORDS: usize = 250_000;
 
@@ -246,6 +246,10 @@ pub enum GitError {
     InvalidRepository,
     /// A new repository destination is already occupied.
     DestinationExists,
+    /// The requested destination would nest a Git repository.
+    NestedRepository,
+    /// A blob exceeds the unconfirmed commit or push limit.
+    LargeObject,
     /// Its metadata was not authorized for inspection or Git rejected ownership.
     RepositoryNotTrusted,
     /// Access was denied by the operating system.
@@ -260,6 +264,8 @@ pub enum GitError {
     AuthorRequired,
     /// The approved signer cannot produce the required signature.
     SigningFailed,
+    /// Moving untracked files to the OS Trash failed; no files were permanently deleted.
+    TrashUnavailable,
     /// A Git command returned a non-success status. Bytes are available for
     /// private diagnostics and the display representation omits them.
     CommandFailed(Box<ProcessOutput>),
@@ -290,7 +296,7 @@ pub enum GitError {
     /// The repository uses a feature outside the Stage 02 policy.
     UnsupportedRepositoryFeature(&'static str),
     /// The metadata violates the local-only inspection policy.
-    SecurityPolicyViolation(&'static str),
+    SecurityPolicyViolation(Cow<'static, str>),
     /// The bounded queue cannot accept another task.
     QueueFull,
     /// The executor has shut down.
@@ -307,6 +313,24 @@ impl GitError {
             Self::Io(error)
         }
     }
+
+    pub(crate) fn security(rule: impl Into<Cow<'static, str>>) -> Self {
+        Self::SecurityPolicyViolation(rule.into())
+    }
+
+    pub(crate) fn disallowed_config(key: &[u8]) -> Self {
+        let mut sanitized = String::with_capacity(key.len().min(128));
+        for &byte in key.iter().take(128) {
+            if byte.is_ascii_graphic() && byte != b'`' {
+                sanitized.push(char::from(byte));
+            } else {
+                sanitized.push('?');
+            }
+        }
+        Self::SecurityPolicyViolation(Cow::Owned(format!(
+            "non-allowlisted local configuration key `{sanitized}`"
+        )))
+    }
 }
 
 impl fmt::Display for GitError {
@@ -316,6 +340,12 @@ impl fmt::Display for GitError {
             Self::InvalidExecutable => f.write_str("invalid Git executable"),
             Self::UnsupportedGitVersion(version) => write!(f, "unsupported Git version {version}"),
             Self::InvalidRepository => f.write_str("invalid Git repository"),
+            Self::LargeObject => {
+                f.write_str("a Git blob exceeds the unconfirmed object size limit")
+            }
+            Self::NestedRepository => {
+                f.write_str("repository destination is inside another Git repository")
+            }
             Self::DestinationExists => f.write_str("repository destination already exists"),
             Self::RepositoryNotTrusted => {
                 f.write_str("Git repository ownership or trust was rejected")
@@ -326,6 +356,9 @@ impl fmt::Display for GitError {
             Self::StaleSnapshot => f.write_str("repository state changed since review"),
             Self::AuthorRequired => f.write_str("a valid author name and email are required"),
             Self::SigningFailed => f.write_str("commit signing did not succeed"),
+            Self::TrashUnavailable => {
+                f.write_str("OS Trash is unavailable for untracked file discard")
+            }
             Self::CommandFailed(output) => write!(f, "Git command failed ({})", output.status),
             Self::SpawnFailed(error) => write!(f, "process or worker could not start: {error}"),
             Self::Timeout => f.write_str("Git operation timed out"),

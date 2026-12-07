@@ -37,11 +37,17 @@ pub(crate) struct Instance {
     worker: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
     lock: File,
+    viewport: Arc<std::sync::Mutex<Option<egui::Context>>>,
 }
 
 impl Instance {
     pub(crate) fn inbox(&self) -> Inbox {
         self.inbox.clone()
+    }
+    pub(crate) fn bind_viewport(&self, ctx: &egui::Context) {
+        if let Ok(mut viewport) = self.viewport.lock() {
+            *viewport = Some(ctx.clone());
+        }
     }
 }
 
@@ -122,6 +128,7 @@ fn start_at(directory: &Path) -> io::Result<Option<Instance>> {
     let listener = UnixListener::bind(&socket)?;
     let mut instance = Instance {
         inbox: Inbox::default(),
+        viewport: Arc::default(),
         socket,
         worker: None,
         stop: Arc::new(AtomicBool::new(false)),
@@ -130,6 +137,7 @@ fn start_at(directory: &Path) -> io::Result<Option<Instance>> {
     fs::set_permissions(&instance.socket, Permissions::from_mode(0o600))?;
     let stop = instance.stop.clone();
     let inbox = instance.inbox();
+    let viewport = instance.viewport.clone();
     instance.worker = Some(
         thread::Builder::new()
             .name("gitrust-oauth-ipc".into())
@@ -140,8 +148,19 @@ fn start_at(directory: &Path) -> io::Result<Option<Instance>> {
                     }
                     match stream {
                         Ok(mut stream) => {
-                            let accepted =
-                                receive(&mut stream).is_ok_and(|callback| inbox.route(callback));
+                            let accepted = match receive(&mut stream) {
+                                Ok(Message::Callback(callback)) => inbox.route(callback),
+                                Ok(Message::Focus) => viewport.lock().is_ok_and(|context| {
+                                    context.as_ref().is_some_and(|context| {
+                                        context.send_viewport_cmd(
+                                            egui::ViewportCommand::Minimized(false),
+                                        );
+                                        context.send_viewport_cmd(egui::ViewportCommand::Focus);
+                                        true
+                                    })
+                                }),
+                                Err(_) => false,
+                            };
                             let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
                             let _ = stream.write_all(&[u8::from(accepted)]);
                         }
@@ -162,7 +181,12 @@ fn verify_peer(stream: &UnixStream) -> io::Result<()> {
     }
 }
 
-fn receive(stream: &mut UnixStream) -> io::Result<Callback> {
+enum Message {
+    Callback(Callback),
+    Focus,
+}
+
+fn receive(stream: &mut UnixStream) -> io::Result<Message> {
     verify_peer(stream)?;
     let deadline = Instant::now() + IO_TIMEOUT;
     let mut bytes = Vec::new();
@@ -183,7 +207,12 @@ fn receive(stream: &mut UnixStream) -> io::Result<Callback> {
         bytes.extend_from_slice(&chunk[..count]);
     }
     let uri = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
-    Callback::parse(uri).map_err(|_| invalid())
+    if uri == "Focus" {
+        return Ok(Message::Focus);
+    }
+    Callback::parse(uri)
+        .map(Message::Callback)
+        .map_err(|_| invalid())
 }
 
 pub(crate) fn forward(uri: &str) -> bool {
@@ -191,6 +220,19 @@ pub(crate) fn forward(uri: &str) -> bool {
         && runtime()
             .and_then(|directory| send(&directory, uri))
             .unwrap_or(false)
+}
+
+pub(crate) fn focus_existing() -> bool {
+    let Ok(directory) = runtime() else {
+        return false;
+    };
+    for _ in 0..8 {
+        if send(&directory, "Focus").unwrap_or(false) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    false
 }
 
 fn send(directory: &Path, uri: &str) -> io::Result<bool> {
@@ -271,6 +313,31 @@ fn register_handler() -> io::Result<()> {
 mod tests {
     use super::*;
     use gitrust_providers::github::Cancellation;
+
+    #[test]
+    fn socket_focus_request_targets_the_primary_viewport() {
+        let directory = tempfile::tempdir().expect("runtime directory");
+        let instance = start_at(directory.path())
+            .expect("socket")
+            .expect("primary");
+        let ctx = egui::Context::default();
+        instance.bind_viewport(&ctx);
+        assert!(start_at(directory.path()).expect("second launch").is_none());
+        assert!(send(directory.path(), "Focus").expect("focus message"));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::Focus))
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::Minimized(false)))
+        );
+    }
 
     #[test]
     fn socket_forwards_to_original_and_refuses_a_second_instance() {

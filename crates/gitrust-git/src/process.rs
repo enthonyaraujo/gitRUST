@@ -14,7 +14,7 @@ use std::{
 use gitrust_core::workspaces::{TransferPhase, TransferProgress};
 use process_wrap::std::{ChildWrapper, CommandWrap};
 
-use crate::{GitError, OutputStream, ProcessOutput};
+use crate::{GitError, OutputStream, ProcessOutput, engine::git_path};
 
 const POLL: Duration = Duration::from_millis(8);
 
@@ -43,14 +43,24 @@ impl Control<'_> {
     }
 }
 
+#[cfg(not(windows))]
 pub(crate) const NULL_PATH: &str = "/dev/null";
+#[cfg(windows)]
+pub(crate) const NULL_PATH: &str = "NUL";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SigningEnv {
+    None,
+    OpenPgp,
+    Ssh,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Policy<'a> {
     Local,
-    Author(&'a [(&'static str, OsString)], bool),
-    Index(&'a Path, &'a [(&'static str, OsString)]),
-    OpenPgp(&'a Path, &'a [(&'static str, OsString)]),
+    PreviewObjects(&'a Path, &'a str),
+    Author(&'a [(&'static str, OsString)], SigningEnv),
+    Index(&'a Path, &'a [(&'static str, OsString)], SigningEnv),
     Network(
         &'a crate::transport::Network,
         Option<&'a mpsc::SyncSender<TransferProgress>>,
@@ -89,30 +99,40 @@ fn command(
         )
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", ":")
+        .env("GIT_SEQUENCE_EDITOR", ":")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("LC_ALL", "C");
-    if let Policy::Index(index, identity) | Policy::OpenPgp(index, identity) = policy {
-        cmd.env("GIT_INDEX_FILE", index);
-        for (key, value) in identity {
-            cmd.env(key, value);
+    let signing_env = match policy {
+        Policy::Index(index, identity, signing) => {
+            cmd.env("GIT_INDEX_FILE", git_path(index));
+            for (key, value) in identity {
+                cmd.env(key, value);
+            }
+            signing
         }
-    }
-
-    if let Policy::Author(identity, _) = policy {
-        for (key, value) in identity {
-            cmd.env(key, value);
+        Policy::Author(identity, signing) => {
+            for (key, value) in identity {
+                cmd.env(key, value);
+            }
+            signing
         }
-    }
-    if matches!(policy, Policy::OpenPgp(..) | Policy::Author(_, true))
-        && let Some(keyring) =
-            std::env::var_os("GNUPGHOME").filter(|dir| Path::new(dir).is_absolute())
-    {
-        cmd.env("GNUPGHOME", keyring);
-    }
+        Policy::PreviewObjects(objects, alternate) => {
+            cmd.env("GIT_OBJECT_DIRECTORY", git_path(objects));
+            cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate);
+            SigningEnv::None
+        }
+        Policy::Local | Policy::Network(..) => SigningEnv::None,
+    };
+    apply_signing_env(&mut cmd, signing_env);
 
     if let Policy::Network(network, _) = policy {
         for (key, value) in &network.env {
             cmd.env(key, value);
+        }
+        network.set_local_secrets(&mut cmd);
+        if let Some(header) = &network.http_auth {
+            cmd.env("GITRUST_HTTP_AUTH", header.as_str());
         }
     }
     #[cfg(windows)]
@@ -122,6 +142,45 @@ fn command(
         }
     }
     cmd
+}
+
+fn apply_signing_env(cmd: &mut Command, signing: SigningEnv) {
+    let (path_vars, session_vars): (&[&str], &[&str]) = match signing {
+        SigningEnv::None => return,
+        SigningEnv::OpenPgp => (
+            &["HOME", "GNUPGHOME", "XDG_RUNTIME_DIR", "GPG_TTY"],
+            &[
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "USER",
+            ],
+        ),
+        SigningEnv::Ssh => (
+            &["HOME", "SSH_AUTH_SOCK", "XDG_RUNTIME_DIR"],
+            &["DISPLAY", "WAYLAND_DISPLAY", "USER"],
+        ),
+    };
+    for &key in path_vars {
+        if let Some(value) = std::env::var_os(key).filter(|val| {
+            !val.is_empty() && !val.as_encoded_bytes().contains(&0) && Path::new(val).is_absolute()
+        }) {
+            cmd.env(key, value);
+        }
+    }
+    for &key in session_vars {
+        if let Some(value) = std::env::var_os(key)
+            .filter(|val| !val.is_empty() && !val.as_encoded_bytes().contains(&0))
+        {
+            cmd.env(key, value);
+        }
+    }
+    #[cfg(windows)]
+    for key in ["USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+        if let Some(value) = std::env::var_os(key).filter(|val| Path::new(val).is_absolute()) {
+            cmd.env(key, value);
+        }
+    }
 }
 
 fn collect(stream: impl Read, limit: usize, which: OutputStream) -> Result<Vec<u8>, GitError> {
@@ -269,7 +328,24 @@ pub(crate) fn run_with_policy(
 ) -> Result<ProcessOutput, GitError> {
     control.check()?;
     let start = Instant::now();
-    let mut wrapped = CommandWrap::from(command(executable, cwd, args, input, policy));
+    let command = command(executable, cwd, args, input, policy);
+    #[cfg(windows)]
+    let (command, _signing_scratch) = {
+        let mut command = command;
+        let signing_scratch = if matches!(
+            policy,
+            Policy::Author(_, SigningEnv::Ssh) | Policy::Index(_, _, SigningEnv::Ssh)
+        ) {
+            // Git for Windows falls back to /tmp even when that directory is absent.
+            let scratch = tempfile::tempdir().map_err(GitError::io)?;
+            command.env("TMPDIR", git_path(scratch.path()));
+            Some(scratch)
+        } else {
+            None
+        };
+        (command, signing_scratch)
+    };
+    let mut wrapped = CommandWrap::from(command);
     #[cfg(unix)]
     wrapped.wrap(process_wrap::std::ProcessGroup::leader());
     #[cfg(windows)]
@@ -348,6 +424,87 @@ mod tests {
     #![allow(clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn progress_parser_uses_only_bounded_percentages_and_known_phases() {
+        for (line, phase, percent) in [
+            (
+                b"remote: Counting objects:   0% (0/3)".as_slice(),
+                TransferPhase::Counting,
+                0,
+            ),
+            (
+                b"Compressing objects: 10% (1/10)",
+                TransferPhase::Compressing,
+                10,
+            ),
+            (
+                b"Writing objects: 99% (99/100)",
+                TransferPhase::Receiving,
+                99,
+            ),
+            (
+                b"Receiving objects: 100% (3/3)",
+                TransferPhase::Receiving,
+                100,
+            ),
+            (
+                b"Resolving deltas: 100% (2/2)",
+                TransferPhase::Resolving,
+                100,
+            ),
+        ] {
+            assert_eq!(
+                progress_line(line),
+                Some(TransferProgress { phase, percent })
+            );
+        }
+        for line in [
+            b"Receiving objects: 101%".as_slice(),
+            b"Receiving objects: -1%",
+            b"Receiving objects: \xff%",
+            b"Receiving objects: 40 of 100",
+            b"unsupported diagnostic: 100%",
+            b"remote: Counting objects",
+        ] {
+            assert_eq!(progress_line(line), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn stderr_progress_deduplicates_events_and_remains_bounded_with_a_full_observer() {
+        let input = b"remote: Counting objects: 1%\rremote: Counting objects: 1%\rReceiving objects: 100%\n";
+        let (send, receive) = mpsc::sync_channel(2);
+        assert_eq!(
+            collect_progress(input.as_slice(), input.len(), &send).expect("bounded stderr"),
+            input
+        );
+        assert_eq!(
+            receive.try_iter().collect::<Vec<_>>(),
+            [
+                TransferProgress {
+                    phase: TransferPhase::Counting,
+                    percent: 1
+                },
+                TransferProgress {
+                    phase: TransferPhase::Receiving,
+                    percent: 100
+                },
+            ]
+        );
+
+        let (send, receive) = mpsc::sync_channel(1);
+        assert!(matches!(
+            collect_progress(input.as_slice(), input.len() - 1, &send),
+            Err(GitError::OutputLimitExceeded(OutputStream::Stderr))
+        ));
+        assert_eq!(
+            collect_progress(input.as_slice(), input.len(), &send)
+                .expect("full observer cannot block stderr"),
+            input
+        );
+        assert_eq!(receive.try_iter().count(), 1);
+    }
 
     const BIG: &[u8] = &[b'x'; 256 * 1024];
 
@@ -525,5 +682,97 @@ mod tests {
             assert!(dir.path().join("started").exists(), "cancelled after spawn");
             assert!(start.elapsed() < Duration::from_secs(5));
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "invoked with controlled signing env by signing_env_forwards_only_allowlisted_vars"]
+    fn fixture_signing_env() {
+        let cwd = Path::new("/");
+        let exe = Path::new("/bin/true");
+        let env_map = |policy| -> std::collections::HashMap<OsString, Option<OsString>> {
+            command(exe, cwd, &[], &[], policy)
+                .get_envs()
+                .map(|(k, v)| (k.to_os_string(), v.map(std::ffi::OsStr::to_os_string)))
+                .collect()
+        };
+
+        let none = env_map(Policy::Author(&[], SigningEnv::None));
+        for forbidden in [
+            "HOME",
+            "GNUPGHOME",
+            "SSH_AUTH_SOCK",
+            "WAYLAND_DISPLAY",
+            "GIT_EXTERNAL_DIFF",
+            "GIT_SSH_COMMAND",
+        ] {
+            assert!(
+                !none.contains_key(std::ffi::OsStr::new(forbidden)),
+                "SigningEnv::None must not inherit {forbidden}"
+            );
+        }
+
+        let openpgp = env_map(Policy::Author(&[], SigningEnv::OpenPgp));
+        assert_eq!(
+            openpgp.get(std::ffi::OsStr::new("HOME")),
+            Some(&Some(OsString::from("/tmp/gitrust-test-home")))
+        );
+        assert_eq!(
+            openpgp.get(std::ffi::OsStr::new("GNUPGHOME")),
+            Some(&Some(OsString::from("/tmp/gitrust-test-gnupg")))
+        );
+        assert_eq!(
+            openpgp.get(std::ffi::OsStr::new("WAYLAND_DISPLAY")),
+            Some(&Some(OsString::from("wayland-9")))
+        );
+        for forbidden in [
+            "SSH_AUTH_SOCK",
+            "GIT_EXTERNAL_DIFF",
+            "GIT_SSH_COMMAND",
+            "GPG_TTY",
+        ] {
+            assert!(
+                !openpgp.contains_key(std::ffi::OsStr::new(forbidden)),
+                "SigningEnv::OpenPgp must not inherit {forbidden}"
+            );
+        }
+
+        let ssh = env_map(Policy::Author(&[], SigningEnv::Ssh));
+        assert_eq!(
+            ssh.get(std::ffi::OsStr::new("HOME")),
+            Some(&Some(OsString::from("/tmp/gitrust-test-home")))
+        );
+        assert_eq!(
+            ssh.get(std::ffi::OsStr::new("SSH_AUTH_SOCK")),
+            Some(&Some(OsString::from("/tmp/gitrust-test-ssh.sock")))
+        );
+        assert_eq!(
+            ssh.get(std::ffi::OsStr::new("WAYLAND_DISPLAY")),
+            Some(&Some(OsString::from("wayland-9")))
+        );
+        for forbidden in ["GNUPGHOME", "GIT_EXTERNAL_DIFF", "GIT_SSH_COMMAND"] {
+            assert!(
+                !ssh.contains_key(std::ffi::OsStr::new(forbidden)),
+                "SigningEnv::Ssh must not inherit {forbidden}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signing_env_forwards_only_allowlisted_vars_for_active_signer() {
+        let status = Command::new(std::env::current_exe().expect("test binary"))
+            .env_clear()
+            .env("HOME", "/tmp/gitrust-test-home")
+            .env("GNUPGHOME", "/tmp/gitrust-test-gnupg")
+            .env("GPG_TTY", "relative/not-allowed")
+            .env("SSH_AUTH_SOCK", "/tmp/gitrust-test-ssh.sock")
+            .env("WAYLAND_DISPLAY", "wayland-9")
+            .env("GIT_EXTERNAL_DIFF", "/tmp/evil-diff")
+            .env("GIT_SSH_COMMAND", "/tmp/evil-ssh")
+            .args(fixture_args("process::tests::fixture_signing_env"))
+            .status()
+            .expect("run signing env fixture");
+        assert!(status.success(), "signing env isolation fixture failed");
     }
 }

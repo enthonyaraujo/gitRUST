@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-alpha.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.97.1"
 license = "MIT"
@@ -19,11 +19,11 @@ publish = false
 
 [workspace.dependencies]
 # Internal workspace crates
-gitrust-core = { version = "0.1.0-alpha.0", path = "crates/gitrust-core" }
-gitrust-git = { version = "0.1.0-alpha.0", path = "crates/gitrust-git" }
-gitrust-ui = { version = "0.1.0-alpha.0", path = "crates/gitrust-ui" }
-gitrust-storage = { version = "0.1.0-alpha.0", path = "crates/gitrust-storage" }
-gitrust-providers = { version = "0.1.0-alpha.0", path = "crates/gitrust-providers" }
+gitrust-core = { version = "1.0.0", path = "crates/gitrust-core" }
+gitrust-git = { version = "1.0.0", path = "crates/gitrust-git" }
+gitrust-ui = { version = "1.0.0", path = "crates/gitrust-ui" }
+gitrust-storage = { version = "1.0.0", path = "crates/gitrust-storage" }
+gitrust-providers = { version = "1.0.0", path = "crates/gitrust-providers" }
 
 # Native GUI framework (explicitly excluding web_screen_reader and web targets)
 egui = { version = "0.37.0", default-features = false, features = [
@@ -57,3 +57,14 @@ dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
 unwrap_used = "warn"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+
+[profile.release-debug]
+inherits = "release"
+strip = "none"
+debug = "line-tables-only"

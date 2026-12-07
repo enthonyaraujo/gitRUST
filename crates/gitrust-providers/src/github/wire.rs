@@ -131,6 +131,7 @@ pub(super) struct CheckRun {
     status: String,
     conclusion: Option<String>,
     html_url: Option<String>,
+    details_url: Option<String>,
 }
 
 impl CheckRun {
@@ -139,7 +140,10 @@ impl CheckRun {
             name: self.name,
             state: self.status,
             conclusion: self.conclusion,
-            details: self.html_url.filter(|url| super::browser_url_allowed(url)),
+            details: self
+                .details_url
+                .filter(|url| check_url_allowed(url))
+                .or_else(|| self.html_url.filter(|url| check_url_allowed(url))),
         }
     }
 }
@@ -163,9 +167,7 @@ impl Status {
             name: self.context,
             state: self.state,
             conclusion,
-            details: self
-                .target_url
-                .filter(|url| super::browser_url_allowed(url)),
+            details: self.target_url.filter(|url| check_url_allowed(url)),
         }
     }
 }
@@ -173,4 +175,8 @@ impl Status {
 #[derive(Deserialize)]
 pub(super) struct WorkflowRuns {
     pub(super) workflow_runs: Vec<CheckRun>,
+}
+
+fn check_url_allowed(url: &str) -> bool {
+    super::browser_url_allowed(url) || super::external_check_url_allowed(url)
 }

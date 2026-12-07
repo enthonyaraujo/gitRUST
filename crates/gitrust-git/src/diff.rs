@@ -76,8 +76,17 @@ impl RepositoryDiff {
     ///
     /// # Errors
     /// Rejects malformed metadata, unsupported combined diffs and truncated hunks.
-    pub fn parse(mut bytes: &[u8]) -> Result<Self, GitError> {
-        if bytes.is_empty() {
+    pub fn parse(bytes: &[u8]) -> Result<Self, GitError> {
+        Self::parse_with_whitespace_filter(bytes, false)
+    }
+
+    pub(crate) fn parse_with_whitespace_filter(
+        mut bytes: &[u8],
+        ignore_whitespace: bool,
+    ) -> Result<Self, GitError> {
+        // Git can still emit the raw/patch separator when whitespace filtering
+        // suppresses every change.
+        if bytes.is_empty() || bytes == b"\0" {
             return Ok(Self { files: Vec::new() });
         }
         let mut files = Vec::new();
@@ -100,6 +109,16 @@ impl RepositoryDiff {
                 return Err(malformed());
             }
             files.push(file);
+        }
+        // Older Git versions retain raw modification records even when -w
+        // suppresses the entire patch. A normal diff still requires a patch.
+        if ignore_whitespace
+            && bytes.is_empty()
+            && files
+                .iter()
+                .all(|file| file.change == FileChange::Modified && file.modes[0] == file.modes[1])
+        {
+            return Ok(Self { files: Vec::new() });
         }
         let patch = bytes.strip_suffix(b"\n").ok_or_else(malformed)?;
         let mut lines = patch.split(|&byte| byte == b'\n').peekable();
@@ -169,6 +188,57 @@ impl RepositoryDiff {
 
 fn malformed() -> GitError {
     GitError::MalformedOutput("two-way diff")
+}
+
+pub(crate) fn apply_exact_patch(patch: &[u8], input: &[u8]) -> Result<Vec<u8>, GitError> {
+    let mut patch_lines = patch
+        .strip_suffix(b"\n")
+        .ok_or_else(malformed)?
+        .split(|&byte| byte == b'\n')
+        .peekable();
+    for _ in 0..3 {
+        patch_lines.next().ok_or_else(malformed)?;
+    }
+    let mut source = input.split_inclusive(|&byte| byte == b'\n');
+    let mut output = Vec::with_capacity(input.len());
+    let mut position = 0;
+    let mut budget = 500_000;
+    while let Some(header) = patch_lines.next() {
+        let hunk = parse_hunk(header, &mut patch_lines, &mut budget)?;
+        let start = hunk.old.0 - u32::from(hunk.old.1 != 0);
+        if start < position {
+            return Err(malformed());
+        }
+        for _ in position..start {
+            output.extend_from_slice(source.next().ok_or(GitError::StaleSnapshot)?);
+        }
+        position = start.checked_add(hunk.old.1).ok_or_else(malformed)?;
+        for line in hunk.lines {
+            if line.kind != DiffLineKind::Added {
+                let original = source.next().ok_or(GitError::StaleSnapshot)?;
+                let expected = if line.has_newline {
+                    original
+                        .strip_suffix(b"\n")
+                        .ok_or(GitError::StaleSnapshot)?
+                } else {
+                    original
+                };
+                if expected != line.content {
+                    return Err(GitError::StaleSnapshot);
+                }
+            }
+            if line.kind != DiffLineKind::Removed {
+                output.extend_from_slice(&line.content);
+                if line.has_newline {
+                    output.push(b'\n');
+                }
+            }
+        }
+    }
+    for line in source {
+        output.extend_from_slice(line);
+    }
+    Ok(output)
 }
 
 fn parse_file(header: &[u8], bytes: &mut &[u8]) -> Result<DiffFile, GitError> {
@@ -284,4 +354,27 @@ fn parse_hunk<'a>(
         new_count += u32::from(on_new);
     }
     Ok(hunk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_whitespace_diff_accepts_metadata_without_a_patch() {
+        let raw = concat!(
+            ":100644 100644 ",
+            "193a380dde623815cdca19a97de7ffff5059995d ",
+            "0000000000000000000000000000000000000000 M\0main.rs\0\0"
+        )
+        .as_bytes();
+        assert!(matches!(
+            RepositoryDiff::parse_with_whitespace_filter(raw, true),
+            Ok(RepositoryDiff { files }) if files.is_empty()
+        ));
+        assert!(matches!(
+            RepositoryDiff::parse(raw),
+            Err(GitError::MalformedOutput("two-way diff"))
+        ));
+    }
 }

@@ -6,8 +6,8 @@ use egui::{Button, Id, ScrollArea, TextEdit, Ui};
 use gitrust_core::{
     changes::{CommitAuthor, CommitDraft, CommitSigning},
     navigation::{
-        BranchBase, Details, HistoryRow, Merge, NavigationCommand as Command, NavigationIntent,
-        NavigationNotice, NavigationView, Reference,
+        BranchBase, BranchMergePreview, Details, HistoryRow, Merge, NavigationCommand as Command,
+        NavigationIntent, NavigationNotice, NavigationView, Reference, SequencerKind, Tag,
     },
     workspaces::Checkout,
 };
@@ -42,12 +42,25 @@ enum Form {
     Create(BranchBase),
     Rename(Reference),
     Delete(Reference),
+    ForceDelete(Reference),
+    CheckoutDetached(String),
+    StashAndSwitch(Reference),
+    CreateTag(String),
+    DeleteTag(Tag),
     Merge(Reference),
     Squash(Reference),
     Rebase(Reference),
     Stash,
+    DropStash {
+        index: usize,
+        id: String,
+        subject: String,
+    },
     Finish(String),
-    Abort,
+    Abort {
+        confirmed_discard: bool,
+    },
+    AbortSequencer(SequencerKind),
     Choose(MenuCommand),
 }
 
@@ -59,14 +72,81 @@ enum Signing {
     Ssh,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum BranchRow {
+    Heading(usize),
+    Entry(usize),
+}
+
+#[derive(Debug, Default)]
+struct BranchRows {
+    refs: Arc<[Reference]>,
+    default: Option<Arc<[u8]>>,
+    query: String,
+    rows: Arc<[BranchRow]>,
+}
+
+impl BranchRows {
+    fn get(&mut self, view: &NavigationView, query: &str) -> Arc<[BranchRow]> {
+        if !Arc::ptr_eq(&self.refs, &view.refs)
+            || self.default != view.default_branch
+            || self.query != query
+        {
+            self.refs.clone_from(&view.refs);
+            self.default.clone_from(&view.default_branch);
+            query.clone_into(&mut self.query);
+            let needle = query.trim().to_lowercase();
+            let mut groups = [Vec::new(), Vec::new(), Vec::new()];
+            for (index, item) in self.refs.iter().enumerate() {
+                if !needle.is_empty() && !item.label.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                let group = if item.remote {
+                    2
+                } else {
+                    usize::from(self.default.as_ref() != Some(&item.name))
+                };
+                groups[group].push(BranchRow::Entry(index));
+            }
+            self.rows = groups
+                .into_iter()
+                .enumerate()
+                .filter(|(_, rows)| !rows.is_empty())
+                .flat_map(|(group, rows)| std::iter::once(BranchRow::Heading(group)).chain(rows))
+                .collect();
+        }
+        self.rows.clone()
+    }
+}
+
+#[derive(Debug)]
+struct BranchChoices {
+    refs: Arc<[Reference]>,
+    query: String,
+    command: MenuCommand,
+    rows: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct DiffStats {
+    source: Arc<Details>,
+    totals: Option<(u64, u64)>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct NavigationUi {
     pub tab: Tab,
     pane: Pane,
     branch_query: String,
+    branch_rows: BranchRows,
     branch_context: Option<(egui::Id, egui::Pos2)>,
+    switch_attempt: Option<(u64, u64, Reference)>,
+    pub(super) remote_delete: Option<Reference>,
     choose_query: String,
+    choices: Option<BranchChoices>,
     compare_waiting: bool,
+    compare_file: Option<PathBuf>,
+    preview_requested: Option<u64>,
     stash_waiting: bool,
     search: history::Search,
     show_details: bool,
@@ -77,18 +157,28 @@ pub(super) struct NavigationUi {
     signing: Signing,
     key: String,
     query: String,
+    search_field: history::SearchField,
     rows: Option<Arc<Vec<HistoryRow>>>,
-    visible: Vec<usize>,
     graph_width: f32,
     selected: Option<String>,
+    list_focus: Option<(Id, String)>,
     diff: DiffView,
-    mode: DiffMode,
+    pub(super) mode: DiffMode,
     anchor: Option<(u64, String, bool)>,
     previewed: Option<Arc<Details>>,
+    diff_stats: Option<DiffStats>,
 }
 
 impl NavigationUi {
+    #[cfg(test)]
+    pub(super) fn open_stash_list_for_test(&mut self) {
+        self.stash_waiting = true;
+    }
+
     pub(super) fn focus_search(&mut self) {
+        if self.pane == Pane::Diff && self.diff.open_search() {
+            return;
+        }
         self.pane = Pane::Revisions;
         self.search = history::Search::Focus;
     }
@@ -207,77 +297,80 @@ impl NavigationUi {
         l: Language,
         p: Palette,
     ) -> Option<NavigationIntent> {
-        let query = self.branch_query.trim().to_lowercase();
+        let rows = self.branch_rows.get(view, &self.branch_query);
+        if rows.is_empty() {
+            ui.label(l.local("No matching branches", "Nenhuma branch encontrada"));
+            return None;
+        }
+        let headings = [
+            l.local("Default branch", "Branch padrão"),
+            l.local("Local branches", "Branches locais"),
+            l.local("Remote-tracking references", "Referências remotas locais"),
+        ];
         let mut switch = None;
         ScrollArea::vertical()
             .max_height((ui.ctx().content_rect().height() * 0.42).clamp(56.0, 340.0))
-            .show(ui, |ui| {
-                let mut any = false;
-                for (group, label) in [
-                    ((false, true), l.local("Default branch", "Branch padrão")),
-                    ((false, false), l.local("Local branches", "Branches locais")),
-                    (
-                        (true, false),
-                        l.local("Remote-tracking references", "Referências remotas locais"),
-                    ),
-                ] {
-                    let entries = view.refs.iter().filter(|item| {
-                        let is_default =
-                            !item.remote && view.default_branch.as_ref() == Some(&item.name);
-                        (item.remote, is_default) == group
-                            && (query.is_empty() || item.label.to_lowercase().contains(&query))
-                    });
-                    for (index, entry) in entries.enumerate() {
-                        any = true;
-                        if index == 0 {
-                            ui.strong(label);
-                        }
-                        let response =
-                            c::branch_choice(ui, &entry.label, entry.current, entry.current, p);
-                        if let Some(upstream) = &entry.upstream {
-                            let tracking = entry.divergence.map_or_else(
-                                || upstream.clone(),
-                                |(ahead, behind)| format!("{upstream} · ↑ {ahead} ↓ {behind}"),
+            .show_rows(ui, 28.0, rows.len(), |ui, visible| {
+                for index in visible {
+                    let entry = match rows[index] {
+                        BranchRow::Heading(group) => {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), 28.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.strong(headings[group]);
+                                },
                             );
-                            response.clone().on_hover_text(tracking);
-                        }
-                        if response.secondary_clicked() {
-                            self.branch_context = response
-                                .interact_pointer_pos()
-                                .map(|pos| (response.id, pos));
-                        }
-                        let mut context_open =
-                            self.branch_context.is_some_and(|(id, _)| id == response.id);
-                        let menu = egui::Popup::menu(&response)
-                            .anchor(
-                                self.branch_context
-                                    .map_or(response.rect.center(), |(_, pos)| pos),
-                            )
-                            .open_bool(&mut context_open)
-                            .show(|ui| {
-                                self.branch_context_actions(ui, view, entry, enabled, l);
-                            });
-                        if !context_open
-                            && self.branch_context.is_some_and(|(id, _)| id == response.id)
-                        {
-                            self.branch_context = None;
-                        }
-                        if menu.is_some() {
                             continue;
                         }
-                        if response.clicked() && enabled {
-                            if entry.remote {
-                                self.open(view, Form::Create(BranchBase::Ref(entry.clone())));
-                                ui.close();
-                            } else if !entry.current && !entry.occupied {
-                                switch = Some(intent(view, Command::Switch(entry.clone())));
-                                ui.close();
-                            }
+                        BranchRow::Entry(index) => &view.refs[index],
+                    };
+                    let response = ui
+                        .push_id(entry.name.as_ref(), |ui| {
+                            c::branch_choice(ui, &entry.label, entry.current, entry.current, p)
+                        })
+                        .inner;
+                    if let Some(upstream) = &entry.upstream {
+                        let tracking = entry.divergence.map_or_else(
+                            || upstream.clone(),
+                            |(ahead, behind)| format!("{upstream} · ↑ {ahead} ↓ {behind}"),
+                        );
+                        response.clone().on_hover_text(tracking);
+                    }
+                    if response.secondary_clicked() {
+                        self.branch_context = response
+                            .interact_pointer_pos()
+                            .map(|pos| (response.id, pos));
+                    }
+                    let mut context_open =
+                        self.branch_context.is_some_and(|(id, _)| id == response.id);
+                    let menu = egui::Popup::menu(&response)
+                        .anchor(
+                            self.branch_context
+                                .map_or(response.rect.center(), |(_, pos)| pos),
+                        )
+                        .open_bool(&mut context_open)
+                        .show(|ui| {
+                            self.branch_context_actions(ui, view, entry, enabled, l);
+                        });
+                    if !context_open && self.branch_context.is_some_and(|(id, _)| id == response.id)
+                    {
+                        self.branch_context = None;
+                    }
+                    if menu.is_some() {
+                        continue;
+                    }
+                    if response.clicked() && enabled {
+                        if entry.remote {
+                            self.open(view, Form::Create(BranchBase::Ref(entry.clone())));
+                            ui.close();
+                        } else if !entry.current && !entry.occupied {
+                            self.switch_attempt =
+                                Some((view.identity, view.version, entry.clone()));
+                            switch = Some(intent(view, Command::Switch(entry.clone())));
+                            ui.close();
                         }
                     }
-                }
-                if !any {
-                    ui.label(l.local("No matching branches", "Nenhuma branch encontrada"));
                 }
             });
         switch
@@ -320,6 +413,7 @@ impl NavigationUi {
             self.open(view, Form::Delete(entry.clone()));
             ui.close();
         }
+        self.advanced_branch_actions(ui, view, entry, enabled, l);
         if ui
             .add_enabled(
                 enabled,
@@ -332,67 +426,164 @@ impl NavigationUi {
         }
     }
 
-    pub(super) fn status(&mut self, ui: &mut Ui, view: &NavigationView, l: Language, p: Palette) {
-        if let Merge::Active {
-            source,
-            unresolved,
-            can_abort,
-        } = &view.merge
-        {
-            ui.horizontal_wrapped(|ui| {
-                if *unresolved == 0 {
-                    ui.colored_label(
-                        p.success,
-                        l.local("Merge ready to finish", "Merge pronto para conclusão"),
-                    );
-                } else {
-                    ui.colored_label(
-                        p.warning,
-                        format!(
-                            "{} · {unresolved}",
-                            l.local(
-                                "Merge in progress, conflicts pending",
-                                "Merge em andamento, conflitos pendentes"
-                            )
-                        ),
-                    );
-                }
-                if ui
+    fn advanced_branch_actions(
+        &mut self,
+        ui: &mut Ui,
+        view: &NavigationView,
+        branch: &Reference,
+        enabled: bool,
+        l: Language,
+    ) {
+        if branch.remote {
+            if ui
+                .add_enabled(
+                    enabled && view.refs.iter().any(|reference| reference.current),
+                    Button::new(l.local("Preview and merge…", "Revisar e fazer merge…")),
+                )
+                .clicked()
+            {
+                self.open(view, Form::Merge(branch.clone()));
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    enabled,
+                    Button::new(l.local("Delete remote branch…", "Excluir branch remota…")),
+                )
+                .clicked()
+            {
+                self.remote_delete = Some(branch.clone());
+                ui.close();
+            }
+        } else if !branch.current && !branch.occupied {
+            if ui
+                .add_enabled(
+                    enabled,
+                    Button::new(l.local("Force delete…", "Forçar exclusão…")),
+                )
+                .clicked()
+            {
+                self.open(view, Form::ForceDelete(branch.clone()));
+                ui.close();
+            }
+            if view.worktree_dirty
+                && ui
                     .add_enabled(
-                        !view.busy && *unresolved == 0,
-                        Button::new(l.local("Finish merge", "Concluir merge")),
+                        enabled,
+                        Button::new(l.local("Stash & Switch…", "Guardar e trocar…")),
                     )
                     .clicked()
-                {
-                    self.open(view, Form::Finish(source.clone()));
-                }
-                if ui
-                    .add_enabled(
-                        !view.busy && *can_abort,
-                        Button::new(l.local("Abort merge", "Abortar merge")),
-                    )
-                    .clicked()
-                {
-                    self.open(view, Form::Abort);
-                }
-            });
+            {
+                self.open(view, Form::StashAndSwitch(branch.clone()));
+                ui.close();
+            }
+        }
+    }
+
+    pub(super) fn status(
+        &mut self,
+        ui: &mut Ui,
+        view: &NavigationView,
+        l: Language,
+        p: Palette,
+    ) -> Option<NavigationIntent> {
+        let mut dispatched = None;
+        match &view.merge {
+            Merge::Active {
+                source,
+                unresolved,
+                can_abort,
+            } => {
+                ui.horizontal_wrapped(|ui| {
+                    if *unresolved == 0 {
+                        ui.colored_label(
+                            p.success,
+                            l.local("Merge ready to finish", "Merge pronto para conclusão"),
+                        );
+                    } else {
+                        ui.colored_label(
+                            p.warning,
+                            format!(
+                                "{} · {unresolved}",
+                                l.local(
+                                    "Merge in progress, conflicts pending",
+                                    "Merge em andamento, conflitos pendentes"
+                                )
+                            ),
+                        );
+                    }
+                    if ui
+                        .add_enabled(
+                            !view.busy && *unresolved == 0,
+                            Button::new(l.local("Finish merge", "Concluir merge")),
+                        )
+                        .clicked()
+                    {
+                        self.open(view, Form::Finish(source.clone()));
+                        self.input = l.text(Text::MergeBranches).into();
+                    }
+                    if ui
+                        .add_enabled(
+                            !view.busy,
+                            Button::new(l.local("Abort merge", "Abortar merge")),
+                        )
+                        .clicked()
+                    {
+                        self.open(
+                            view,
+                            Form::Abort {
+                                confirmed_discard: !*can_abort,
+                            },
+                        );
+                    }
+                });
+            }
+            Merge::Sequencer { kind, unresolved } => {
+                dispatched = self.sequencer_status(ui, view, *kind, *unresolved, l, p);
+            }
+            Merge::None | Merge::Incompatible => {}
         }
         if let Some(notice) = view.notice.filter(|notice| actionable_notice(*notice)) {
             ui.label(notice_text(notice, l));
         }
+        dispatched
     }
 
     fn open(&mut self, view: &NavigationView, form: Form) {
         self.input = match &form {
-            Form::Finish(_) => "Merge branches".into(),
             Form::Rename(branch) => branch.label.clone(),
             _ => String::new(),
         };
         self.body.clear();
+        self.preview_requested = None;
         self.author.clone_from(&view.author);
         self.signing = Signing::None;
         self.key.clear();
         self.form = Some((view.version, form));
+    }
+
+    fn offer_stash_after_blocked_switch(&mut self, view: &NavigationView) {
+        if self
+            .switch_attempt
+            .as_ref()
+            .is_some_and(|(identity, version, _)| {
+                *identity != view.identity || *version != view.version
+            })
+            && let Some((identity, _, branch)) = self.switch_attempt.take()
+            && view.identity == identity
+            && view.notice == Some(NavigationNotice::SwitchBlocked)
+            && view.worktree_dirty
+            && view.merge == Merge::None
+            && self.form.is_none()
+            && view.refs.iter().any(|now| {
+                now.name == branch.name
+                    && now.commit == branch.commit
+                    && !now.occupied
+                    && !now.current
+            })
+        {
+            self.open(view, Form::StashAndSwitch(branch));
+        }
     }
 
     pub(super) fn dialog(
@@ -403,12 +594,12 @@ impl NavigationUi {
         l: Language,
         p: Palette,
     ) -> Option<NavigationIntent> {
+        self.offer_stash_after_blocked_switch(view);
         if self.stash_waiting && self.form.is_none() {
             return self.stash_dialog(ui, view, l, p);
         }
         if self.compare_waiting && self.form.is_none() {
-            self.comparison_dialog(ui, view, l, p);
-            return None;
+            return self.comparison_dialog(ui, view, l, p);
         }
         let (version, form) = self.form.take()?;
         if version != view.version {
@@ -417,66 +608,189 @@ impl NavigationUi {
         if let Form::Choose(command) = form {
             return self.choose_dialog(ui, view, l, p, command);
         }
-        let heading = match &form {
-            Form::Create(_) => l.local("Create branch", "Criar branch"),
-            Form::Rename(_) => l.local("Rename branch", "Renomear branch"),
-            Form::Delete(_) => l.local("Delete integrated branch", "Excluir branch integrada"),
-            Form::Merge(_) => l.local("Review merge", "Revisar merge"),
-            Form::Squash(_) => l.local("Confirm squash merge", "Confirmar merge com squash"),
-            Form::Rebase(_) => l.local("Confirm rebase", "Confirmar rebase"),
-            Form::Stash => l.local("Stash working changes", "Guardar alterações locais"),
-            Form::Finish(_) => l.local("Create merge commit", "Criar commit de merge"),
-            Form::Abort => l.local("Confirm merge abort", "Confirmar aborto do merge"),
-            Form::Choose(_) => unreachable!(),
+        let reviewed = if let Form::Merge(branch) = &form
+            && branch.remote
+        {
+            if self.preview_requested != Some(version) {
+                let request = intent(view, Command::PreviewMerge(branch.clone()));
+                self.preview_requested = Some(version);
+                self.form = Some((version, form));
+                return Some(request);
+            }
+            matching_merge_preview(view, branch)
+        } else {
+            None
         };
-        let dialog = c::modal(ui, "navigation-operation", p, heading, |ui| {
+        let remote_merge = matches!(&form, Form::Merge(branch) if branch.remote);
+        let heading = form_heading(&form, l);
+        let mut content = |ui: &mut Ui| {
             ScrollArea::vertical()
                 .max_height((ui.ctx().content_rect().height() - 124.0).max(76.0))
                 .show(ui, |ui| {
+                    if remote_merge {
+                        merge_preview_content(ui, view, reviewed, l, p);
+                    }
                     self.form_content(ui, &form, checkout, l, p);
                 });
-            ui.horizontal_wrapped(|ui| {
-                let confirm = ui
-                    .add_enabled_ui(!view.busy, |ui| c::primary(ui, heading, p))
-                    .inner
-                    .clicked();
-                let cancel = ui.button(l.text(Text::Cancel)).clicked();
-                (confirm, cancel)
+            (!matches!(form, Form::CreateTag(_)) || !self.input.trim().is_empty())
+                && (!remote_merge || reviewed.is_some())
+        };
+        let dialog = if matches!(
+            form,
+            Form::DropStash { .. }
+                | Form::Delete(_)
+                | Form::ForceDelete(_)
+                | Form::DeleteTag(_)
+                | Form::Abort { .. }
+                | Form::AbortSequencer(_)
+        ) {
+            c::destructive_dialog(
+                ui,
+                "navigation-operation",
+                p,
+                heading,
+                (l.text(Text::Cancel), heading),
+                !view.busy,
+                |ui| {
+                    content(ui);
+                },
+            )
+        } else {
+            c::modal(ui, "navigation-operation", p, heading, |ui| {
+                let ready = content(ui);
+                ui.horizontal_wrapped(|ui| {
+                    let confirm = ui
+                        .add_enabled_ui(!view.busy && ready, |ui| c::primary(ui, heading, p))
+                        .inner
+                        .clicked();
+                    let cancel = ui.button(l.text(Text::Cancel)).clicked();
+                    (confirm, cancel)
+                })
+                .inner
             })
-            .inner
-        });
+        };
         if dialog.inner.0 {
-            let command = match form {
-                Form::Create(base) => Command::Create(self.input.trim().to_owned(), base),
-                Form::Rename(branch) => Command::Rename(branch, self.input.trim().to_owned()),
-                Form::Delete(branch) => Command::Delete(branch),
-                Form::Merge(branch) => Command::Merge(branch, self.author.clone()),
-                Form::Squash(branch) => Command::Squash(branch, self.author.clone()),
-                Form::Rebase(branch) => Command::Rebase(branch),
-                Form::Stash => Command::Stash,
-                Form::Finish(source) => Command::Finish(
-                    source,
-                    CommitDraft {
-                        title: self.input.clone(),
-                        description: self.body.clone(),
-                        author: self.author.clone(),
-                        signing: match self.signing {
-                            Signing::None => CommitSigning::None,
-                            Signing::Gpg => CommitSigning::OpenPgp(self.key.trim().to_owned()),
-                            Signing::Ssh => CommitSigning::Ssh(PathBuf::from(self.key.trim())),
-                        },
-                        amend: false,
-                    },
-                ),
-                Form::Abort => Command::Abort,
-                Form::Choose(_) => unreachable!(),
-            };
-            return Some(intent(view, command));
+            return Some(intent(view, self.form_command(form, reviewed)));
         }
         if !dialog.inner.1 && !dialog.should_close() {
             self.form = Some((version, form));
         }
         None
+    }
+
+    fn sequencer_status(
+        &mut self,
+        ui: &mut Ui,
+        view: &NavigationView,
+        kind: SequencerKind,
+        unresolved: usize,
+        l: Language,
+        p: Palette,
+    ) -> Option<NavigationIntent> {
+        let mut dispatched = None;
+        let op = sequencer_name(kind, l);
+        ui.horizontal_wrapped(|ui| {
+            if unresolved == 0 {
+                ui.colored_label(
+                    p.success,
+                    format!(
+                        "{op}: {}",
+                        l.local("ready to continue", "pronto para continuar")
+                    ),
+                );
+            } else {
+                ui.colored_label(
+                    p.warning,
+                    format!(
+                        "{op} {} · {unresolved}",
+                        l.local(
+                            "in progress, conflicts pending",
+                            "em andamento, conflitos pendentes"
+                        )
+                    ),
+                );
+            }
+            if ui
+                .add_enabled(
+                    !view.busy && unresolved == 0,
+                    Button::new(l.local("Continue", "Continuar")),
+                )
+                .clicked()
+            {
+                dispatched = Some(intent(view, Command::ContinueSequencer(kind)));
+            }
+            if ui
+                .add_enabled(!view.busy, Button::new(l.local("Skip", "Pular")))
+                .clicked()
+            {
+                dispatched = Some(intent(view, Command::SkipSequencer(kind)));
+            }
+            if ui
+                .add_enabled(!view.busy, Button::new(l.local("Abort…", "Abortar…")))
+                .clicked()
+            {
+                self.open(view, Form::AbortSequencer(kind));
+            }
+        });
+        dispatched
+    }
+
+    fn form_command(&self, form: Form, reviewed: Option<&BranchMergePreview>) -> Command {
+        match form {
+            Form::Create(base) => Command::Create(self.input.trim().to_owned(), base),
+            Form::Rename(branch) => Command::Rename(branch, self.input.trim().to_owned()),
+            Form::Delete(branch) => Command::Delete(branch),
+            Form::ForceDelete(branch) => Command::ForceDelete(branch),
+            Form::CheckoutDetached(id) => Command::CheckoutDetached(id),
+            Form::StashAndSwitch(branch) => Command::StashAndSwitch(branch),
+            Form::Merge(branch) => {
+                if let Some(preview) = reviewed {
+                    Command::MergeReviewed(preview.head.clone(), branch, self.author.clone())
+                } else {
+                    Command::Merge(branch, self.author.clone())
+                }
+            }
+            Form::Squash(branch) => Command::Squash(branch, self.author.clone()),
+            Form::Rebase(branch) => Command::Rebase(branch),
+            Form::Stash => {
+                let message = self.input.trim();
+                Command::Stash((!message.is_empty()).then(|| message.to_owned()))
+            }
+            Form::DropStash { index, id, .. } => Command::StashDrop {
+                index,
+                expected_id: id,
+            },
+            Form::Finish(source) => Command::Finish(
+                source,
+                CommitDraft {
+                    title: self.input.clone(),
+                    description: self.body.clone(),
+                    author: self.author.clone(),
+                    signing: match self.signing {
+                        Signing::None => CommitSigning::None,
+                        Signing::Gpg => CommitSigning::OpenPgp(self.key.trim().to_owned()),
+                        Signing::Ssh => CommitSigning::Ssh(PathBuf::from(self.key.trim())),
+                    },
+                    ..CommitDraft::default()
+                },
+            ),
+            Form::Abort { confirmed_discard } => {
+                if confirmed_discard {
+                    Command::AbortConfirmed
+                } else {
+                    Command::Abort
+                }
+            }
+            Form::CreateTag(commit) => Command::CreateTag {
+                name: self.input.trim().to_owned(),
+                commit,
+                annotation: (!self.body.trim().is_empty()).then(|| self.body.clone()),
+                author: self.author.clone(),
+            },
+            Form::DeleteTag(tag) => Command::DeleteTag(tag),
+            Form::AbortSequencer(kind) => Command::AbortSequencer(kind),
+            Form::Choose(_) => unreachable!(),
+        }
     }
 
     fn stash_dialog(
@@ -492,27 +806,18 @@ impl NavigationUi {
             p,
             l.local("Stashed changes", "Alterações guardadas"),
             |ui| {
-                let mut selected = None;
+                let mut outcome = StashDialogAction::None;
                 if let Some(entries) = &view.stashes {
                     if entries.is_empty() {
                         ui.label(l.local("No stashed changes", "Nenhuma alteração guardada"));
                     } else {
                         ScrollArea::vertical()
                             .max_height((ui.ctx().content_rect().height() - 140.0).max(44.0))
-                            .show_rows(ui, 28.0, entries.len(), |ui, rows| {
-                                for index in rows {
-                                    let entry = &entries[index];
-                                    if ui
-                                        .add(
-                                            Button::new(format!(
-                                                "stash@{{{index}}} · {}",
-                                                entry.subject
-                                            ))
-                                            .truncate(),
-                                        )
-                                        .clicked()
+                            .show(ui, |ui| {
+                                for (index, entry) in entries.iter().enumerate() {
+                                    if let Some(action) = stash_row(ui, index, entry, view.busy, l)
                                     {
-                                        selected = Some(entry.id.clone());
+                                        outcome = action;
                                     }
                                 }
                             });
@@ -529,61 +834,94 @@ impl NavigationUi {
                         |notice| notice_text(notice, l),
                     ));
                 }
-                (ui.button(l.text(Text::Close)).clicked(), selected)
+                (ui.button(l.text(Text::Close)).clicked(), outcome)
             },
         );
-        self.stash_waiting = !dialog.inner.0 && dialog.inner.1.is_none() && !dialog.should_close();
-        let selected = dialog.inner.1?;
-        self.tab = Tab::History;
-        self.pane = Pane::Details;
-        self.anchor = view
-            .root
-            .as_ref()
-            .map(|root| (view.identity, root.clone(), view.all_refs));
-        self.selected = Some(selected.clone());
-        Some(intent(view, Command::Details(selected, None)))
+        let should_close = dialog.should_close();
+        let (closed, outcome) = dialog.inner;
+        match outcome {
+            StashDialogAction::Drop { index, id, subject } => {
+                self.stash_waiting = false;
+                self.open(view, Form::DropStash { index, id, subject });
+                return None;
+            }
+            StashDialogAction::Command(command) => {
+                self.stash_waiting = false;
+                return Some(intent(view, command));
+            }
+            StashDialogAction::Inspect(selected) => {
+                self.stash_waiting = false;
+                self.tab = Tab::History;
+                self.pane = Pane::Details;
+                self.anchor = view
+                    .root
+                    .as_ref()
+                    .map(|root| (view.identity, root.clone(), view.all_refs));
+                self.selected = Some(selected.clone());
+                return Some(intent(view, Command::Details(selected, None)));
+            }
+            StashDialogAction::None => {}
+        }
+        self.stash_waiting = !closed && !should_close;
+        None
     }
 
-    fn comparison_dialog(&mut self, ui: &Ui, view: &NavigationView, l: Language, p: Palette) {
+    fn comparison_dialog(
+        &mut self,
+        ui: &Ui,
+        view: &NavigationView,
+        l: Language,
+        p: Palette,
+    ) -> Option<NavigationIntent> {
         let dialog = c::modal(
             ui,
             "branch-comparison",
             p,
             l.local("Branch comparison", "Comparação de branches"),
             |ui| {
+                let close = ui.button(l.text(Text::Close)).clicked();
+                let mut file = None;
                 if let Some(result) = &view.comparison {
                     ui.strong(&result.branch.label);
-                    ui.label(format!(
-                        "HEAD {} ↔ {}",
-                        &result.head[..result.head.len().min(12)],
-                        &result.branch.commit[..result.branch.commit.len().min(12)]
-                    ));
-                    ui.label(format!(
-                        "{} {}",
-                        l.local("Only on current branch:", "Apenas na branch atual:"),
-                        result.ahead
-                    ));
-                    ui.label(format!(
-                        "{} {}",
-                        l.local("Only on selected branch:", "Apenas na branch selecionada:"),
-                        result.behind
-                    ));
-                } else if view.busy {
-                    c::loading(
-                        ui,
-                        l.local("Comparing local branches…", "Comparando branches locais…"),
-                        None,
-                    );
+                    if let Some(selected) = &self.compare_file {
+                        if ui
+                            .button(l.local("Back to comparison", "Voltar à comparação"))
+                            .clicked()
+                        {
+                            self.compare_file = None;
+                        } else if let Some(patch) = result
+                            .patch
+                            .as_ref()
+                            .filter(|patch| &patch.key.path == selected)
+                        {
+                            self.diff.show_commit(
+                                ui,
+                                Id::unique(("branch-tip-patch", selected)),
+                                patch,
+                                &mut self.mode,
+                                l,
+                                p,
+                            );
+                        } else {
+                            comparison_feedback(ui, view, l);
+                        }
+                    } else {
+                        file = comparison_summary(ui, result, l);
+                    }
                 } else {
-                    ui.label(view.notice.map_or(
-                        l.local("Comparison no longer available", "Comparação indisponível"),
-                        |notice| notice_text(notice, l),
-                    ));
+                    comparison_feedback(ui, view, l);
                 }
-                ui.button(l.text(Text::Close)).clicked()
+                (close, file)
             },
         );
-        self.compare_waiting = !dialog.inner && !dialog.should_close();
+        self.compare_waiting = !dialog.inner.0 && !dialog.should_close();
+        if self.compare_waiting
+            && let Some(path) = dialog.inner.1
+        {
+            self.compare_file = Some(path.clone());
+            return Some(intent(view, Command::ComparePatch(path)));
+        }
+        None
     }
 
     fn choose_dialog(
@@ -602,13 +940,39 @@ impl NavigationUi {
                 p,
                 &mut self.choose_query,
             );
-            let query = self.choose_query.to_lowercase();
+            if self.choices.as_ref().is_none_or(|cache| {
+                !Arc::ptr_eq(&cache.refs, &view.refs)
+                    || cache.command != command
+                    || cache.query != self.choose_query
+            }) {
+                let needle = self.choose_query.to_lowercase();
+                let rows = view
+                    .refs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, branch)| {
+                        eligible_branch(branch, command)
+                            && (needle.is_empty() || branch.label.to_lowercase().contains(&needle))
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                self.choices = Some(BranchChoices {
+                    refs: view.refs.clone(),
+                    query: self.choose_query.clone(),
+                    command,
+                    rows,
+                });
+            }
+            let rows = &self.choices.as_ref()?.rows;
             ScrollArea::vertical()
+                .id_salt("branch-choices")
                 .max_height((ui.ctx().content_rect().height() - 150.0).clamp(54.0, 310.0))
-                .show(ui, |ui| {
-                    candidates(view, command)
-                        .filter(|reference| reference.label.to_lowercase().contains(&query))
-                        .find(|reference| ui.button(&reference.label).clicked())
+                .show_rows(ui, 24.0, rows.len(), |ui, visible| {
+                    visible
+                        .map(|index| &view.refs[rows[index]])
+                        .find(|reference| {
+                            ui.add(Button::new(&reference.label).truncate()).clicked()
+                        })
                         .cloned()
                 })
                 .inner
@@ -617,6 +981,7 @@ impl NavigationUi {
             match command {
                 MenuCommand::Compare => {
                     self.compare_waiting = true;
+                    self.compare_file = None;
                     return Some(intent(view, Command::Compare(branch)));
                 }
                 MenuCommand::Delete => self.open(view, Form::Delete(branch)),
@@ -630,6 +995,19 @@ impl NavigationUi {
         None
     }
 
+    fn tag_fields(&mut self, ui: &mut Ui, l: Language) {
+        let name = ui.label(l.local("Tag name", "Nome da tag"));
+        ui.text_edit_singleline(&mut self.input)
+            .labelled_by(name.id);
+        let annotation = ui.label(l.local("Annotation (optional)", "Anotação (opcional)"));
+        ui.text_edit_multiline(&mut self.body)
+            .labelled_by(annotation.id);
+        if !self.body.trim().is_empty() {
+            author(ui, &mut self.author, l);
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // Keep the navigation form variants together.
     fn form_content(
         &mut self,
         ui: &mut Ui,
@@ -651,6 +1029,27 @@ impl NavigationUi {
                     branch.label
                 ));
             }
+            Form::ForceDelete(branch) => {
+                ui.strong(&branch.label);
+                ui.colored_label(
+                    p.warning,
+                    l.local(
+                        "Delete this local branch even if it has unmerged commits?",
+                        "Excluir esta branch local mesmo se houver commits fora da branch atual?",
+                    ),
+                );
+            }
+            Form::CheckoutDetached(id) => {
+                ui.monospace(id);
+                ui.label(l.local("Check out this commit in detached HEAD. Create a branch to keep any new commits.", "Abra este commit em HEAD destacado. Crie uma branch para guardar novos commits."));
+            }
+            Form::StashAndSwitch(branch) => {
+                ui.strong(&branch.label);
+                ui.label(l.local(
+                    "Save tracked and untracked changes in a stash and switch to this branch. The stash stays available if checkout fails.",
+                    "Guarde alterações rastreadas e não rastreadas em um stash e troque de branch. O stash fica disponível se a troca falhar.",
+                ));
+            }
             Form::Merge(branch) => {
                 let target = match checkout {
                     Checkout::Branch(name) | Checkout::Unborn(name) | Checkout::Detached(name) => {
@@ -661,37 +1060,43 @@ impl NavigationUi {
                 ui.label(l.local("Git requires a clean index and worktree. A three-way merge pauses for a commit.", "O Git exige o index e a árvore de trabalho limpos. O merge de três vias pausa para o commit."));
                 author(ui, &mut self.author, l);
             }
-            Form::Finish(_) => {
-                field(ui, l.local("Title", "Título"), &mut self.input);
-                let label = ui.label(l.local("Description", "Descrição"));
-                ui.add(
-                    TextEdit::multiline(&mut self.body)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(2),
-                )
-                .labelled_by(label.id);
-                author(ui, &mut self.author, l);
-                c::tabs(
-                    ui,
-                    &mut self.signing,
-                    &[
-                        (Signing::None, l.local("Unsigned", "Sem assinatura")),
-                        (Signing::Gpg, "GPG"),
-                        (Signing::Ssh, "SSH"),
-                    ],
-                    p,
-                );
-                if self.signing != Signing::None {
-                    let key = if self.signing == Signing::Gpg {
-                        l.local("Key fingerprint", "Impressão digital da chave")
-                    } else {
-                        l.local("Absolute key path", "Caminho absoluto da chave")
-                    };
-                    field(ui, key, &mut self.key);
+            Form::CreateTag(_) => self.tag_fields(ui, l),
+            Form::DeleteTag(tag) => {
+                ui.strong(&tag.label);
+                ui.label(l.local(
+                    "Delete this tag from the local repository?",
+                    "Excluir esta tag do repositório local?",
+                ));
+            }
+            Form::Finish(_) => self.finish_merge_fields(ui, l, p),
+            Form::Abort { confirmed_discard } => {
+                if *confirmed_discard {
+                    ui.colored_label(
+                        p.warning,
+                        l.local(
+                            "This merge was started outside this session or edited since it began. Aborting will discard conflict edits and restore the pre-merge state.",
+                            "Este merge foi iniciado fora desta sessão ou editado desde o início. Abortar descartará as edições de conflito e restaurará o estado anterior ao merge.",
+                        ),
+                    );
+                } else {
+                    ui.label(l.local(
+                        "Restore the pre-merge state. Aborting discards pending merge changes.",
+                        "Restaurar o estado anterior ao merge. Abortar descarta as alterações pendentes do merge.",
+                    ));
                 }
             }
-            Form::Abort => {
-                ui.label(l.local("Restore the pre-merge state. Aborting is blocked if the merge content has changed.", "Restaurar o estado anterior ao merge. O aborto é bloqueado se o conteúdo do merge tiver mudado."));
+            Form::AbortSequencer(kind) => {
+                let op = sequencer_name(*kind, l);
+                ui.colored_label(
+                    p.warning,
+                    format!(
+                        "{op}: {}",
+                        l.local(
+                            "Aborting discards pending conflict edits and restores the branch to its previous commit.",
+                            "Abortar descarta edições de conflito pendentes e restaura a branch para o commit anterior."
+                        )
+                    ),
+                );
             }
             Form::Squash(branch) => {
                 ui.strong(&branch.label);
@@ -712,21 +1117,300 @@ impl NavigationUi {
                     "Save staged, unstaged and untracked changes in a local stash. The saved changes are removed from the working tree. Ignored files stay in place.",
                     "Guarde em um stash local as alterações no index, fora do index e os arquivos não rastreados. As alterações guardadas saem da árvore de trabalho. Arquivos ignorados ficam no lugar.",
                 ));
+                field(
+                    ui,
+                    l.local("Message (optional)", "Mensagem (opcional)"),
+                    &mut self.input,
+                );
+            }
+            Form::DropStash { index, subject, .. } => {
+                ui.strong(format!("stash@{{{index}}} · {subject}"));
+                ui.label(l.local(
+                    "Permanently delete this stash entry? This action cannot be undone from the stash list.",
+                    "Excluir permanentemente esta entrada de stash? Esta ação não pode ser desfeita pela lista de stash.",
+                ));
             }
             Form::Choose(_) => unreachable!(),
         }
     }
+
+    fn finish_merge_fields(&mut self, ui: &mut Ui, l: Language, p: Palette) {
+        field(ui, l.local("Title", "Título"), &mut self.input);
+        let label = ui.label(l.local("Description", "Descrição"));
+        ui.add(
+            TextEdit::multiline(&mut self.body)
+                .desired_width(f32::INFINITY)
+                .desired_rows(2),
+        )
+        .labelled_by(label.id);
+        author(ui, &mut self.author, l);
+        c::tabs(
+            ui,
+            &mut self.signing,
+            &[
+                (Signing::None, l.local("Unsigned", "Sem assinatura")),
+                (Signing::Gpg, "GPG"),
+                (Signing::Ssh, "SSH"),
+            ],
+            p,
+        );
+        if self.signing != Signing::None {
+            let key = if self.signing == Signing::Gpg {
+                l.local("Key fingerprint", "Impressão digital da chave")
+            } else {
+                l.local("Absolute key path", "Caminho absoluto da chave")
+            };
+            field(ui, key, &mut self.key);
+        }
+    }
+}
+
+fn form_heading(form: &Form, l: Language) -> &'static str {
+    match form {
+        Form::Create(_) => l.local("Create branch", "Criar branch"),
+        Form::Rename(_) => l.local("Rename branch", "Renomear branch"),
+        Form::Delete(_) => l.local("Delete integrated branch", "Excluir branch integrada"),
+        Form::ForceDelete(_) => l.local("Force delete branch", "Forçar exclusão da branch"),
+        Form::CheckoutDetached(_) => l.local("Check out detached HEAD", "Abrir HEAD destacado"),
+        Form::StashAndSwitch(_) => l.local("Stash & Switch", "Guardar e trocar"),
+        Form::Merge(branch) if branch.remote => {
+            l.local("Merge reviewed branch", "Fazer merge da branch revisada")
+        }
+        Form::Merge(_) => l.local("Review merge", "Revisar merge"),
+        Form::Squash(_) => l.local("Confirm squash merge", "Confirmar merge com squash"),
+        Form::Rebase(_) => l.local("Confirm rebase", "Confirmar rebase"),
+        Form::Stash => l.local("Stash working changes", "Guardar alterações locais"),
+        Form::DropStash { .. } => {
+            l.local("Drop stash permanently", "Descartar stash permanentemente")
+        }
+        Form::Finish(_) => l.local("Create merge commit", "Criar commit de merge"),
+        Form::Abort { .. } => l.local("Confirm merge abort", "Confirmar aborto do merge"),
+        Form::CreateTag(_) => l.local("Create tag", "Criar tag"),
+        Form::DeleteTag(_) => l.local("Delete local tag", "Excluir tag local"),
+        Form::AbortSequencer(SequencerKind::CherryPick) => l.local(
+            "Confirm cherry-pick abort",
+            "Confirmar aborto do cherry-pick",
+        ),
+        Form::AbortSequencer(SequencerKind::Revert) => {
+            l.local("Confirm revert abort", "Confirmar aborto do revert")
+        }
+        Form::Choose(_) => unreachable!(),
+    }
+}
+
+enum StashDialogAction {
+    None,
+    Inspect(String),
+    Command(Command),
+    Drop {
+        index: usize,
+        id: String,
+        subject: String,
+    },
+}
+
+fn stash_row(
+    ui: &mut Ui,
+    index: usize,
+    entry: &gitrust_core::navigation::StashEntry,
+    busy: bool,
+    l: Language,
+) -> Option<StashDialogAction> {
+    let mut action = None;
+    ui.vertical(|ui| {
+        if ui
+            .add(Button::new(format!("stash@{{{index}}} · {}", entry.subject)).truncate())
+            .clicked()
+        {
+            action = Some(StashDialogAction::Inspect(entry.id.clone()));
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                if ui.small_button(l.local("Apply", "Aplicar")).clicked() {
+                    action = Some(StashDialogAction::Command(Command::StashApply {
+                        index,
+                        expected_id: entry.id.clone(),
+                    }));
+                }
+                if ui
+                    .small_button(l.local("Pop", "Aplicar e remover"))
+                    .clicked()
+                {
+                    action = Some(StashDialogAction::Command(Command::StashPop {
+                        index,
+                        expected_id: entry.id.clone(),
+                    }));
+                }
+                if ui.small_button(l.local("Drop…", "Descartar…")).clicked() {
+                    action = Some(StashDialogAction::Drop {
+                        index,
+                        id: entry.id.clone(),
+                        subject: entry.subject.clone(),
+                    });
+                }
+            });
+        });
+    });
+    ui.separator();
+    action
+}
+
+fn comparison_feedback(ui: &mut Ui, view: &NavigationView, l: Language) {
+    if view.busy {
+        c::loading(
+            ui,
+            l.local("Comparing branch tips…", "Comparando pontas das branches…"),
+            None,
+        );
+    } else {
+        ui.label(view.notice.map_or(
+            l.local("Comparison no longer available", "Comparação indisponível"),
+            |notice| notice_text(notice, l),
+        ));
+    }
+}
+
+fn comparison_summary(
+    ui: &mut Ui,
+    result: &gitrust_core::navigation::BranchComparison,
+    l: Language,
+) -> Option<PathBuf> {
+    ScrollArea::vertical()
+        .max_height((ui.ctx().content_rect().height() - 162.0).max(80.0))
+        .show(ui, |ui| {
+            ui.monospace(format!(
+                "HEAD {} ↔ {}",
+                &result.head[..result.head.len().min(12)],
+                &result.branch.commit[..result.branch.commit.len().min(12)]
+            ));
+            for (label, count, commits) in [
+                (
+                    l.local("Ahead", "À frente"),
+                    result.ahead,
+                    &result.ahead_commits,
+                ),
+                (
+                    l.local("Behind", "Atrás"),
+                    result.behind,
+                    &result.behind_commits,
+                ),
+            ] {
+                ui.collapsing(format!("{label} · {count}"), |ui| {
+                    for commit in commits {
+                        ui.label(format!(
+                            "{} · {}",
+                            &commit.id[..commit.id.len().min(12)],
+                            commit.subject
+                        ));
+                    }
+                    if count > commits.len() as u64 {
+                        ui.label(l.local(
+                            "Showing the first 100 commits",
+                            "Exibindo os primeiros 100 commits",
+                        ));
+                    }
+                });
+            }
+            ui.heading(l.local("Diff between tips", "Diff entre as pontas"));
+            if result.files.is_empty() {
+                ui.label(l.local(
+                    "The two tips contain the same files.",
+                    "As duas pontas têm os mesmos arquivos.",
+                ));
+            }
+            let row_height = ui.spacing().interact_size.y;
+            let mut selected = None;
+            ScrollArea::vertical()
+                .id_salt("branch-tip-files")
+                .max_height(160.0)
+                .show_rows(ui, row_height, result.files.len(), |ui, range| {
+                    for file in &result.files[range] {
+                        if ui
+                            .add(Button::new(file.path.to_string_lossy()).truncate())
+                            .clicked()
+                        {
+                            selected = Some(file.path.clone());
+                        }
+                    }
+                });
+            selected
+        })
+        .inner
+}
+
+fn matching_merge_preview<'a>(
+    view: &'a NavigationView,
+    branch: &Reference,
+) -> Option<&'a BranchMergePreview> {
+    view.merge_preview.as_ref().filter(|preview| {
+        preview.branch.name == branch.name
+            && preview.branch.commit == branch.commit
+            && view.head.as_deref() == Some(preview.head.as_str())
+    })
+}
+
+fn merge_preview_content(
+    ui: &mut Ui,
+    view: &NavigationView,
+    preview: Option<&BranchMergePreview>,
+    l: Language,
+    p: Palette,
+) {
+    if let Some(preview) = preview {
+        if preview.clean {
+            ui.strong(l.local(
+                "Merge preview found no conflicts.",
+                "A prévia do merge não encontrou conflitos.",
+            ));
+        } else {
+            ui.colored_label(
+                p.warning,
+                l.local(
+                    "Merge preview found conflicts",
+                    "A prévia do merge encontrou conflitos",
+                ),
+            );
+            for path in preview.conflicts.iter().take(12) {
+                ui.label(path.to_string_lossy());
+            }
+            if preview.conflicts.len() > 12 {
+                ui.label(format!(
+                    "{} {}",
+                    preview.conflicts.len(),
+                    l.local("conflicted paths in total", "arquivos em conflito no total")
+                ));
+            }
+        }
+    } else if view.busy {
+        c::loading(
+            ui,
+            l.local(
+                "Checking merge conflicts…",
+                "Verificando conflitos do merge…",
+            ),
+            None,
+        );
+    } else {
+        ui.label(view.notice.map_or(
+            l.local("Merge preview unavailable", "Prévia de merge indisponível"),
+            |notice| notice_text(notice, l),
+        ));
+    }
 }
 
 fn candidates(view: &NavigationView, command: MenuCommand) -> impl Iterator<Item = &Reference> {
-    view.refs.iter().filter(move |branch| {
-        !branch.current
-            && match command {
-                MenuCommand::Compare => true,
-                MenuCommand::Delete => !branch.remote && !branch.occupied,
-                _ => !branch.remote,
-            }
-    })
+    view.refs
+        .iter()
+        .filter(move |branch| eligible_branch(branch, command))
+}
+
+fn eligible_branch(branch: &Reference, command: MenuCommand) -> bool {
+    !branch.current
+        && match command {
+            MenuCommand::Compare | MenuCommand::Merge => true,
+            MenuCommand::Delete => !branch.remote && !branch.occupied,
+            _ => !branch.remote,
+        }
 }
 
 fn intent(view: &NavigationView, command: Command) -> NavigationIntent {
@@ -754,6 +1438,7 @@ fn author(ui: &mut Ui, value: &mut CommitAuthor, l: Language) {
 fn notice_text(notice: NavigationNotice, l: Language) -> &'static str {
     use NavigationNotice as N;
     match notice {
+        N::TagsUpdated => l.local("Local tags updated.", "Tags locais atualizadas."),
         N::BranchUpdated => l.local("Branch updated.", "Branch atualizada."),
         N::Integrated => l.local("Branch already integrated.", "Branch já integrada."),
         N::FastForward => l.local("Fast-forward completed.", "Fast-forward concluído."),
@@ -769,12 +1454,40 @@ fn notice_text(notice: NavigationNotice, l: Language) -> &'static str {
             "Working changes saved in a local stash",
             "Alterações guardadas em um stash local",
         ),
+        N::StashedAndSwitched => l.local("Changes stashed and branch switched.", "Alterações guardadas e branch trocada."),
+        N::StashedSwitchBlocked => l.local("Changes were stashed. Check the current branch before retrying checkout.", "As alterações foram guardadas. Confira a branch atual antes de tentar a troca de novo."),
+        N::StashApplied => l.local(
+            "Stash applied to the working tree.",
+            "Stash aplicado na árvore de trabalho.",
+        ),
+        N::StashPopped => l.local(
+            "Stash applied and removed from the list.",
+            "Stash aplicado e removido da lista.",
+        ),
+        N::StashDropped => l.local("Stash dropped.", "Stash descartado."),
+        N::StashConflicts => l.local(
+            "Resolve stash conflicts in Changes. The stash entry was preserved.",
+            "Resolva os conflitos do stash em Alterações. A entrada de stash foi mantida.",
+        ),
         N::MergePending => l.local(
             "Merge applied. Review the state before finishing.",
             "Merge aplicado. Revise o estado antes de concluir.",
         ),
         N::MergeCommitted => l.local("Merge commit created.", "Commit de merge criado."),
         N::MergeAborted => l.local("Merge aborted.", "Merge abortado."),
+        N::SequencerCompleted(SequencerKind::CherryPick) => {
+            l.local("Commit cherry-picked.", "Commit aplicado via cherry-pick.")
+        }
+        N::SequencerCompleted(SequencerKind::Revert) => {
+            l.local("Revert commit created.", "Commit de reversão criado.")
+        }
+        N::SequencerPending => l.local(
+            "Operation paused. Resolve conflicts in Changes or skip the commit.",
+            "Operação pausada. Resolva os conflitos em Alterações ou pule o commit.",
+        ),
+        N::SequencerContinued => l.local("Operation continued.", "Operação continuada."),
+        N::SequencerSkipped => l.local("Commit skipped.", "Commit pulado."),
+        N::SequencerAborted => l.local("Operation aborted.", "Operação abortada."),
         N::Stale => l.local(
             "Repository changed. Refresh and review the current state.",
             "O repositório mudou. Atualize e revise o estado atual.",
@@ -793,8 +1506,8 @@ fn notice_text(notice: NavigationNotice, l: Language) -> &'static str {
             "O Git recusou a troca de branch para proteger dados locais.",
         ),
         N::Dirty => l.local(
-            "Merge requires a clean index and worktree.",
-            "O merge exige o index e a árvore de trabalho limpos.",
+            "Git could not proceed without disturbing local files.",
+            "O Git não pôde continuar sem interferir nos arquivos locais.",
         ),
         N::AuthorRequired => l.local(
             "Enter a valid author name and email.",
@@ -819,19 +1532,36 @@ fn notice_text(notice: NavigationNotice, l: Language) -> &'static str {
     }
 }
 
+fn sequencer_name(kind: SequencerKind, l: Language) -> &'static str {
+    match kind {
+        SequencerKind::CherryPick => l.local("Cherry-pick", "Cherry-pick"),
+        SequencerKind::Revert => l.local("Revert", "Revert"),
+    }
+}
+
 pub(super) fn has_status(view: &NavigationView) -> bool {
-    matches!(view.merge, Merge::Active { .. }) || view.notice.is_some_and(actionable_notice)
+    matches!(view.merge, Merge::Active { .. } | Merge::Sequencer { .. })
+        || view.notice.is_some_and(actionable_notice)
 }
 
 fn actionable_notice(notice: NavigationNotice) -> bool {
     !matches!(
         notice,
         NavigationNotice::BranchUpdated
+            | NavigationNotice::TagsUpdated
             | NavigationNotice::Integrated
             | NavigationNotice::FastForward
             | NavigationNotice::SquashStaged
             | NavigationNotice::Stashed
+            | NavigationNotice::StashedAndSwitched
+            | NavigationNotice::StashApplied
+            | NavigationNotice::StashPopped
+            | NavigationNotice::StashDropped
             | NavigationNotice::MergeCommitted
             | NavigationNotice::MergeAborted
+            | NavigationNotice::SequencerCompleted(_)
+            | NavigationNotice::SequencerContinued
+            | NavigationNotice::SequencerSkipped
+            | NavigationNotice::SequencerAborted
     )
 }

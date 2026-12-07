@@ -3,7 +3,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use gitrust_core::changes::ChangeKey;
+use gitrust_core::changes::{ChangeKey, DiffOptions};
 
 use crate::{CloneRepository, CreateRepository, GitError, Mutation, ObjectId, TrustedRepository};
 
@@ -105,8 +105,12 @@ pub enum Inspection {
         /// Optional literal path filter.
         path: Option<RepoPath>,
     },
+    /// Read the root ignore file for the editor.
+    IgnoreFile,
     /// Exact patch bytes and typed hunks for one workspace file.
     Change(ChangeKey),
+    /// Display-only change with explicit whitespace and context settings.
+    ChangeOptions(ChangeKey, DiffOptions),
     /// Capture all paths and content for a discard review.
     DiscardReview(Vec<ChangeKey>),
     /// Local author and, for amend, the current message.
@@ -117,16 +121,53 @@ pub enum Inspection {
     AnchoredHistory(ObjectId, HistoryPage),
     /// Walk an immutable set of reference tips with the observed HEAD as anchor.
     RelatedHistory(ObjectId, std::sync::Arc<[ObjectId]>, HistoryPage),
+    /// Search all repository refs independently of the loaded History pages.
+    HistorySearch(gitrust_core::navigation::HistoryQuery),
     /// Commit metadata and changed files relative to a selected parent.
     CommitDetails(ObjectId, Option<ObjectId>),
     /// Textual patch for one listed file of a commit.
-    CommitPatch(ObjectId, Option<ObjectId>, RepoPath),
+    CommitPatch {
+        /// Commit to inspect.
+        id: ObjectId,
+        /// Selected parent, or the default comparison.
+        parent: Option<ObjectId>,
+        /// Path from the selected comparison's file list.
+        path: RepoPath,
+        /// Source path from the same comparison, for a rename or copy.
+        previous_path: Option<RepoPath>,
+    },
+    /// Commit patch with explicit whitespace and context settings.
+    CommitPatchOptions {
+        /// Selected commit.
+        id: ObjectId,
+        /// Selected parent.
+        parent: Option<ObjectId>,
+        /// Paths in the selected change, including the original path of a rename.
+        paths: (RepoPath, Option<RepoPath>),
+        /// Settings of the display-only patch.
+        options: DiffOptions,
+    },
     /// Local reference and merge state.
     Navigation,
     /// Refresh navigation and remote state together.
     WorkspaceNavigation,
     /// Compare anchored local commit tips.
     CompareBranches(ObjectId, crate::RefTip),
+    /// Ahead/behind commits and changed files between exact branch tips.
+    CompareDetails(ObjectId, crate::RefTip),
+    /// Read a patch from a reviewed branch comparison.
+    ComparePatch {
+        /// Exact HEAD reviewed by the user.
+        head: ObjectId,
+        /// Selected branch and its reviewed object.
+        tip: crate::RefTip,
+        /// Path from the comparison file list.
+        path: RepoPath,
+        /// Original file name when the comparison detected a rename.
+        previous_path: Option<RepoPath>,
+    },
+    /// Preview merge conflicts without changing repository objects, refs or checkout.
+    MergePreview(ObjectId, crate::RefTip),
     /// Read locally stored stash entries.
     Stashes,
     /// Local and remote-tracking references.
@@ -140,6 +181,11 @@ pub enum Inspection {
 pub enum Request {
     /// Locate candidate metadata without launching Git or granting trust.
     Identify(PathBuf),
+    /// Read or edit allowlisted identity fields without loading ambient Git configuration.
+    Identity(
+        Option<TrustedRepository>,
+        Option<Box<gitrust_core::workspaces::IdentityEdit>>,
+    ),
     /// Run an allowlisted operation on an explicitly trusted candidate.
     Inspect(TrustedRepository, Inspection),
     /// Initialize a newly requested workspace with no custom templates.
@@ -161,6 +207,13 @@ impl Request {
             Self::Create(_) | Self::Clone(_) | Self::Remote(..) => {
                 OperationSafetyClass::SerializedWrite
             }
+            Self::Identity(_, edit) => {
+                if edit.is_some() {
+                    OperationSafetyClass::SerializedWrite
+                } else {
+                    OperationSafetyClass::ReadOnly
+                }
+            }
             Self::Mutate(_, operation) => operation.safety_class(),
         }
     }
@@ -169,13 +222,17 @@ impl Request {
 pub(crate) enum Builtin {
     Add,
     Branch,
+    Tag,
     Remote,
     Fetch,
     Push,
     Rebase,
     Switch,
     Merge,
+    CherryPick,
+    Revert,
     MergeBase,
+    MergeTree,
     Commit,
     HashObject,
     CheckRef,
@@ -183,6 +240,7 @@ pub(crate) enum Builtin {
     CommitTree,
     Restore,
     Rm,
+    UpdateIndex,
     UpdateRef,
     WriteTree,
     CatFile,
@@ -193,6 +251,7 @@ pub(crate) enum Builtin {
     Diff,
     ForEachRef,
     Stash,
+    Log,
     RevList,
     RevParse,
     ShowRef,
@@ -205,13 +264,17 @@ impl Builtin {
             Self::CatFile => "cat-file",
             Self::Add => "add",
             Self::Branch => "branch",
+            Self::Tag => "tag",
             Self::Remote => "remote",
             Self::Fetch => "fetch",
             Self::Push => "push",
             Self::Rebase => "rebase",
             Self::Switch => "switch",
             Self::Merge => "merge",
+            Self::CherryPick => "cherry-pick",
+            Self::Revert => "revert",
             Self::MergeBase => "merge-base",
+            Self::MergeTree => "merge-tree",
             Self::Commit => "commit",
             Self::HashObject => "hash-object",
             Self::CheckRef => "check-ref-format",
@@ -221,6 +284,7 @@ impl Builtin {
             Self::Rm => "rm",
             Self::UpdateRef => "update-ref",
             Self::WriteTree => "write-tree",
+            Self::UpdateIndex => "update-index",
             Self::Clone => "clone",
             Self::Init => "init",
             Self::ReadTree => "read-tree",
@@ -228,6 +292,7 @@ impl Builtin {
             Self::Diff => "diff",
             Self::ForEachRef => "for-each-ref",
             Self::Stash => "stash",
+            Self::Log => "log",
             Self::RevList => "rev-list",
             Self::RevParse => "rev-parse",
             Self::ShowRef => "show-ref",

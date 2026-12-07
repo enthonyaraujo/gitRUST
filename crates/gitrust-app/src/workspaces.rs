@@ -10,14 +10,19 @@ mod github;
 pub(crate) use github::launch_browser;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, VecDeque},
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Receiver, Sender, after, bounded, never, select, unbounded};
+use crossbeam_channel::{Receiver, Sender, TrySendError, after, bounded, never, select};
 use gitrust_core::workspaces::{
     Activity, ChangeCounts, Checkout, DesktopTool, Preferences, ProvisionKind, RepositoryAction,
     RepositoryView, TransferProgress, Workspace, WorkspaceIssue,
@@ -112,9 +117,11 @@ pub(crate) enum WorkerEvent {
     GithubCode(gitrust_core::github::DevicePrompt),
     GithubBrowser(gitrust_core::github::BrowserState, Option<String>),
     Github(Box<crate::github_actor::Message>),
-    Complete(GitTaskId),
-    Folder(Option<PathBuf>, bool),
+    GithubDisconnected,
+    Folder(std::io::Result<Option<PathBuf>>, bool),
+    Reveal(std::io::Result<()>),
     Progress(u64, TransferProgress),
+    SshPrompt(u64, gitrust_core::remotes::SshPrompt, SshAnswer),
 }
 
 enum Operation {
@@ -126,6 +133,7 @@ enum Operation {
     Provision(ProvisionKind),
     ChangesRead,
     ChangesWrite(TrustedRepository),
+    Identity(gitrust_core::workspaces::IdentityScope, bool),
     NavigationRead(navigation::Read),
     NavigationWrite(TrustedRepository),
     RemoteWrite(TrustedRepository),
@@ -134,6 +142,92 @@ enum Operation {
 struct Pending {
     task: GitTask,
     operation: Operation,
+}
+
+struct RevealWorker {
+    sender: Sender<PathBuf>,
+    cancel: Sender<()>,
+    worker: JoinHandle<()>,
+}
+
+impl RevealWorker {
+    fn start(
+        events: Sender<WorkerEvent>,
+        open: impl Fn(&Path, &Receiver<()>) -> std::io::Result<()> + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (sender, incoming) = bounded::<PathBuf>(4);
+        let (cancel, cancelled) = bounded(0);
+        let worker = thread::Builder::new()
+            .name("gitrust-reveal".into())
+            .spawn(move || {
+                while let Ok(path) = incoming.recv() {
+                    if events
+                        .send(WorkerEvent::Reveal(open(&path, &cancelled)))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            sender,
+            cancel,
+            worker,
+        })
+    }
+
+    fn shutdown(self) {
+        drop(self.cancel);
+        drop(self.sender);
+        let _ = self.worker.join();
+    }
+}
+
+#[derive(Default)]
+struct TrackedView {
+    state: RepositoryView,
+    dirty: bool,
+}
+
+impl Deref for TrackedView {
+    type Target = RepositoryView;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl DerefMut for TrackedView {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.dirty = true;
+        &mut self.state
+    }
+}
+
+#[derive(Default)]
+struct TrustedRepositories(VecDeque<(PathBuf, TrustedRepository)>);
+
+impl TrustedRepositories {
+    const CAPACITY: usize = 64;
+
+    fn get(&mut self, path: &Path) -> Option<&TrustedRepository> {
+        let index = self.0.iter().position(|(stored, _)| stored == path)?;
+        let entry = self.0.remove(index)?;
+        self.0.push_back(entry);
+        self.0.back().map(|(_, repository)| repository)
+    }
+
+    fn insert(&mut self, path: PathBuf, repository: TrustedRepository) {
+        self.remove(&path);
+        if self.0.len() == Self::CAPACITY {
+            self.0.pop_front();
+        }
+        self.0.push_back((path, repository));
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.0.retain(|(stored, _)| stored != path);
+    }
 }
 
 #[derive(Default)]
@@ -155,62 +249,79 @@ impl Debounce {
     }
 }
 
+#[derive(Default)]
+struct AutoFetch {
+    minutes: u16,
+    focused: bool,
+    next: Option<Instant>,
+    running: bool,
+}
+
+impl AutoFetch {
+    fn schedule(&mut self, now: Instant) {
+        self.next = (self.focused && self.minutes != 0)
+            .then(|| now + Duration::from_secs(60 * u64::from(self.minutes)));
+    }
+
+    fn timer(&self, ready: bool) -> Receiver<Instant> {
+        self.next.filter(|_| ready).map_or_else(never, |next| {
+            after(next.saturating_duration_since(Instant::now()))
+        })
+    }
+}
+
+type SshAnswer = mpsc::SyncSender<Option<gitrust_core::secrets::SecretString>>;
+
 struct Coordinator {
     engine: Option<GitEngine>,
     store: Option<Store>,
-    view: RepositoryView,
+    view: TrackedView,
     candidate: Option<RepositoryCandidate>,
+    ownership_candidate: Option<TrustedRepository>,
     changes: changes::ChangesState,
     navigation: navigation::State,
     remotes: remotes::State,
     github: github::State,
     approvals: BTreeMap<PathBuf, Vec<u8>>,
-    trusted: HashMap<PathBuf, TrustedRepository>,
+    trusted: TrustedRepositories,
     pending: Option<Pending>,
     events: Sender<WorkerEvent>,
-    complete: mpsc::Sender<GitTaskId>,
+    complete: Sender<GitTaskId>,
     watched: Option<RecommendedWatcher>,
     watch_epoch: u64,
     watch_events: Sender<(u64, bool)>,
     debounce: Debounce,
+    auto_fetch: AutoFetch,
     operation_epoch: u64,
-    dialog_open: bool,
+    ssh_answer: Option<SshAnswer>,
+    ssh_sequence: Arc<AtomicU64>,
+    dialog: Option<(Sender<()>, JoinHandle<()>)>,
+    reveal_worker: Option<RevealWorker>,
     mailbox: Arc<Mutex<ViewUpdate>>,
     wake: egui::Context,
 }
 
 impl Coordinator {
-    fn run(
-        commands: &Receiver<RepositoryAction>,
+    fn new(
         store: Option<Store>,
         mailbox: Arc<Mutex<ViewUpdate>>,
         wake: egui::Context,
-        oauth: Option<crate::browser_oauth::Inbox>,
-    ) {
-        let (events, replies) = unbounded();
-        let (watch_events, changes) = bounded(64);
-        let (complete, completions) = mpsc::channel();
-        let bridge = events.clone();
-        let _ = thread::Builder::new()
-            .name("gitrust-completions".into())
-            .spawn(move || {
-                while let Ok(id) = completions.recv() {
-                    if bridge.send(WorkerEvent::Complete(id)).is_err() {
-                        break;
-                    }
-                }
-            });
-        let mut service = Self {
+        events: Sender<WorkerEvent>,
+        watch_events: Sender<(u64, bool)>,
+        complete: Sender<GitTaskId>,
+    ) -> Self {
+        Self {
             engine: None,
             store,
-            view: RepositoryView::default(),
+            view: TrackedView::default(),
             candidate: None,
+            ownership_candidate: None,
             changes: changes::ChangesState::default(),
             navigation: navigation::State::default(),
             remotes: remotes::State::default(),
             github: github::State::default(),
             approvals: BTreeMap::new(),
-            trusted: HashMap::new(),
+            trusted: TrustedRepositories::default(),
             pending: None,
             events,
             complete,
@@ -218,12 +329,39 @@ impl Coordinator {
             watch_epoch: 0,
             watch_events,
             debounce: Debounce::default(),
+            auto_fetch: AutoFetch::default(),
             operation_epoch: 0,
-            dialog_open: false,
+            ssh_answer: None,
+            ssh_sequence: Arc::new(AtomicU64::new(0)),
+            dialog: None,
+            reveal_worker: None,
             mailbox,
             wake,
-        };
+        }
+    }
+
+    fn run(
+        commands: &Receiver<RepositoryAction>,
+        store: Option<Store>,
+        mailbox: Arc<Mutex<ViewUpdate>>,
+        wake: egui::Context,
+        oauth: Option<crate::browser_oauth::Inbox>,
+    ) {
+        let (events, replies) = bounded(32);
+        let (watch_events, changes) = bounded(64);
+        let (complete, completions) = bounded(1);
+        let mut service = Self::new(store, mailbox, wake, events, watch_events, complete);
         let preferences = service.load_profile();
+        service.auto_fetch.minutes = preferences.auto_fetch_minutes;
+        let integrations = service
+            .store
+            .as_ref()
+            .map(Store::load_integrations)
+            .transpose();
+        match integrations {
+            Ok(value) => service.set_integrations(value.unwrap_or_default()),
+            Err(_) => service.view.storage_issue = true,
+        }
         service.discover_git();
         service.initialize_github(oauth);
         service.initialize_welcome();
@@ -235,9 +373,16 @@ impl Coordinator {
         }
         service.publish(Some(preferences), None);
         loop {
-            let ready = service.pending.is_none() && service.candidate.is_none();
+            let ready = service.pending.is_none()
+                && service.candidate.is_none()
+                && service.ownership_candidate.is_none();
             let timer = service.debounce.timer(ready);
-            let previous = service.view.clone();
+            let fetch = service.auto_fetch.timer(
+                ready
+                    && service.view.activity == Activity::Idle
+                    && service.view.active.is_some()
+                    && !service.view.github.busy,
+            );
             let directory = select! {
                 recv(commands) -> action => {
                     let Ok(action) = action else { break; };
@@ -245,14 +390,30 @@ impl Coordinator {
                     None
                 }
                 recv(replies) -> event => event.ok().and_then(|event| service.on_reply(event)),
+                recv(completions) -> _ => { service.complete(); None }
                 recv(changes) -> event => { if let Ok(event) = event { service.on_watch(event); } None }
                 recv(timer) -> _ => { service.debounce.0 = None; service.refresh(); None }
+                recv(fetch) -> _ => { service.background_fetch(); None }
             };
-            if previous != service.view || directory.is_some() {
+            if service.auto_fetch.running
+                && !service.view.github.busy
+                && !matches!(
+                    service.pending.as_ref().map(|job| &job.operation),
+                    Some(Operation::RemoteWrite(_))
+                )
+            {
+                service.auto_fetch.running = false;
+            }
+            if service.view.dirty || directory.is_some() {
                 service.publish(None, directory);
             }
         }
+        drop(replies);
         service.shutdown_github();
+        if let Some(worker) = service.reveal_worker.take() {
+            worker.shutdown();
+        }
+        service.join_dialog();
         service.watched.take();
         service.invalidate();
         if let Some(engine) = service.engine.take() {
@@ -260,9 +421,10 @@ impl Coordinator {
         }
     }
 
-    fn publish(&self, preferences: Option<Preferences>, directory: Option<PathBuf>) {
+    fn publish(&mut self, preferences: Option<Preferences>, directory: Option<PathBuf>) {
         if let Ok(mut update) = self.mailbox.lock() {
-            update.view = Some(self.view.clone());
+            update.view = Some(self.view.state.clone());
+            self.view.dirty = false;
             if preferences.is_some() {
                 update.preferences = preferences;
             }
@@ -308,10 +470,14 @@ impl Coordinator {
             .engine
             .is_none()
             .then_some(WorkspaceIssue::GitUnavailable);
+        self.view.issue_detail = None;
         self.view.activity = Activity::Idle;
     }
 
     fn invalidate(&mut self) {
+        self.clear_ssh_prompt();
+        self.ownership_candidate = None;
+        self.view.ownership_path = None;
         self.operation_epoch = self.operation_epoch.wrapping_add(1);
         if let Some(pending) = self.pending.take() {
             pending.task.cancel();
@@ -343,18 +509,24 @@ impl Coordinator {
             Ok(task) => {
                 self.pending = Some(Pending { task, operation });
                 self.view.issue = None;
+                self.view.issue_detail = None;
                 self.view.activity = phase;
             }
-            Err(error) => self.issue(issue(&error)),
+            Err(error) => self.issue_with_detail(issue(&error), issue_detail(&error)),
         }
     }
 
     fn issue(&mut self, issue: WorkspaceIssue) {
+        self.issue_with_detail(issue, None);
+    }
+
+    fn issue_with_detail(&mut self, issue: WorkspaceIssue, detail: Option<String>) {
         self.view.activity = Activity::Idle;
         self.view.progress = None;
         self.view.destination = None;
         self.view.provisioned = None;
         self.view.issue = Some(issue);
+        self.view.issue_detail = detail;
     }
 
     fn open(&mut self, path: PathBuf) {
@@ -374,13 +546,27 @@ impl Coordinator {
     }
 
     fn refresh(&mut self) {
-        if self.pending.is_some() || self.candidate.is_some() {
+        if self.pending.is_some() || self.candidate.is_some() || self.ownership_candidate.is_some()
+        {
             return;
         }
         if let Some(active) = &self.view.active
-            && let Some(trust) = self.trusted.get(&active.path)
+            && let Some(trust) = self.trusted.get(&active.path).cloned()
         {
-            self.inspect(trust.clone(), true);
+            self.inspect(trust, true);
+        }
+    }
+
+    fn cancel_auto_fetch(&mut self) {
+        if self.auto_fetch.running {
+            self.cancel_github();
+            if let Some(job) = self
+                .pending
+                .as_ref()
+                .filter(|job| matches!(job.operation, Operation::RemoteWrite(_)))
+            {
+                job.task.cancel();
+            }
         }
     }
 
@@ -395,12 +581,17 @@ impl Coordinator {
         ) && !matches!(
             action,
             RepositoryAction::Cancel
+                | RepositoryAction::AnswerSsh(..)
+                | RepositoryAction::Focus(_)
                 | RepositoryAction::SavePreferences(_)
                 | RepositoryAction::DismissWelcome
         ) {
             return;
         }
         match action {
+            RepositoryAction::AnswerSsh(id, answer) => self.answer_ssh(id, answer),
+            RepositoryAction::GitIdentity(scope, edit) => self.edit_identity(scope, edit),
+            RepositoryAction::SaveIntegrations(preferences) => self.save_integrations(preferences),
             RepositoryAction::DismissWelcome => {
                 self.cancel_github();
                 self.complete_welcome();
@@ -415,23 +606,29 @@ impl Coordinator {
             RepositoryAction::RetryGit => {}
             RepositoryAction::Open(path) => self.open(path),
             RepositoryAction::Authorize { path, accepted } => self.authorize(&path, accepted),
+            RepositoryAction::AuthorizeOwnership { path, accepted } => {
+                self.authorize_ownership(&path, accepted);
+            }
             RepositoryAction::Forget(path) => self.forget(&path),
             RepositoryAction::Reveal(_)
             | RepositoryAction::OpenDesktopTool { .. }
             | RepositoryAction::ShowRuntimeLog(_) => self.desktop_action(action),
-            RepositoryAction::Refresh => self.refresh(),
-            RepositoryAction::Focus => {
-                if self.view.active.is_some() {
-                    self.debounce.record(Instant::now());
-                }
+            RepositoryAction::Refresh => {
+                // Preserve an explicit refresh if the previous inspection is still
+                // reading the workspace's navigation or remote state.
+                let now = Instant::now();
+                self.debounce.0 = Some((now, now));
             }
+            RepositoryAction::Focus(focused) => self.focus_changed(focused),
             RepositoryAction::Create {
                 destination,
                 branch,
+                templates,
             } => {
                 let request = std::path::absolute(&destination)
                     .map_err(GitError::Io)
-                    .and_then(|path| CreateRepository::new(path, branch));
+                    .and_then(|path| CreateRepository::new(path, branch))
+                    .map(|request| request.with_templates(templates));
                 match request {
                     Ok(request) => {
                         self.start(
@@ -443,7 +640,7 @@ impl Coordinator {
                             self.view.destination = Some(destination);
                         }
                     }
-                    Err(error) => self.issue(issue(&error)),
+                    Err(error) => self.issue_with_detail(issue(&error), issue_detail(&error)),
                 }
             }
             RepositoryAction::Clone { destination, url } => {
@@ -456,29 +653,115 @@ impl Coordinator {
             } => self.clone(&destination, &url, auth),
             RepositoryAction::Cancel => {
                 self.cancel_github();
+                self.clear_ssh_prompt();
                 if let Some(job) = &self.pending {
                     job.task.cancel();
                     self.view.activity = Activity::Cancelling;
                 }
             }
-            RepositoryAction::SavePreferences(prefs) => {
-                if self
-                    .store
-                    .as_ref()
-                    .is_none_or(|store| store.save_preferences(prefs).is_err())
-                {
-                    self.view.storage_issue = true;
-                }
+            RepositoryAction::SavePreferences(prefs) => self.save_preferences(prefs),
+        }
+    }
+
+    fn focus_changed(&mut self, focused: bool) {
+        if self.auto_fetch.focused != focused {
+            self.auto_fetch.focused = focused;
+            self.auto_fetch.schedule(Instant::now());
+        }
+        if focused {
+            if self.view.active.is_some() {
+                self.debounce.record(Instant::now());
+            }
+        } else {
+            self.cancel_auto_fetch();
+        }
+    }
+
+    fn save_preferences(&mut self, prefs: Preferences) {
+        if self.auto_fetch.minutes != prefs.auto_fetch_minutes {
+            self.auto_fetch.minutes = prefs.auto_fetch_minutes.min(Preferences::MAX_AUTO_FETCH);
+            self.auto_fetch.schedule(Instant::now());
+            if self.auto_fetch.minutes == 0 {
+                self.cancel_auto_fetch();
             }
         }
+        if self
+            .store
+            .as_ref()
+            .is_none_or(|store| store.save_preferences(prefs).is_err())
+        {
+            self.view.storage_issue = true;
+        }
+    }
+
+    fn set_integrations(&mut self, preferences: gitrust_core::workspaces::IntegrationPreferences) {
+        let editor =
+            crate::integrations::tool_name(DesktopTool::Editor, preferences.editor.as_deref());
+        let terminal =
+            crate::integrations::tool_name(DesktopTool::Terminal, preferences.terminal.as_deref());
+        self.view.integrations = gitrust_core::workspaces::IntegrationView {
+            preferences,
+            editor,
+            terminal,
+        };
+        self.view.dirty = true;
+    }
+
+    fn save_integrations(&mut self, preferences: gitrust_core::workspaces::IntegrationPreferences) {
+        if self
+            .store
+            .as_ref()
+            .is_some_and(|store| store.save_integrations(&preferences).is_ok())
+        {
+            self.set_integrations(preferences);
+        } else {
+            self.view.storage_issue = true;
+            self.view.dirty = true;
+        }
+    }
+
+    fn edit_identity(
+        &mut self,
+        scope: gitrust_core::workspaces::IdentityScope,
+        edit: Option<Box<gitrust_core::workspaces::IdentityEdit>>,
+    ) {
+        use gitrust_core::workspaces::{IdentityResult, IdentityScope};
+        if self.pending.is_some() {
+            return;
+        }
+        let trust = match &scope {
+            IdentityScope::Global => None,
+            IdentityScope::Repository(path) => {
+                let Some(trust) = self.trusted.get(path).filter(|_| {
+                    self.view
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.path == *path)
+                }) else {
+                    self.view.identity = Some(IdentityResult {
+                        scope,
+                        value: None,
+                        saved: false,
+                    });
+                    self.view.dirty = true;
+                    return;
+                };
+                Some(trust.clone())
+            }
+        };
+        let saving = edit.is_some();
+        self.view.identity = None;
+        self.start(
+            Request::Identity(trust, edit),
+            Operation::Identity(scope, saving),
+            Activity::Inspecting,
+        );
     }
 
     fn desktop_action(&mut self, action: RepositoryAction) {
         match action {
             RepositoryAction::Reveal(path) => {
-                if reveal(&path).is_err() {
-                    self.view.issue = Some(WorkspaceIssue::FolderActionFailed);
-                }
+                self.queue_reveal(path);
             }
             RepositoryAction::OpenDesktopTool { tool, path } => {
                 if self
@@ -487,41 +770,168 @@ impl Coordinator {
                     .as_ref()
                     .is_some_and(|active| active.path == path)
                 {
-                    self.view.issue = launch_desktop_tool(tool, &path)
-                        .err()
-                        .map(|_| WorkspaceIssue::DesktopToolFailed);
+                    self.view.issue = crate::integrations::launch(
+                        tool,
+                        &path,
+                        self.view.integrations.preferences.path(tool),
+                    )
+                    .err()
+                    .map(|_| WorkspaceIssue::DesktopToolFailed);
+                    self.view.issue_detail = None;
                 }
             }
             RepositoryAction::ShowRuntimeLog(log) => {
-                self.view.issue = self
+                if let Some(path) = self
                     .store
                     .as_ref()
                     .and_then(|store| store.save_runtime_log(&log).ok())
-                    .is_none_or(|path| reveal(&path).is_err())
-                    .then_some(WorkspaceIssue::FolderActionFailed);
+                {
+                    self.view.issue = None;
+                    self.view.issue_detail = None;
+                    self.queue_reveal(path);
+                } else {
+                    self.folder_action_failed();
+                }
             }
             _ => {}
         }
     }
 
-    fn folder_dialog(&mut self, for_destination: bool) {
-        if self.dialog_open {
-            return;
-        }
-        let events = self.events.clone();
-        match thread::Builder::new()
-            .name("gitrust-folder-dialog".into())
-            .spawn(move || {
-                let folder = rfd::FileDialog::new().pick_folder();
-                let _ = events.send(WorkerEvent::Folder(folder, for_destination));
-            }) {
-            Ok(_) => self.dialog_open = true,
-            Err(_) => self.view.issue = Some(WorkspaceIssue::FolderActionFailed),
+    pub(super) fn reveal_workspace_file(&mut self, worktree: &Path, relative: &Path) {
+        if let Some(file) = workspace_file(worktree, relative) {
+            self.queue_reveal(file);
+        } else {
+            self.folder_action_failed();
         }
     }
 
-    fn clone(&mut self, destination: &Path, url: &str, auth: gitrust_core::remotes::Auth) {
+    pub(super) fn open_editor_file(&mut self, worktree: &Path, target: &Path) {
+        let allowed = worktree
+            .canonicalize()
+            .ok()
+            .zip(target.canonicalize().ok())
+            .filter(|(root, file)| file.starts_with(root) && file.is_file());
+        let Some((_, file)) = allowed else {
+            self.view.issue = Some(WorkspaceIssue::DesktopToolFailed);
+            self.view.issue_detail = None;
+            return;
+        };
+        if crate::integrations::launch(
+            DesktopTool::Editor,
+            &file,
+            self.view.integrations.preferences.editor.as_deref(),
+        )
+        .is_err()
+        {
+            self.view.issue = Some(WorkspaceIssue::DesktopToolFailed);
+            self.view.issue_detail = None;
+        }
+    }
+
+    fn folder_dialog(&mut self, for_destination: bool) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let events = self.events.clone();
+        let (cancel, cancelled) = bounded(0);
+        match thread::Builder::new()
+            .name("gitrust-folder-dialog".into())
+            .spawn(move || {
+                let folder = std::panic::catch_unwind(|| {
+                    crate::desktop_processes::select_folder(&cancelled)
+                })
+                .unwrap_or_else(|_| Err(std::io::Error::other("folder dialog worker unavailable")));
+                let _ = events.send(WorkerEvent::Folder(folder, for_destination));
+            }) {
+            Ok(dialog) => self.dialog = Some((cancel, dialog)),
+            Err(_) => self.folder_action_failed(),
+        }
+    }
+
+    fn join_dialog(&mut self) {
+        if let Some((cancel, dialog)) = self.dialog.take() {
+            drop(cancel);
+            let _ = dialog.join();
+        }
+    }
+
+    fn folder_action_failed(&mut self) {
+        self.view.issue = Some(WorkspaceIssue::FolderActionFailed);
+        self.view.issue_detail = None;
+    }
+
+    fn queue_reveal(&mut self, path: PathBuf) {
+        if self.reveal_worker.is_none() {
+            let Ok(worker) = RevealWorker::start(self.events.clone(), reveal) else {
+                self.folder_action_failed();
+                return;
+            };
+            self.reveal_worker = Some(worker);
+        }
+        if let Some(worker) = &self.reveal_worker {
+            match worker.sender.try_send(path) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => self.folder_action_failed(),
+                Err(TrySendError::Disconnected(_)) => {
+                    if let Some(worker) = self.reveal_worker.take() {
+                        worker.shutdown();
+                    }
+                    self.folder_action_failed();
+                }
+            }
+        }
+    }
+
+    fn clear_ssh_prompt(&mut self) {
+        self.ssh_answer = None;
+        self.view.ssh_prompt = None;
+    }
+
+    fn answer_ssh(&mut self, id: u64, answer: Option<gitrust_core::secrets::SecretString>) {
+        if self
+            .view
+            .ssh_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.id == id)
+        {
+            if let Some(send) = self.ssh_answer.take() {
+                let _ = send.try_send(answer);
+            }
+            self.clear_ssh_prompt();
+        }
+    }
+
+    fn ssh_interaction(&self) -> gitrust_core::remotes::SshInteraction {
+        let epoch = self.operation_epoch.wrapping_add(1);
+        let events = self.events.clone();
+        let sequence = self.ssh_sequence.clone();
+        gitrust_core::remotes::SshInteraction::new(move |host, kind, stopped| {
+            let id = sequence.fetch_add(1, Ordering::Relaxed);
+            let (send, receive) = mpsc::sync_channel(1);
+            events
+                .try_send(WorkerEvent::SshPrompt(
+                    epoch,
+                    gitrust_core::remotes::SshPrompt { id, host, kind },
+                    send,
+                ))
+                .ok()?;
+            let deadline = Instant::now() + Duration::from_secs(110);
+            while !stopped.load(Ordering::Acquire) && Instant::now() < deadline {
+                match receive.recv_timeout(Duration::from_millis(40)) {
+                    Ok(answer) => return answer,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                }
+            }
+            None
+        })
+    }
+
+    fn clone(&mut self, destination: &Path, url: &str, mut auth: gitrust_core::remotes::Auth) {
         let request = gitrust_git::RemoteEndpoint::new(url).and_then(|source| {
+            if source.is_ssh() {
+                auth.ssh_interaction = Some(self.ssh_interaction());
+            }
             let path = std::path::absolute(destination).map_err(GitError::Io)?;
             CloneRepository::remote(path, source, auth, std::env::current_exe().ok())
         });
@@ -538,7 +948,7 @@ impl Coordinator {
                     self.transfer_progress(rx);
                 }
             }
-            Err(error) => self.issue(issue(&error)),
+            Err(error) => self.issue_with_detail(issue(&error), issue_detail(&error)),
         }
     }
 
@@ -549,7 +959,10 @@ impl Coordinator {
             .name("gitrust-transfer-progress".into())
             .spawn(move || {
                 while let Ok(progress) = rx.recv() {
-                    if events.send(WorkerEvent::Progress(epoch, progress)).is_err() {
+                    if matches!(
+                        events.try_send(WorkerEvent::Progress(epoch, progress)),
+                        Err(TrySendError::Disconnected(_))
+                    ) {
                         break;
                     }
                     thread::sleep(Duration::from_millis(80));
@@ -559,23 +972,35 @@ impl Coordinator {
 
     fn on_reply(&mut self, event: WorkerEvent) -> Option<PathBuf> {
         match event {
+            WorkerEvent::SshPrompt(epoch, prompt, answer) => {
+                if epoch == self.operation_epoch
+                    && self.pending.is_some()
+                    && self.view.activity != Activity::Cancelling
+                {
+                    self.ssh_answer = Some(answer);
+                    self.view.ssh_prompt = Some(prompt);
+                }
+            }
             WorkerEvent::GithubCode(code) => self.github_code(code),
             WorkerEvent::GithubBrowser(state, url) => self.github_browser(state, url),
             WorkerEvent::Github(result) => self.complete_github(*result),
-            WorkerEvent::Complete(id) => self.complete(id),
+            WorkerEvent::GithubDisconnected => self.github_disconnected(),
             WorkerEvent::Folder(path, for_destination) => {
-                self.dialog_open = false;
-                if for_destination {
-                    return path;
-                }
-                if let Some(path) = path {
-                    self.open(path);
+                self.join_dialog();
+                match path {
+                    Err(_) => self.folder_action_failed(),
+                    Ok(path) if for_destination => return path,
+                    Ok(Some(path)) => self.open(path),
+                    Ok(None) => {}
                 }
             }
+            WorkerEvent::Reveal(Err(_)) => self.folder_action_failed(),
+            WorkerEvent::Reveal(Ok(())) => {}
             WorkerEvent::Progress(epoch, progress) => {
                 if epoch == self.operation_epoch
                     && (self.view.activity == Activity::Cloning
                         || self.view.remotes.as_ref().is_some_and(|view| view.busy))
+                    && self.view.progress != Some(progress)
                 {
                     self.view.progress = Some(progress);
                 }
@@ -584,21 +1009,18 @@ impl Coordinator {
         None
     }
 
-    fn complete(&mut self, id: GitTaskId) {
-        if !self
+    fn complete(&mut self) {
+        let Some(report) = self
             .pending
             .as_ref()
-            .is_some_and(|pending| pending.task.id() == id)
-        {
+            .and_then(|pending| pending.task.try_take())
+        else {
             return;
-        }
+        };
         let Some(pending) = self.pending.take() else {
             return;
         };
-        let Some(report) = pending.task.try_take() else {
-            self.issue(WorkspaceIssue::OperationFailed);
-            return;
-        };
+        self.clear_ssh_prompt();
         self.view.progress = None;
         self.view.destination = None;
         if matches!(
@@ -613,6 +1035,20 @@ impl Coordinator {
             Operation::NavigationRead(_) | Operation::NavigationWrite(_)
         ) {
             self.complete_navigation(pending.operation, report.result);
+            return;
+        }
+        if let Operation::Identity(scope, saving) = pending.operation {
+            let value = match report.result {
+                Ok(TaskValue::Identity(value)) => Some(value),
+                _ => None,
+            };
+            self.view.identity = Some(gitrust_core::workspaces::IdentityResult {
+                scope,
+                saved: saving && value.is_some(),
+                value,
+            });
+            self.view.activity = Activity::Idle;
+            self.view.dirty = true;
             return;
         }
         if let Operation::RemoteWrite(trust) = pending.operation {
@@ -648,10 +1084,10 @@ impl Coordinator {
     fn offer(&mut self, candidate: RepositoryCandidate, new: bool) {
         let path = repo_path(&candidate);
         if !new
-            && let Some(trust) = self.trusted.get(path)
+            && let Some(trust) = self.trusted.get(path).cloned()
             && trust.repository() == &candidate
         {
-            self.inspect(trust.clone(), false);
+            self.inspect(trust, false);
             return;
         }
         if !new
@@ -682,6 +1118,19 @@ impl Coordinator {
         }
     }
 
+    fn authorize_ownership(&mut self, path: &Path, accepted: bool) {
+        if self.view.ownership_path.as_deref() != Some(path) {
+            return;
+        }
+        self.view.ownership_path = None;
+        if let Some(repo) = self.ownership_candidate.take().filter(|_| accepted) {
+            match repo.with_confirmed_ownership() {
+                Ok(trust) => self.inspect(trust, false),
+                Err(error) => self.issue_with_detail(issue(&error), issue_detail(&error)),
+            }
+        }
+    }
+
     fn opened(
         &mut self,
         info: RepositoryInfo,
@@ -704,6 +1153,7 @@ impl Coordinator {
             checkout: checkout(info.head),
             has_remote: info.has_remote,
             changes: status.as_ref().map(counts),
+            safety: info.safety,
         };
         self.view.unavailable.retain(|entry| entry != &path);
         self.view.active = Some(workspace);
@@ -711,6 +1161,7 @@ impl Coordinator {
         self.trusted.insert(path.clone(), trust.clone());
         self.view.activity = Activity::Idle;
         self.view.issue = None;
+        self.view.issue_detail = None;
         if !refresh {
             if let Some(record) = info.repository.approval_record() {
                 self.approvals.insert(path.clone(), record);
@@ -728,12 +1179,22 @@ impl Coordinator {
     }
 
     fn failed(&mut self, operation: Operation, error: &GitError) {
+        if matches!(operation, Operation::Inspect { .. }) {
+            self.cancel_commit_push();
+        }
         tracing::debug!(%error, "workspace inspection ended with an error");
+        if matches!(error, GitError::RepositoryNotTrusted)
+            && let Operation::Inspect { trust, .. } = &operation
+        {
+            self.view.ownership_path = Some(repo_path(trust.repository()).to_owned());
+            self.ownership_candidate = Some(trust.clone());
+        }
         let problem = issue(error);
         let path = match operation {
             Operation::Identify(path) => Some(path),
             Operation::Inspect { trust, .. } => Some(repo_path(trust.repository()).to_owned()),
             Operation::Provision(_)
+            | Operation::Identity(..)
             | Operation::ChangesRead
             | Operation::ChangesWrite(_)
             | Operation::NavigationRead(_)
@@ -764,11 +1225,12 @@ impl Coordinator {
                 self.unwatch();
             }
         }
-        self.issue(problem);
+        self.issue_with_detail(problem, issue_detail(error));
     }
 
     fn forget(&mut self, path: &Path) {
         self.view.recent.forget(path);
+        self.prune_github_workspace(path);
         self.approvals.remove(path);
         self.view.unavailable.retain(|entry| entry != path);
         self.trusted.remove(path);
@@ -784,6 +1246,7 @@ impl Coordinator {
                     Operation::Identify(target) => target == path,
                     Operation::Inspect { trust, .. } => repo_path(trust.repository()) == path,
                     Operation::Provision(_)
+                    | Operation::Identity(..)
                     | Operation::ChangesRead
                     | Operation::ChangesWrite(_)
                     | Operation::NavigationRead(_)
@@ -869,6 +1332,14 @@ fn repo_path(candidate: &RepositoryCandidate) -> &Path {
     candidate.worktree().unwrap_or_else(|| candidate.git_dir())
 }
 
+fn issue_detail(error: &GitError) -> Option<String> {
+    match error {
+        GitError::SecurityPolicyViolation(rule) => Some(rule.to_string()),
+        GitError::UnsupportedRepositoryFeature(feature) => Some((*feature).to_owned()),
+        _ => None,
+    }
+}
+
 fn issue(error: &GitError) -> WorkspaceIssue {
     match error {
         GitError::Remote(notice) => WorkspaceIssue::Transport(*notice),
@@ -880,10 +1351,12 @@ fn issue(error: &GitError) -> WorkspaceIssue {
             WorkspaceIssue::Unavailable
         }
         GitError::PermissionDenied => WorkspaceIssue::PermissionDenied,
-        GitError::SecurityPolicyViolation(_)
-        | GitError::RepositoryNotTrusted
-        | GitError::UnsupportedRepositoryFeature(_) => WorkspaceIssue::Security,
+        GitError::SecurityPolicyViolation(_) | GitError::UnsupportedRepositoryFeature(_) => {
+            WorkspaceIssue::Security
+        }
+        GitError::RepositoryNotTrusted => WorkspaceIssue::DubiousOwnership,
         GitError::InvalidArgument(_) | GitError::InvalidReference => WorkspaceIssue::InvalidInput,
+        GitError::NestedRepository => WorkspaceIssue::NestedRepository,
         GitError::DestinationExists => WorkspaceIssue::DestinationExists,
         GitError::Cancelled => WorkspaceIssue::Cancelled,
         _ => WorkspaceIssue::OperationFailed,
@@ -925,66 +1398,40 @@ fn counts(status: &RepositoryStatus) -> ChangeCounts {
     counts
 }
 
-#[cfg(target_os = "linux")]
-fn launch_desktop_tool(tool: DesktopTool, path: &Path) -> std::io::Result<()> {
-    use std::process::{Command, Stdio};
-
-    let path = path.canonicalize()?;
-    if !path.is_dir() {
-        return Err(std::io::ErrorKind::NotADirectory.into());
-    }
-    let candidates: &[&str] = match tool {
-        DesktopTool::Editor => &["/usr/bin/code", "/usr/local/bin/code", "/usr/bin/codium"],
-        DesktopTool::Terminal => &[
-            "/usr/bin/gnome-terminal",
-            "/usr/bin/kgx",
-            "/usr/bin/konsole",
-            "/usr/bin/xfce4-terminal",
-        ],
-    };
-    let executable = candidates
-        .iter()
-        .find(|candidate| Path::new(candidate).is_file())
-        .ok_or(std::io::ErrorKind::NotFound)?;
-    let mut command = Command::new(executable);
-    match tool {
-        DesktopTool::Editor => {
-            command.args(["--new-window", "--"]).arg(&path);
-        }
-        DesktopTool::Terminal => {
-            command
-                .arg(if *executable == "/usr/bin/konsole" {
-                    "--workdir"
-                } else {
-                    "--working-directory"
-                })
-                .arg(&path);
-        }
-    }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    thread::Builder::new()
-        .name("gitrust-desktop-tool".into())
-        .spawn(move || child.wait())?;
-    Ok(())
+fn workspace_file(worktree: &Path, relative: &Path) -> Option<PathBuf> {
+    let root = worktree.canonicalize().ok()?;
+    let path = root.join(relative).canonicalize().ok()?;
+    (path.starts_with(&root) && path.is_file()).then_some(path)
 }
 
-#[cfg(not(target_os = "linux"))]
-fn launch_desktop_tool(_tool: DesktopTool, _path: &Path) -> std::io::Result<()> {
-    Err(std::io::ErrorKind::Unsupported.into())
-}
-
-fn reveal(path: &Path) -> std::io::Result<()> {
+fn reveal(path: &Path, cancel: &Receiver<()>) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     let path = std::fs::canonicalize(path)?;
-    if !path.is_dir() {
-        return Err(std::io::ErrorKind::NotADirectory.into());
+    let argument = path.clone().into_os_string();
+    #[cfg(any(target_os = "linux", windows))]
+    let mut argument = argument;
+    if !path.is_dir() && !path.is_file() {
+        return Err(std::io::ErrorKind::NotFound.into());
     }
     #[cfg(target_os = "linux")]
-    let mut command = {
+    let mut command = if path.is_file() {
+        if let Some(manager) = ["/usr/bin/nautilus", "/usr/bin/dolphin"]
+            .into_iter()
+            .find(|manager| Path::new(manager).is_file())
+        {
+            let mut command = Command::new(manager);
+            command.args(["--select", "--"]);
+            command
+        } else {
+            path.parent()
+                .ok_or(std::io::ErrorKind::NotFound)?
+                .as_os_str()
+                .clone_into(&mut argument);
+            let mut command = Command::new("/usr/bin/gio");
+            command.args(["open", "--"]);
+            command
+        }
+    } else {
         let mut command = Command::new("/usr/bin/gio");
         command.args(["open", "--"]);
         command
@@ -992,6 +1439,9 @@ fn reveal(path: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     let mut command = {
         let mut command = Command::new("/usr/bin/open");
+        if path.is_file() {
+            command.arg("-R");
+        }
         command.arg("--");
         command
     };
@@ -1003,13 +1453,18 @@ fn reveal(path: &Path) -> std::io::Result<()> {
             .ok_or(std::io::ErrorKind::NotFound)?
             .join("explorer.exe"),
     );
-    let status = command
-        .arg(path)
+    #[cfg(windows)]
+    if path.is_file() {
+        argument = std::ffi::OsString::from("/select,");
+        argument.push(path);
+    }
+    let child = command
+        .arg(argument)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()?;
-    if status.success() {
+        .spawn()?;
+    if crate::desktop_processes::wait_child(child, cancel)?.is_none_or(|status| status.success()) {
         Ok(())
     } else {
         Err(std::io::Error::other("native folder opener failed"))
@@ -1017,8 +1472,163 @@ fn reveal(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reveal_only_resolves_regular_files_inside_the_workspace() {
+        let temp = tempfile::tempdir().expect("fixture");
+        let root = temp.path().join("repository");
+        std::fs::create_dir(&root).expect("workspace directory");
+        std::fs::write(root.join("tracked.txt"), "tracked").expect("workspace file");
+        let outside = temp.path().join("outside");
+        std::fs::write(&outside, "outside").expect("outside file");
+        assert_eq!(
+            workspace_file(&root, Path::new("tracked.txt")),
+            root.join("tracked.txt").canonicalize().ok()
+        );
+        assert!(workspace_file(&root, Path::new("../outside")).is_none());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("link")).expect("symlink");
+            assert!(workspace_file(&root, Path::new("link")).is_none());
+        }
+    }
+
+    #[test]
+    fn automatic_fetch_is_opt_in_and_reschedules_after_focus_loss() {
+        let now = Instant::now();
+        let mut fetch = AutoFetch {
+            focused: true,
+            ..AutoFetch::default()
+        };
+        assert_eq!(Preferences::default().auto_fetch_minutes, 0);
+        fetch.schedule(now);
+        assert_eq!(fetch.next, None);
+        fetch.minutes = 5;
+        fetch.schedule(now);
+        assert_eq!(fetch.next, Some(now + Duration::from_secs(300)));
+        fetch.focused = false;
+        fetch.schedule(now + Duration::from_secs(180));
+        assert_eq!(fetch.next, None);
+        fetch.focused = true;
+        fetch.schedule(now + Duration::from_secs(240));
+        assert_eq!(fetch.next, Some(now + Duration::from_secs(540)));
+        fetch.next = Some(now);
+        assert!(fetch.timer(false).try_recv().is_err());
+        assert!(
+            fetch
+                .timer(true)
+                .recv_timeout(Duration::from_millis(100))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn coordinator_publishes_worker_failures_and_keeps_no_ops_silent() {
+        let (events, _) = bounded(1);
+        let (watch, _) = bounded(1);
+        let (complete, _) = bounded(1);
+        let mailbox = Arc::new(Mutex::new(ViewUpdate::default()));
+        let mut service = Coordinator::new(
+            None,
+            mailbox.clone(),
+            egui::Context::default(),
+            events,
+            watch,
+            complete,
+        );
+        service.view.github.busy = true;
+        service.publish(None, None);
+        mailbox.lock().expect("mailbox").view.take();
+        assert!(!service.view.dirty);
+
+        service.on_reply(WorkerEvent::Reveal(Ok(())));
+        service.complete();
+        assert!(!service.view.dirty);
+        assert!(mailbox.lock().expect("mailbox").view.is_none());
+
+        service.on_reply(WorkerEvent::GithubDisconnected);
+        assert!(service.view.dirty);
+        assert!(!service.view.github.busy);
+        assert_eq!(
+            service.view.github.notice,
+            Some(gitrust_core::github::Notice::Unavailable)
+        );
+
+        let (cancel, _) = bounded(0);
+        service.dialog = Some((cancel, thread::spawn(|| {})));
+        service.on_reply(WorkerEvent::Folder(
+            Err(std::io::Error::other("fixture")),
+            true,
+        ));
+        assert!(service.dialog.is_none());
+        assert_eq!(service.view.issue, Some(WorkspaceIssue::FolderActionFailed));
+        service.publish(None, None);
+        assert!(!service.view.dirty);
+        assert!(mailbox.lock().expect("mailbox").view.is_some());
+    }
+
+    #[test]
+    fn reveal_queue_remains_bounded_while_a_launcher_is_busy() {
+        let (events, replies) = bounded(1);
+        let (started, ready) = bounded(1);
+        let worker = RevealWorker::start(events, move |_, cancel| {
+            let _ = started.try_send(());
+            let _ = cancel.recv_timeout(Duration::from_secs(3));
+            Ok(())
+        })
+        .expect("reveal worker");
+        worker
+            .sender
+            .try_send("first".into())
+            .expect("first reveal");
+        ready
+            .recv_timeout(Duration::from_secs(3))
+            .expect("launcher entered");
+        for number in 0..4 {
+            worker
+                .sender
+                .try_send(format!("queued-{number}").into())
+                .expect("queue capacity");
+        }
+        assert!(matches!(
+            worker.sender.try_send("overflow".into()),
+            Err(TrySendError::Full(_))
+        ));
+        assert!(replies.try_recv().is_err());
+        drop(replies);
+        worker.shutdown();
+    }
+
+    #[test]
+    fn trusted_repository_cache_evicts_the_least_recent_entry() {
+        let fixture = tempfile::tempdir().expect("repository fixture");
+        let git = GitExecutable::discover().expect("native Git");
+        let engine = GitEngine::new(git, EngineOptions::default()).expect("Git engine");
+        let root = fixture.path().join("repo");
+        let request = CreateRepository::new(root, "main".into()).expect("create request");
+        let result = engine
+            .submit(Request::Create(request))
+            .expect("submit")
+            .wait()
+            .expect("report")
+            .result;
+        let Ok(TaskValue::Provisioned(candidate)) = result else {
+            panic!("expected repository");
+        };
+        let trust = candidate.authorize_local_metadata();
+        let mut cache = TrustedRepositories::default();
+        for number in 0..TrustedRepositories::CAPACITY {
+            cache.insert(format!("repo-{number}").into(), trust.clone());
+        }
+        assert!(cache.get(Path::new("repo-0")).is_some());
+        cache.insert("new".into(), trust);
+        assert_eq!(cache.0.len(), TrustedRepositories::CAPACITY);
+        assert!(cache.get(Path::new("repo-1")).is_none());
+        assert!(cache.get(Path::new("repo-0")).is_some());
+    }
 
     #[test]
     fn debounce_coalesces_and_has_a_maximum_delay() {
@@ -1045,6 +1655,7 @@ mod integration_tests {
 
     use super::*;
 
+    #[track_caller]
     fn until(service: &Workspaces, check: impl Fn(&RepositoryView) -> bool) -> RepositoryView {
         let end = Instant::now() + Duration::from_secs(10);
         loop {
@@ -1073,6 +1684,7 @@ mod integration_tests {
         service.send(RepositoryAction::Create {
             destination: path.to_owned(),
             branch: "main".into(),
+            templates: gitrust_core::workspaces::RepositoryTemplates::default(),
         });
         let view = until(service, |view| view.activity == Activity::Trust);
         let candidate = view.candidate.expect("a prepared candidate");
@@ -1110,6 +1722,75 @@ mod integration_tests {
     }
 
     #[test]
+    fn active_workspace_refresh_observes_external_index_commit_checkout_and_move() {
+        let fixture = tempfile::tempdir().expect("isolated workspace");
+        let base = fixture.path().canonicalize().expect("native path");
+        let profile = base.join("profile");
+        let service = Workspaces::start_with(&egui::Context::default(), move || {
+            Some(Store::at(&profile, &profile))
+        });
+        until(&service, |view| view.git_available);
+        let repo = base.join("external-workspace");
+        prepare(&service, &repo);
+        let executable = GitExecutable::discover().expect("native Git fixture");
+        let external = |args: &[&str]| {
+            let mut command = std::process::Command::new(executable.path());
+            let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+            command
+                .current_dir(&repo)
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", null)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                ]);
+            #[cfg(windows)]
+            if let Some(value) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", value);
+            }
+            let output = command.args(args).output().expect("disposable Git fixture");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            service.send(RepositoryAction::Refresh);
+        };
+        std::fs::write(repo.join("index.txt"), "outside edit").expect("working file");
+        external(&["add", "--", "index.txt"]);
+        until(&service, |view| {
+            view.active
+                .as_ref()
+                .and_then(|workspace| workspace.changes)
+                .is_some_and(|counts| counts.staged == 1)
+        });
+        external(&["commit", "-m", "External commit"]);
+        until(&service, |view| {
+            view.changes
+                .as_ref()
+                .is_some_and(|changes| changes.rows.is_empty())
+                && view
+                    .navigation
+                    .as_ref()
+                    .is_some_and(|navigation| navigation.head.is_some())
+        });
+        external(&["switch", "-c", "external-branch"]);
+        until(&service, |view| {
+            view.active
+                .as_ref()
+                .is_some_and(|active| active.checkout == Checkout::Branch("external-branch".into()))
+        });
+        std::fs::rename(&repo, base.join("moved")).expect("move while active");
+        service.send(RepositoryAction::Refresh);
+        until(&service, |view| {
+            view.active.is_none() && view.unavailable.contains(&repo)
+        });
+    }
+
+    #[test]
     fn explicit_trust_switching_refresh_and_restart_use_real_repository_state() {
         let fixture = tempfile::tempdir().expect("isolated profile");
         let base = fixture.path().canonicalize().expect("native path");
@@ -1144,7 +1825,7 @@ mod integration_tests {
         std::fs::write(first.join("external"), b"real change")
             .expect("external working tree event");
         if !view.watching {
-            service.send(RepositoryAction::Focus);
+            service.send(RepositoryAction::Focus(true));
         }
         until(&service, |view| {
             view.active

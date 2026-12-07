@@ -19,7 +19,7 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
 
 ### 1. Environment Setup
 
-Follow [`docs/BUILD.md`](docs/BUILD.md) to install the stable Rust toolchain (`rustc >= 1.95`) and platform graphics headers.
+Follow [`docs/BUILD.md`](docs/BUILD.md) to install the stable Rust toolchain (`rustc >= 1.97.1` validated MSRV), native `git >= 2.45.0`, and platform graphics headers.
 
 ### 2. Branch Naming
 
@@ -55,13 +55,13 @@ cargo build --workspace --release
 If `cargo-deny` is installed locally, also run:
 
 ```bash
-cargo deny check
+cargo deny --locked check
 ```
 
 ### 5. Testing Guidelines
 
 - Place unit tests alongside modules (`#[cfg(test)]`) and cross-crate integration tests in `crates/<crate>/tests/`.
-- For future Git tests (Stage 02+), create isolated temporary directories (`std::env::temp_dir()` / `tempfile`). **Never** run mutating or destructive Git tests against the `gitRUST` repository itself or any real user repository.
+- For Git tests, create isolated temporary directories (`std::env::temp_dir()` / `tempfile`). **Never** run mutating or destructive Git tests against the `gitRUST` repository itself or any real user repository.
 - Headless UI behavior should be tested via `egui::Context::run_ui`, verifying layout stability and ensuring idle frames do not schedule continuous repaints.
 
 ---

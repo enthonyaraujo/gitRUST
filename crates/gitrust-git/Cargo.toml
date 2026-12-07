@@ -10,12 +10,20 @@ publish.workspace = true
 
 [dependencies]
 gitrust-core.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+crossbeam-channel = "0.5.15"
+getrandom = "0.4.3"
 process-wrap = { version = "10.0.2", default-features = false, features = ["std", "process-group", "job-object"] }
 tempfile = "3.27.0"
+trash = { version = "5.4.0", default-features = false, features = ["freedesktop", "coinit_apartmentthreaded"] }
 url = "2.5.9"
+zeroize = "1.9.2"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-rustix = { version = "1.1.6", features = ["fs"] }
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sha2 = "0.11.3"
 
 
 [[bench]]

@@ -68,6 +68,39 @@ impl RepositoryKey {
     pub fn browser(&self) -> String {
         format!("https://github.com/{}", self.slug())
     }
+
+    #[must_use]
+    pub fn branch_browser(&self, branch: &str) -> Option<String> {
+        use std::fmt::Write as _;
+        if branch.is_empty()
+            || branch.len() > 255
+            || branch
+                .split('/')
+                .any(|part| matches!(part, "." | ".." | ""))
+        {
+            return None;
+        }
+        let mut url = format!("{}/tree/", self.browser());
+        for byte in branch.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+                url.push(char::from(byte));
+            } else {
+                write!(url, "%{byte:02X}").ok()?;
+            }
+        }
+        Some(url)
+    }
+
+    #[must_use]
+    pub fn commit_browser(&self, revision: &str) -> Option<String> {
+        (matches!(revision.len(), 40 | 64) && revision.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then(|| format!("{}/commit/{revision}", self.browser()))
+    }
+
+    #[must_use]
+    pub fn pull_browser(&self, number: u64) -> String {
+        format!("{}/pull/{number}", self.browser())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -81,6 +114,7 @@ pub struct Profile {
 pub enum AuthMethod {
     Device,
     Browser,
+    Pat,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -122,7 +156,7 @@ pub enum Connection {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Organization {
     pub login: String,
-    pub installation: u64,
+    pub installation: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -138,6 +172,15 @@ pub struct Repository {
     pub default_branch: String,
     pub can_push: bool,
     pub parent: Option<RepositoryKey>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CloneCatalog {
+    pub account: AccountId,
+    pub generation: u64,
+    pub repositories: Arc<[Repository]>,
+    pub next: Option<u32>,
+    pub notice: Option<Notice>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -178,6 +221,7 @@ pub enum Notice {
     SsoRequired,
     InvalidInput,
     Offline,
+    TlsUnavailable,
     Timeout,
     Cancelled,
     Expired,
@@ -204,6 +248,7 @@ pub enum Notice {
 pub struct View {
     pub client_id: String,
     pub browser_client_id: String,
+    pub pat_saved: bool,
     pub browser_state: BrowserState,
     pub workspace: Option<PathBuf>,
     pub local_repositories: Arc<[RepositoryKey]>,
@@ -217,7 +262,9 @@ pub struct View {
     pub organizations: Arc<[Organization]>,
     pub repositories: Arc<[Repository]>,
     pub repository_page: Option<u32>,
+    pub clone_catalog: Option<CloneCatalog>,
     pub pull_repository: Option<RepositoryKey>,
+    pub pull_filter: PullFilter,
     pub pulls: Arc<[PullRequest]>,
     pub pull_page: Option<u32>,
     pub checks: Option<Arc<[Check]>>,
@@ -270,6 +317,8 @@ pub enum Action {
     Restore {
         device: String,
         browser: String,
+        pat: bool,
+        interactive: bool,
     },
     BrowserSignIn {
         reconnect: Option<AccountId>,
@@ -277,6 +326,10 @@ pub enum Action {
     ReopenBrowser,
     SignIn {
         client_id: String,
+        reconnect: Option<AccountId>,
+    },
+    PersonalToken {
+        token: crate::secrets::SecretString,
         reconnect: Option<AccountId>,
     },
     Cancel,
@@ -287,6 +340,21 @@ pub enum Action {
     Repositories {
         installation: Option<u64>,
         page: u32,
+    },
+    OrganizationRepositories {
+        login: String,
+        page: u32,
+    },
+    CloneCatalog {
+        account: AccountId,
+        generation: u64,
+        page: u32,
+    },
+    CloneFromCatalog {
+        account: AccountId,
+        generation: u64,
+        repository: RepositoryKey,
+        destination: PathBuf,
     },
     Clone {
         repository: RepositoryKey,
@@ -329,6 +397,7 @@ pub enum Action {
         revision: String,
     },
     Open(String),
+    OpenCheck(String),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -363,4 +432,17 @@ pub fn encode_reference(value: &str) -> String {
         }
     }
     encoded
+}
+
+pub const PAT_NAMESPACE: &str = "PersonalAccessToken";
+
+impl AuthMethod {
+    #[must_use]
+    pub const fn authorization_settings(self) -> &'static str {
+        match self {
+            Self::Device => "https://github.com/settings/apps/authorizations",
+            Self::Browser => "https://github.com/settings/applications",
+            Self::Pat => "https://github.com/settings/tokens",
+        }
+    }
 }

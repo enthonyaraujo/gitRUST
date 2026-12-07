@@ -1,9 +1,10 @@
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use gitrust_core::{
     navigation::{
-        BranchBase, BranchComparison, Details, HistoryFile, HistoryRow, Merge, NavigationCommand,
-        NavigationIntent, NavigationNotice, Pagination, Person, Reference, Revision, SignatureKind,
+        BranchBase, BranchComparison, BranchMergePreview, Details, HistoryFile, HistoryResults,
+        HistoryRow, Merge, NavigationCommand, NavigationIntent, NavigationNotice, Pagination,
+        Person, Reference, Revision, SignatureKind,
     },
     workspaces::Activity,
 };
@@ -22,10 +23,13 @@ const HISTORY_LIMIT: u32 = 8_000;
 pub(super) enum Read {
     Summary,
     Page,
+    Search,
     Details,
     Patch,
     Stashes,
     Compare(Reference, String),
+    ComparePatch,
+    MergePreview(Reference, String),
 }
 
 #[derive(Default)]
@@ -72,16 +76,21 @@ impl Coordinator {
         if self.view.activity != Activity::Idle || self.pending.is_some() {
             return;
         }
-        let Some(view) = self
+        if self
             .view
             .navigation
-            .as_mut()
-            .filter(|view| view.version == intent.version)
-        else {
+            .as_ref()
+            .is_none_or(|view| view.version != intent.version)
+            || self.handle_navigation_controls(&intent.command)
+        {
+            return;
+        }
+        let Some(view) = self.view.state.navigation.as_mut() else {
             return;
         };
         let Some(trust) = self
             .view
+            .state
             .active
             .as_ref()
             .and_then(|active| self.trusted.get(&active.path))
@@ -90,67 +99,53 @@ impl Coordinator {
             return;
         };
         let command = match intent.command {
-            NavigationCommand::UseAllRefs(all) => {
-                view.all_refs = all;
-                view.root = anchor(view.head.clone(), &self.navigation.tips, all);
-                reset_history(view, &mut self.navigation);
-                return;
+            NavigationCommand::Search(query) => {
+                Ok((Inspection::HistorySearch(query), Read::Search))
             }
             NavigationCommand::More => {
-                let (Some(root), Some(offset)) = (&view.root, self.navigation.offset) else {
+                let Some((root, offset)) = view.root.as_deref().zip(self.navigation.offset) else {
                     return;
                 };
-                ObjectId::new(root).and_then(|root| {
-                    HistoryPage::new(offset, PAGE_SIZE).map(|page| {
-                        let request = if view.all_refs {
-                            Inspection::RelatedHistory(root, self.navigation.tips.clone(), page)
-                        } else {
-                            Inspection::AnchoredHistory(root, page)
-                        };
-                        (request, Read::Page)
-                    })
-                })
-            }
-            NavigationCommand::Rebase(branch) => {
-                if let Some(remotes) = &self.view.remotes {
-                    self.on_remote(gitrust_core::remotes::RemoteIntent {
-                        version: remotes.version,
-                        action: gitrust_core::remotes::RemoteAction::RebaseLocal(branch),
-                    });
-                }
-                return;
+                history_page(root, offset, view.all_refs, &self.navigation.tips)
+                    .map(|inspection| (inspection, Read::Page))
             }
             NavigationCommand::ListStash => {
                 view.stashes = None;
                 view.notice = None;
                 Ok((Inspection::Stashes, Read::Stashes))
             }
-            NavigationCommand::Compare(branch) => {
-                view.comparison = None;
-                view.notice = None;
-                let Some(head) = view.head.clone() else {
-                    return;
-                };
-                ObjectId::new(&head).and_then(|id| {
-                    tip(&branch).map(|tip| {
-                        (
-                            Inspection::CompareBranches(id, tip),
-                            Read::Compare(branch, head),
-                        )
-                    })
-                })
+            command @ (NavigationCommand::Compare(_)
+            | NavigationCommand::ComparePatch(_)
+            | NavigationCommand::PreviewMerge(_)) => {
+                self.view.dirty = true;
+                comparison_read(view, command)
             }
             NavigationCommand::Details(id, parent) => {
                 view.patch = None;
                 pair(&id, parent.as_deref())
                     .map(|(id, parent)| (Inspection::CommitDetails(id, parent), Read::Details))
             }
+            NavigationCommand::PatchOptions(id, parent, path, options) => {
+                view.patch = None;
+                patch_inspection(
+                    view.details.as_deref(),
+                    &id,
+                    parent.as_deref(),
+                    path,
+                    options,
+                )
+                .map(|inspection| (inspection, Read::Patch))
+            }
             NavigationCommand::Patch(id, parent, path) => {
                 view.patch = None;
-                pair(&id, parent.as_deref()).and_then(|(id, parent)| {
-                    RepoPath::new(path)
-                        .map(|path| (Inspection::CommitPatch(id, parent, path), Read::Patch))
-                })
+                patch_inspection(
+                    view.details.as_deref(),
+                    &id,
+                    parent.as_deref(),
+                    path,
+                    gitrust_core::changes::DiffOptions::default(),
+                )
+                .map(|inspection| (inspection, Read::Patch))
             }
             write => {
                 self.navigate_write(trust, write);
@@ -159,8 +154,53 @@ impl Coordinator {
         };
         match command {
             Ok((inspection, read)) => self.read_navigation(trust, inspection, read),
-            Err(error) => view.notice = Some(failure(&error)),
+            Err(error) => {
+                view.notice = Some(failure(&error));
+                self.view.dirty = true;
+            }
         }
+    }
+
+    fn handle_navigation_controls(&mut self, command: &NavigationCommand) -> bool {
+        let Some(view) = self.view.state.navigation.as_mut() else {
+            return false;
+        };
+        match command {
+            NavigationCommand::Amend(id) => {
+                if view.head.as_ref() == Some(id)
+                    && let Some(changes) = &self.view.state.changes
+                {
+                    self.on_changes(gitrust_core::changes::ChangesIntent {
+                        version: changes.version,
+                        command: gitrust_core::changes::ChangesCommand::LoadAmend,
+                    });
+                }
+            }
+            NavigationCommand::ClearSearch => {
+                view.search_results = None;
+                view.details = None;
+                view.patch = None;
+                self.view.dirty = true;
+            }
+            NavigationCommand::UseAllRefs(all) => {
+                if view.all_refs != *all {
+                    view.all_refs = *all;
+                    view.root = anchor(view.head.clone(), &self.navigation.tips, *all);
+                    reset_history(view, &mut self.navigation);
+                    self.view.dirty = true;
+                }
+            }
+            NavigationCommand::Rebase(branch) => {
+                if let Some(remotes) = &self.view.remotes {
+                    self.on_remote(gitrust_core::remotes::RemoteIntent {
+                        version: remotes.version,
+                        action: gitrust_core::remotes::RemoteAction::RebaseLocal(branch.clone()),
+                    });
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn navigate_write(&mut self, trust: TrustedRepository, write: NavigationCommand) {
@@ -172,14 +212,42 @@ impl Coordinator {
                 source(base).map(|base| RefMutation::Create(name, base))
             }
             NavigationCommand::Switch(branch) => tip(&branch).map(RefMutation::Switch),
+            NavigationCommand::CheckoutDetached(id) => {
+                ObjectId::new(&id).map(RefMutation::CheckoutDetached)
+            }
+            NavigationCommand::StashAndSwitch(branch) => {
+                tip(&branch).map(RefMutation::StashAndSwitch)
+            }
             NavigationCommand::Rename(branch, name) => {
                 tip(&branch).map(|branch| RefMutation::Rename(branch, name))
             }
             NavigationCommand::Delete(branch) => tip(&branch).map(RefMutation::Delete),
+            NavigationCommand::ForceDelete(branch) => tip(&branch).map(RefMutation::ForceDelete),
+            NavigationCommand::CreateTag {
+                name,
+                commit,
+                annotation,
+                author,
+            } => ObjectId::new(&commit)
+                .map(|id| RefMutation::CreateTag(name, id, annotation, author)),
+            NavigationCommand::DeleteTag(tag) => ObjectId::new(&tag.object).and_then(|id| {
+                ReferenceName::new(&tag.name)
+                    .map(|name| RefMutation::DeleteTag(RefTip { name, id }))
+            }),
             NavigationCommand::Merge(branch, author) => {
                 tip(&branch).map(|branch| RefMutation::Merge(branch, author))
             }
-            NavigationCommand::Stash => Ok(RefMutation::Stash),
+            NavigationCommand::MergeReviewed(head, branch, author) => ObjectId::new(&head)
+                .and_then(|head| {
+                    tip(&branch).map(|branch| RefMutation::MergeReviewed(head, branch, author))
+                }),
+            NavigationCommand::Stash(message) => Ok(RefMutation::Stash(message)),
+            NavigationCommand::StashApply { index, expected_id } => ObjectId::new(&expected_id)
+                .map(|expected_id| RefMutation::StashApply { index, expected_id }),
+            NavigationCommand::StashPop { index, expected_id } => ObjectId::new(&expected_id)
+                .map(|expected_id| RefMutation::StashPop { index, expected_id }),
+            NavigationCommand::StashDrop { index, expected_id } => ObjectId::new(&expected_id)
+                .map(|expected_id| RefMutation::StashDrop { index, expected_id }),
             NavigationCommand::Squash(branch, author) => {
                 tip(&branch).map(|branch| RefMutation::Squash(branch, author))
             }
@@ -192,6 +260,12 @@ impl Coordinator {
                 .clone()
                 .map(RefMutation::Abort)
                 .ok_or(GitError::StaleSnapshot),
+            NavigationCommand::AbortConfirmed => Ok(RefMutation::AbortConfirmed),
+            NavigationCommand::CherryPick(id) => ObjectId::new(&id).map(RefMutation::CherryPick),
+            NavigationCommand::Revert(id) => ObjectId::new(&id).map(RefMutation::Revert),
+            NavigationCommand::ContinueSequencer(kind) => Ok(RefMutation::ContinueSequencer(kind)),
+            NavigationCommand::SkipSequencer(kind) => Ok(RefMutation::SkipSequencer(kind)),
+            NavigationCommand::AbortSequencer(kind) => Ok(RefMutation::AbortSequencer(kind)),
             _ => return,
         };
         let command = match command {
@@ -231,6 +305,9 @@ impl Coordinator {
                 Err(ref error) => failure(error),
                 _ => NavigationNotice::Failed,
             });
+            if let Some(view) = &mut self.view.navigation {
+                view.stashes = None;
+            }
             self.debounce.0 = None;
             self.inspect(trust, true);
             return;
@@ -238,11 +315,17 @@ impl Coordinator {
         self.view.activity = Activity::Idle;
         if let Ok(TaskValue::WorkspaceNavigation(summary)) = outcome {
             let (navigation, remotes) = *summary;
+            let head_commit = navigation.head_commit.clone();
             self.update_summary(navigation);
             self.update_remotes(remotes);
+            self.set_head_commit(head_commit);
             self.sync_github_workspace();
             self.finish_github_clone();
+            self.complete_commit_push();
             return;
+        }
+        if matches!(operation, Operation::NavigationRead(Read::Summary)) {
+            self.cancel_commit_push();
         }
         let Some(view) = &mut self.view.navigation else {
             return;
@@ -265,40 +348,36 @@ impl Coordinator {
                     (None, None) => Pagination::End,
                 };
             }
+            Ok(TaskValue::HistorySearch(commits, truncated)) => {
+                set_search_results(view, &commits, truncated);
+            }
             Ok(TaskValue::Stashes(entries)) => view.stashes = Some(entries.into()),
-            Ok(TaskValue::BranchComparison(ahead, behind)) => {
-                if let Operation::NavigationRead(Read::Compare(branch, head)) = operation {
-                    view.comparison = Some(BranchComparison {
+            Ok(TaskValue::CompareDetails(details)) => {
+                set_comparison_details(view, details, operation);
+            }
+            Ok(TaskValue::MergePreview(preview)) => {
+                if let Operation::NavigationRead(Read::MergePreview(branch, head)) = operation {
+                    view.merge_preview = Some(BranchMergePreview {
                         branch,
                         head,
-                        ahead,
-                        behind,
+                        clean: preview.clean,
+                        conflicts: preview.conflicts,
                     });
                 }
             }
             Ok(TaskValue::CommitDetails(detail)) => {
-                view.details = Some(Arc::new(Details {
-                    revision: revision(&detail.commit),
-                    committer: person(&detail.commit.committer),
-                    message: String::from_utf8_lossy(&detail.commit.message).into_owned(),
-                    signature: detail.commit.signing.map(|signature| match signature {
-                        CommitSignature::OpenPgp => SignatureKind::OpenPgp,
-                        CommitSignature::Ssh => SignatureKind::Ssh,
-                        CommitSignature::Other => SignatureKind::Other,
-                    }),
-                    parent: detail.parent.map(|id| id.as_str().to_owned()),
-                    files: detail
-                        .files
-                        .into_iter()
-                        .map(|file| HistoryFile {
-                            path: file.path,
-                            previous: file.previous,
-                            lines: file.lines,
-                        })
-                        .collect(),
-                }));
+                view.details = Some(Arc::new(history_details(detail)));
             }
-            Ok(TaskValue::Change(patch)) => view.patch = Some(Arc::new(patch.display())),
+            Ok(TaskValue::Change(patch)) => {
+                let patch = Some(Arc::new(patch.display()));
+                if matches!(operation, Operation::NavigationRead(Read::ComparePatch)) {
+                    if let Some(comparison) = &mut view.comparison {
+                        comparison.patch = patch;
+                    }
+                } else {
+                    view.patch = patch;
+                }
+            }
             Err(ref error) => {
                 view.notice = Some(failure(error));
                 if matches!(operation, Operation::NavigationRead(Read::Page)) {
@@ -333,6 +412,11 @@ impl Coordinator {
         view.version = self.navigation.version;
         view.identity = self.navigation.identity;
         view.busy = false;
+        view.worktree_dirty = self
+            .changes
+            .status
+            .as_ref()
+            .is_some_and(|status| !status.entries.is_empty());
         let upstream = summary
             .refs
             .branches
@@ -371,7 +455,24 @@ impl Coordinator {
                 occupied: branch.occupied,
             })
             .collect();
+        let mut tags = std::collections::BTreeMap::<String, Vec<_>>::new();
+        for tag in summary.tags {
+            if let Some(commit) = tag.commit {
+                let name = tag.name.as_bytes();
+                let label =
+                    String::from_utf8_lossy(name.strip_prefix(b"refs/tags/").unwrap_or(name));
+                tags.entry(commit.as_str().to_owned()).or_default().push(
+                    gitrust_core::navigation::Tag {
+                        name: Arc::from(name),
+                        label: label.into_owned(),
+                        object: tag.id.as_str().to_owned(),
+                    },
+                );
+            }
+        }
+        view.tags = Arc::new(tags);
         view.comparison = None;
+        view.merge_preview = None;
         view.author = summary.author;
         view.merge = match summary.merge {
             MergeState::Active(source, unresolved) => Merge::Active {
@@ -379,6 +480,7 @@ impl Coordinator {
                 unresolved,
                 can_abort: self.navigation.abort.is_some(),
             },
+            MergeState::Sequencer(kind, unresolved) => Merge::Sequencer { kind, unresolved },
             MergeState::Other => Merge::Incompatible,
             MergeState::None => {
                 self.navigation.abort = None;
@@ -388,6 +490,125 @@ impl Coordinator {
         view.notice = self.navigation.message.take().or(view.notice);
         self.view.navigation = Some(view);
     }
+}
+
+fn comparison_read(
+    view: &mut gitrust_core::navigation::NavigationView,
+    command: NavigationCommand,
+) -> Result<(Inspection, Read), GitError> {
+    match command {
+        NavigationCommand::Compare(branch) => {
+            view.comparison = None;
+            view.notice = None;
+            let head = view.head.clone().ok_or(GitError::StaleSnapshot)?;
+            ObjectId::new(&head).and_then(|id| {
+                tip(&branch).map(|tip| {
+                    (
+                        Inspection::CompareDetails(id, tip),
+                        Read::Compare(branch, head),
+                    )
+                })
+            })
+        }
+        NavigationCommand::ComparePatch(path) => {
+            view.notice = None;
+            let comparison = view.comparison.as_mut().ok_or(GitError::StaleSnapshot)?;
+            comparison.patch = None;
+            comparison_patch(comparison, path).map(|inspection| (inspection, Read::ComparePatch))
+        }
+        NavigationCommand::PreviewMerge(branch) => {
+            view.merge_preview = None;
+            view.notice = None;
+            let head = view.head.clone().ok_or(GitError::StaleSnapshot)?;
+            ObjectId::new(&head).and_then(|id| {
+                tip(&branch).map(|tip| {
+                    (
+                        Inspection::MergePreview(id, tip),
+                        Read::MergePreview(branch, head),
+                    )
+                })
+            })
+        }
+        _ => Err(GitError::InvalidArgument("comparison command")),
+    }
+}
+
+fn set_comparison_details(
+    view: &mut gitrust_core::navigation::NavigationView,
+    details: gitrust_git::ComparisonDetails,
+    operation: Operation,
+) {
+    if let Operation::NavigationRead(Read::Compare(branch, head)) = operation {
+        view.comparison = Some(BranchComparison {
+            branch,
+            head,
+            ahead: details.ahead,
+            behind: details.behind,
+            ahead_commits: details.ahead_commits.iter().map(revision).collect(),
+            behind_commits: details.behind_commits.iter().map(revision).collect(),
+            files: details.files.into_iter().map(history_file).collect(),
+            patch: None,
+        });
+    }
+}
+
+fn history_details(detail: gitrust_git::CommitDetails) -> Details {
+    Details {
+        revision: revision(&detail.commit),
+        committer: person(&detail.commit.committer),
+        message: String::from_utf8_lossy(&detail.commit.message).into_owned(),
+        signature: detail.commit.signing.map(|signature| match signature {
+            CommitSignature::OpenPgp => SignatureKind::OpenPgp,
+            CommitSignature::Ssh => SignatureKind::Ssh,
+            CommitSignature::Other => SignatureKind::Other,
+        }),
+        parent: detail.parent.map(|id| id.as_str().to_owned()),
+        files: detail.files.into_iter().map(history_file).collect(),
+    }
+}
+
+fn set_search_results(
+    view: &mut gitrust_core::navigation::NavigationView,
+    commits: &[CommitInfo],
+    truncated: bool,
+) {
+    let rows = commits
+        .iter()
+        .map(|commit| HistoryRow {
+            revision: revision(commit),
+            node: 0,
+            edges: Vec::new(),
+        })
+        .collect();
+    view.search_results = Some(HistoryResults {
+        rows: Arc::new(rows),
+        truncated,
+    });
+    view.details = None;
+    view.patch = None;
+    view.notice = None;
+}
+
+fn history_file(file: gitrust_git::CommitFile) -> HistoryFile {
+    HistoryFile {
+        path: file.path,
+        previous: file.previous,
+        lines: file.lines,
+    }
+}
+
+fn comparison_patch(comparison: &BranchComparison, path: PathBuf) -> Result<Inspection, GitError> {
+    let file = comparison
+        .files
+        .iter()
+        .find(|file| file.path == path)
+        .ok_or(GitError::StaleSnapshot)?;
+    Ok(Inspection::ComparePatch {
+        head: ObjectId::new(&comparison.head)?,
+        tip: tip(&comparison.branch)?,
+        path: RepoPath::new(path)?,
+        previous_path: file.previous.clone().map(RepoPath::new).transpose()?,
+    })
 }
 
 fn default_branch(
@@ -451,7 +672,46 @@ fn reset_history(view: &mut gitrust_core::navigation::NavigationView, state: &mu
     };
     view.details = None;
     view.patch = None;
+    view.search_results = None;
     state.lanes.clear();
+}
+
+fn history_page(
+    root: &str,
+    offset: u32,
+    all_refs: bool,
+    tips: &Arc<[ObjectId]>,
+) -> Result<Inspection, GitError> {
+    let root = ObjectId::new(root)?;
+    let page = HistoryPage::new(offset, PAGE_SIZE)?;
+    Ok(if all_refs {
+        Inspection::RelatedHistory(root, tips.clone(), page)
+    } else {
+        Inspection::AnchoredHistory(root, page)
+    })
+}
+
+fn patch_inspection(
+    details: Option<&Details>,
+    id: &str,
+    parent: Option<&str>,
+    path: PathBuf,
+    options: gitrust_core::changes::DiffOptions,
+) -> Result<Inspection, GitError> {
+    let file = details
+        .filter(|details| details.revision.id == id && details.parent.as_deref() == parent)
+        .and_then(|details| details.files.iter().find(|file| file.path == path))
+        .ok_or(GitError::StaleSnapshot)?;
+    let (id, parent) = pair(id, parent)?;
+    Ok(Inspection::CommitPatchOptions {
+        id,
+        parent,
+        paths: (
+            RepoPath::new(path)?,
+            file.previous.clone().map(RepoPath::new).transpose()?,
+        ),
+        options,
+    })
 }
 
 fn pair(id: &str, parent: Option<&str>) -> Result<(ObjectId, Option<ObjectId>), GitError> {
@@ -560,14 +820,26 @@ fn empty_lane(lanes: &mut Vec<Option<String>>) -> usize {
 fn notice(outcome: NavigationOutcome) -> NavigationNotice {
     match outcome {
         NavigationOutcome::BranchUpdated => NavigationNotice::BranchUpdated,
+        NavigationOutcome::TagsUpdated => NavigationNotice::TagsUpdated,
         NavigationOutcome::Integrated => NavigationNotice::Integrated,
         NavigationOutcome::FastForward => NavigationNotice::FastForward,
         NavigationOutcome::MergePending => NavigationNotice::MergePending,
         NavigationOutcome::SquashStaged => NavigationNotice::SquashStaged,
         NavigationOutcome::SquashConflicts => NavigationNotice::SquashConflicts,
         NavigationOutcome::Stashed => NavigationNotice::Stashed,
+        NavigationOutcome::StashedAndSwitched => NavigationNotice::StashedAndSwitched,
+        NavigationOutcome::StashedSwitchBlocked => NavigationNotice::StashedSwitchBlocked,
+        NavigationOutcome::StashApplied => NavigationNotice::StashApplied,
+        NavigationOutcome::StashPopped => NavigationNotice::StashPopped,
+        NavigationOutcome::StashDropped => NavigationNotice::StashDropped,
+        NavigationOutcome::StashConflicts => NavigationNotice::StashConflicts,
         NavigationOutcome::MergeCommitted => NavigationNotice::MergeCommitted,
         NavigationOutcome::MergeAborted => NavigationNotice::MergeAborted,
+        NavigationOutcome::SequencerCompleted(kind) => NavigationNotice::SequencerCompleted(kind),
+        NavigationOutcome::SequencerPending => NavigationNotice::SequencerPending,
+        NavigationOutcome::SequencerContinued => NavigationNotice::SequencerContinued,
+        NavigationOutcome::SequencerSkipped => NavigationNotice::SequencerSkipped,
+        NavigationOutcome::SequencerAborted => NavigationNotice::SequencerAborted,
     }
 }
 

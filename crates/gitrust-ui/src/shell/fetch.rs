@@ -1,5 +1,6 @@
 use egui::{Context, Response, Ui};
 use gitrust_core::{remotes::RemoteNotice, workspaces::RepositoryAction};
+use std::time::Duration;
 
 use super::ManagerUi;
 use crate::{
@@ -54,12 +55,13 @@ impl ManagerUi {
         let remote = self.fetch_target()?;
         let (icon, title, detail) = match self.fetch {
             FetchState::Fetching { started } => {
-                ui.ctx().request_repaint();
                 let elapsed = ui.input(|input| input.time) - started;
-                #[allow(clippy::cast_possible_truncation)]
-                let angle = (elapsed.rem_euclid(1.0) * std::f64::consts::TAU) as f32;
+                let (icon, delay) = fetch_animation(elapsed, self.reduce_motion);
+                if delay != Duration::MAX {
+                    ui.ctx().request_repaint_after(delay);
+                }
                 (
-                    Icon::SyncRotating(angle),
+                    icon,
                     format!("{} {}", l.local("Fetching", "Buscando"), remote.name),
                     l.local("Hang on…", "Aguarde…").to_owned(),
                 )
@@ -97,5 +99,39 @@ impl ManagerUi {
             self.start_fetch(ui.ctx());
         }
         Some(response)
+    }
+}
+
+fn fetch_animation(elapsed: f64, reduce_motion: bool) -> (Icon, Duration) {
+    if reduce_motion {
+        let delay = if elapsed < 0.4 {
+            Duration::from_secs_f64(0.4 - elapsed.max(0.0))
+        } else {
+            Duration::MAX
+        };
+        return (Icon::Sync, delay);
+    }
+    let speed = 30.0;
+    let fraction = (elapsed.rem_euclid(1.0) * speed).floor() / speed;
+    #[allow(clippy::cast_possible_truncation)]
+    let angle = (fraction * std::f64::consts::TAU) as f32;
+    (
+        Icon::SyncRotating(angle),
+        Duration::from_secs_f64(1.0 / speed),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fetch_animation_caps_repaints_and_respects_reduced_motion() {
+        let (icon, delay) = fetch_animation(0.1, false);
+        assert!(matches!(icon, Icon::SyncRotating(_)));
+        assert_eq!(delay, Duration::from_secs_f64(1.0 / 30.0));
+        let (icon, delay) = fetch_animation(0.6, true);
+        assert!(matches!(icon, Icon::Sync));
+        assert_eq!(delay, Duration::MAX);
     }
 }

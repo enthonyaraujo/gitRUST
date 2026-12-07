@@ -1,7 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fmt,
-    fs::{self, File},
+    fmt, fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
@@ -9,12 +8,16 @@ use std::{
 use directories::ProjectDirs;
 use gitrust_core::{
     github::{AccountId, AuthMethod},
-    workspaces::{Appearance, Locale, MAX_RECENT_REPOSITORIES, Preferences, RecentRepositories},
+    workspaces::{
+        Appearance, IntegrationPreferences, Locale, MAX_RECENT_REPOSITORIES, Preferences,
+        RecentRepositories, WorkspaceLayout,
+    },
 };
 
 const MAGIC: &[u8; 4] = b"GTRS";
 const VERSION: u8 = 1;
 const MAX_BYTES: usize = 1024 * 1024;
+const MAX_RUNTIME_LOG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 16 * 1024;
 const PLATFORM: u8 = if cfg!(windows) { 2 } else { 1 };
 
@@ -145,8 +148,23 @@ impl Store {
     /// # Errors
     /// Returns a storage error if the log cannot be saved.
     pub fn save_runtime_log(&self, log: &str) -> Result<PathBuf, StorageError> {
+        static RUNTIME_LOG_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = RUNTIME_LOG_WRITE
+            .try_lock()
+            .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        profile_directory(self.recent.parent().ok_or(StorageError::Invalid)?, true)?;
         let folder = self.recent.with_file_name("logs");
-        replace_file(&folder.join("runtime.log"), log.as_bytes())?;
+        let current = folder.join("runtime.log");
+        let mut previous = read_prefix(&current, MAX_RUNTIME_LOG_BYTES + 1)?.unwrap_or_default();
+        let entry = &log.as_bytes()[..log.floor_char_boundary(MAX_RUNTIME_LOG_BYTES)];
+        if previous.len() + entry.len() > MAX_RUNTIME_LOG_BYTES {
+            previous.truncate(MAX_RUNTIME_LOG_BYTES);
+            replace_file(&folder.join("runtime.log.1"), &previous)?;
+            previous.clear();
+        }
+        previous.extend_from_slice(entry);
+        replace_file(&current, &previous)?;
         Ok(folder)
     }
 
@@ -158,8 +176,16 @@ impl Store {
         let Some(bytes) = read(&self.preferences)? else {
             return Ok(Preferences::default());
         };
-        let [appearance, language, first, second] = body(&bytes, b'P')? else {
+        let [appearance, language, first, second, flags @ ..] = body(&bytes, b'P')? else {
             return Err(StorageError::Invalid);
+        };
+        let (reduce_motion, underline_links, auto_fetch_minutes) = match flags {
+            [] => (false, false, 0),
+            [motion @ (0 | 1), links @ (0 | 1)] => (*motion == 1, *links == 1, 0),
+            [motion @ (0 | 1), links @ (0 | 1), lo, hi] => {
+                (*motion == 1, *links == 1, u16::from_le_bytes([*lo, *hi]))
+            }
+            _ => return Err(StorageError::Invalid),
         };
         let appearance = match appearance {
             0 => Appearance::System,
@@ -173,13 +199,17 @@ impl Store {
             _ => return Err(StorageError::Invalid),
         };
         let scale_percent = u16::from_le_bytes([*first, *second]);
-        if !(100..=200).contains(&scale_percent) {
+        if !(100..=200).contains(&scale_percent) || auto_fetch_minutes > Preferences::MAX_AUTO_FETCH
+        {
             return Err(StorageError::Invalid);
         }
         Ok(Preferences {
             appearance,
             locale,
             scale_percent,
+            reduce_motion,
+            underline_links,
+            auto_fetch_minutes,
         })
     }
 
@@ -188,7 +218,9 @@ impl Store {
     /// # Errors
     /// Rejects invalid preferences or an unsupported existing format.
     pub fn save_preferences(&self, value: Preferences) -> Result<(), StorageError> {
-        if !(100..=200).contains(&value.scale_percent) {
+        if !(100..=200).contains(&value.scale_percent)
+            || value.auto_fetch_minutes > Preferences::MAX_AUTO_FETCH
+        {
             return Err(StorageError::Invalid);
         }
         let mut bytes = header(b'P');
@@ -202,7 +234,137 @@ impl Store {
             Locale::Portuguese => 1,
         });
         bytes.extend(value.scale_percent.to_le_bytes());
+        bytes.extend([
+            u8::from(value.reduce_motion),
+            u8::from(value.underline_links),
+        ]);
+        bytes.extend(value.auto_fetch_minutes.to_le_bytes());
         write_atomic(&self.preferences, &bytes)
+    }
+
+    /// Load clamped layout values for the previous interactive window.
+    ///
+    /// # Errors
+    /// Rejects unsupported or malformed records.
+    pub fn load_layout(&self) -> Result<WorkspaceLayout, StorageError> {
+        let Some(bytes) = read(&self.preferences.with_file_name("layout.bin"))? else {
+            return Ok(WorkspaceLayout::default());
+        };
+        let mut raw = body(&bytes, b'L')?;
+        let width = take_u16(&mut raw)?;
+        let height = take_u16(&mut raw)?;
+        let sidebar = take_u16(&mut raw)?;
+        let [maximized @ (0 | 1), split @ (0 | 1), position @ ..] = raw else {
+            return Err(StorageError::Invalid);
+        };
+        let position = match position {
+            [] => None,
+            [a, b, c, d] => Some([u16::from_le_bytes([*a, *b]), u16::from_le_bytes([*c, *d])]),
+            _ => return Err(StorageError::Invalid),
+        };
+        Ok(WorkspaceLayout {
+            width,
+            height,
+            sidebar: (sidebar != 0).then_some(sidebar),
+            maximized: *maximized == 1,
+            position,
+            split_diff: *split == 1,
+        }
+        .clamped())
+    }
+
+    /// Atomically save the last interactive window and workspace layout.
+    ///
+    /// # Errors
+    /// Returns a profile or filesystem error.
+    pub fn save_layout(&self, layout: WorkspaceLayout) -> Result<(), StorageError> {
+        let layout = layout.clamped();
+        let mut bytes = header(b'L');
+        bytes.extend(layout.width.to_le_bytes());
+        bytes.extend(layout.height.to_le_bytes());
+        bytes.extend(layout.sidebar.unwrap_or(0).to_le_bytes());
+        bytes.extend([u8::from(layout.maximized), u8::from(layout.split_diff)]);
+        if let Some([x, y]) = layout.position {
+            bytes.extend(x.to_le_bytes());
+            bytes.extend(y.to_le_bytes());
+        }
+        write_atomic(&self.preferences.with_file_name("layout.bin"), &bytes)
+    }
+
+    /// Load external tool overrides. Profiles created before integrations use discovery.
+    ///
+    /// # Errors
+    /// Rejects malformed paths or an unsupported profile.
+    pub fn load_integrations(&self) -> Result<IntegrationPreferences, StorageError> {
+        let Some(bytes) = read(&self.preferences.with_file_name("integrations.bin"))? else {
+            return Ok(IntegrationPreferences::default());
+        };
+        let mut raw = body(&bytes, b'I')?;
+        let mut take = || {
+            let len = usize::from(take_u16(&mut raw)?);
+            let (data, rest) = raw.split_at_checked(len).ok_or(StorageError::Invalid)?;
+            raw = rest;
+            if data.is_empty() {
+                return Ok(None);
+            }
+            let path = decode_path(data)?;
+            if !path.is_absolute() || data.len() > MAX_PATH_BYTES {
+                return Err(StorageError::Invalid);
+            }
+            Ok(Some(path))
+        };
+        let editor = take()?;
+        let terminal = take()?;
+        if !raw.is_empty() {
+            return Err(StorageError::Invalid);
+        }
+        Ok(IntegrationPreferences { editor, terminal })
+    }
+
+    /// Atomically save explicit desktop integrations alongside appearance preferences.
+    ///
+    /// # Errors
+    /// Rejects relative, oversized or invalid application paths.
+    pub fn save_integrations(&self, value: &IntegrationPreferences) -> Result<(), StorageError> {
+        let mut bytes = header(b'I');
+        for path in [&value.editor, &value.terminal] {
+            if let Some(path) = path {
+                if !path.is_absolute() {
+                    return Err(StorageError::Invalid);
+                }
+                let encoded = encode_path(path)?;
+                decode_path(&encoded)?;
+                push_github_path(&mut bytes, &encoded)?;
+            } else {
+                bytes.extend([0, 0]);
+            }
+        }
+        write_atomic(&self.preferences.with_file_name("integrations.bin"), &bytes)
+    }
+
+    /// Read whether the profile has a saved PAT account.
+    ///
+    /// # Errors
+    /// Returns a profile error for malformed markers.
+    pub fn pat_saved(&self) -> Result<bool, StorageError> {
+        let Some(raw) = read(&self.recent.with_file_name("pat.bin"))? else {
+            return Ok(false);
+        };
+        match body(&raw, b'T')? {
+            [0] => Ok(false),
+            [1] => Ok(true),
+            _ => Err(StorageError::Invalid),
+        }
+    }
+
+    /// Persist a public restoration marker without writing any secret.
+    ///
+    /// # Errors
+    /// Returns a profile error when the marker cannot be written.
+    pub fn save_pat_marker(&self, saved: bool) -> Result<(), StorageError> {
+        let mut bytes = header(b'T');
+        bytes.push(u8::from(saved));
+        write_atomic(&self.recent.with_file_name("pat.bin"), &bytes)
     }
 
     /// Read public client identifiers and method-specific workspace associations.
@@ -239,6 +401,7 @@ impl Store {
                 match tag {
                     0 => AuthMethod::Device,
                     1 if !browser.is_empty() => AuthMethod::Browser,
+                    2 => AuthMethod::Pat,
                     _ => return Err(StorageError::Invalid),
                 }
             };
@@ -287,6 +450,7 @@ impl Store {
             bytes.push(match id.method {
                 AuthMethod::Device => 0,
                 AuthMethod::Browser if !browser.is_empty() => 1,
+                AuthMethod::Pat => 2,
                 AuthMethod::Browser => return Err(StorageError::Invalid),
             });
         }
@@ -477,22 +641,81 @@ fn take_u16(input: &mut &[u8]) -> Result<u16, StorageError> {
 }
 
 fn read(path: &Path) -> Result<Option<Vec<u8>>, StorageError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+    let content = read_prefix(path, MAX_BYTES + 1)?;
+    if content
+        .as_ref()
+        .is_some_and(|bytes| bytes.len() > MAX_BYTES)
+    {
+        return Err(StorageError::Invalid);
+    }
+    Ok(content)
+}
+
+fn read_prefix(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, StorageError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let file = {
+        use rustix::fs::{Mode, OFlags, openat};
+        let parent = path.parent().ok_or(StorageError::Invalid)?;
+        let name = path.file_name().ok_or(StorageError::Invalid)?;
+        let directory = match profile_directory(parent, false) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        match openat(&directory, name, flags, Mode::empty()) {
+            Ok(file) => fs::File::from(file),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(rustix::io::Errno::LOOP) => return Err(StorageError::Invalid),
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
     };
-    if !metadata.file_type().is_file() {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let file = {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if !profile_file(&metadata) {
+            return Err(StorageError::Invalid);
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(OPEN_REPARSE_POINT);
+        }
+        options.open(path)?
+    };
+    if !profile_file(&file.metadata()?) {
         return Err(StorageError::Invalid);
     }
-    let file = File::open(path)?;
     let mut bytes = Vec::new();
-    file.take(u64::try_from(MAX_BYTES + 1).map_err(|_| StorageError::Invalid)?)
+    file.take(u64::try_from(limit).map_err(|_| StorageError::Invalid)?)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_BYTES {
-        return Err(StorageError::Invalid);
-    }
     Ok(Some(bytes))
+}
+
+fn profile_file(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.nlink() != 1 {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const REPARSE_POINT: u32 = 0x0000_0400;
+        if metadata.file_attributes() & REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
@@ -506,14 +729,56 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
 
 fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     let parent = path.parent().ok_or(StorageError::Invalid)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let directory = profile_directory(parent, true)?;
+    #[cfg(target_os = "linux")]
+    let anchored_parent = {
+        use std::os::fd::AsRawFd as _;
+        PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+    };
+    #[cfg(target_os = "linux")]
+    let parent = anchored_parent.as_path();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fs::create_dir_all(parent)?;
+    let target = parent.join(path.file_name().ok_or(StorageError::Invalid)?);
+    match fs::symlink_metadata(&target) {
+        Ok(metadata) if !profile_file(&metadata) => return Err(StorageError::Invalid),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
-    file.persist(path).map_err(|e| e.error)?;
-    #[cfg(unix)]
-    File::open(parent)?.sync_all()?;
+    file.persist(target).map_err(|e| e.error)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    directory.sync_all()?;
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    fs::File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn profile_directory(path: &Path, create: bool) -> io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, fchmod, open};
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+
+    if create {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let directory = fs::File::from(open(path, flags, Mode::empty())?);
+    let metadata = directory.metadata()?;
+    if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if create && metadata.mode() & 0o777 != 0o700 {
+        fchmod(&directory, Mode::RUSR | Mode::WUSR | Mode::XUSR)?;
+    }
+    Ok(directory)
 }
 
 #[cfg(unix)]
@@ -563,6 +828,213 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preferences_migrate_both_legacy_layouts_and_validate_fetch_limits() {
+        let parent = tempfile::tempdir().expect("fixture profile");
+        let store = Store::at(parent.path(), parent.path());
+        let preferences = Preferences {
+            appearance: Appearance::Dark,
+            locale: Locale::Portuguese,
+            scale_percent: 125,
+            ..Preferences::default()
+        };
+        let legacy = header(b'P');
+        let fixture = |flags: &[u8]| {
+            let mut bytes = legacy.clone();
+            bytes.extend([2, 1, 125, 0]);
+            bytes.extend(flags);
+            fs::write(&store.preferences, &bytes).expect("legacy profile");
+        };
+        fixture(&[]);
+        assert_eq!(
+            store.load_preferences().expect("initial format"),
+            preferences
+        );
+        fixture(&[1, 1]);
+        let old = Preferences {
+            reduce_motion: true,
+            underline_links: true,
+            ..preferences
+        };
+        assert_eq!(store.load_preferences().expect("accessibility format"), old);
+        let opt_in = Preferences {
+            auto_fetch_minutes: Preferences::MAX_AUTO_FETCH,
+            ..old
+        };
+        store
+            .save_preferences(opt_in)
+            .expect("write supported limit");
+        assert_eq!(store.load_preferences().expect("current format"), opt_in);
+        assert!(matches!(
+            store.save_preferences(Preferences {
+                auto_fetch_minutes: Preferences::MAX_AUTO_FETCH + 1,
+                ..old
+            }),
+            Err(StorageError::Invalid)
+        ));
+        assert_eq!(store.load_preferences().expect("last valid value"), opt_in);
+        fixture(&[1, 1, 255, 255]);
+        assert!(matches!(
+            store.load_preferences(),
+            Err(StorageError::Invalid)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlinked_profile_files_are_rejected_on_read_and_replacement() {
+        let parent = tempfile::tempdir().expect("isolation");
+        let outside = parent.path().join("outside");
+        let profile = parent.path().join("profile");
+        let store = Store::at(&profile, &profile);
+        store
+            .save_preferences(Preferences::default())
+            .expect("create the profile");
+        fs::rename(&store.preferences, &outside).expect("separate fixture data");
+        let original = fs::read(&outside).expect("original preference bytes");
+        fs::hard_link(&outside, &store.preferences).expect("fixture link");
+        assert!(matches!(
+            store.load_preferences(),
+            Err(StorageError::Invalid)
+        ));
+        assert!(matches!(
+            store.save_preferences(Preferences::default()),
+            Err(StorageError::Invalid)
+        ));
+        assert_eq!(
+            fs::read(&outside).expect("unaltered external file"),
+            original
+        );
+    }
+
+    #[test]
+    fn workspace_layout_round_trips_clamped_sizes_and_modes() {
+        let root = tempfile::tempdir().expect("profile");
+        let store = Store::at(root.path(), root.path());
+        assert_eq!(
+            store.load_layout().expect("default"),
+            WorkspaceLayout::default()
+        );
+        let layout = WorkspaceLayout {
+            width: 1,
+            height: u16::MAX,
+            maximized: true,
+            position: Some([120, 80]),
+            sidebar: Some(900),
+            split_diff: true,
+        };
+        store.save_layout(layout).expect("saved geometry");
+        assert_eq!(
+            store.load_layout().expect("restored geometry"),
+            WorkspaceLayout {
+                width: 1024,
+                height: 4320,
+                maximized: true,
+                position: Some([120, 80]),
+                sidebar: Some(450),
+                split_diff: true,
+            }
+        );
+    }
+
+    #[test]
+    fn integration_overrides_round_trip_alongside_old_preferences() {
+        let root = tempfile::tempdir().expect("profile");
+        let store = Store::at(root.path(), root.path());
+        let prefs = Preferences {
+            appearance: Appearance::Dark,
+            ..Preferences::default()
+        };
+        store
+            .save_preferences(prefs)
+            .expect("legacy preference data");
+        assert_eq!(
+            store.load_integrations().expect("migration"),
+            IntegrationPreferences::default()
+        );
+        let overrides = IntegrationPreferences {
+            editor: Some(root.path().join("editor with spaces")),
+            terminal: None,
+        };
+        store
+            .save_integrations(&overrides)
+            .expect("persist overrides");
+        assert_eq!(store.load_integrations().expect("overrides"), overrides);
+        assert_eq!(
+            store
+                .load_preferences()
+                .expect("preserved legacy appearance"),
+            prefs
+        );
+        assert!(matches!(
+            store.save_integrations(&IntegrationPreferences {
+                editor: Some("relative".into()),
+                terminal: None,
+            }),
+            Err(StorageError::Invalid)
+        ));
+    }
+
+    #[test]
+    fn runtime_log_rotates_at_two_mib_and_replaces_the_previous_archive() {
+        let root = tempfile::tempdir().expect("profile");
+        let store = Store::at(root.path(), root.path());
+        let first = "x".repeat(MAX_RUNTIME_LOG_BYTES);
+        let folder = store.save_runtime_log(&first).expect("first log");
+        let current = folder.join("runtime.log");
+        let archive = folder.join("runtime.log.1");
+        assert!(!archive.exists());
+        store.save_runtime_log("second\n").expect("rotate log");
+        assert_eq!(fs::read(&archive).expect("archive"), first.as_bytes());
+        assert_eq!(fs::read(&current).expect("current"), b"second\n");
+        let oversized = "✓".repeat(MAX_RUNTIME_LOG_BYTES);
+        store
+            .save_runtime_log(&oversized)
+            .expect("truncate oversized entry");
+        let latest = fs::read_to_string(&current).expect("valid UTF-8 log");
+        assert!(latest.len() <= MAX_RUNTIME_LOG_BYTES);
+        assert_eq!(fs::read(&archive).expect("new archive"), b"second\n");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn profile_files_reject_symlinks_and_profile_directories_are_private() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let root = tempfile::tempdir().expect("fixture profile");
+        let profile = root.path().join("profile");
+        let store = Store::at(&profile, &profile);
+        store
+            .save_preferences(Preferences::default())
+            .expect("preferences");
+        assert_eq!(
+            fs::metadata(&profile)
+                .expect("profile mode")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let marker = root.path().join("marker");
+        fs::write(&marker, b"1").expect("marker");
+        symlink(&marker, profile.join("welcome-v1")).expect("file link");
+        assert!(matches!(
+            store.welcome_completed(),
+            Err(StorageError::Invalid)
+        ));
+        assert!(matches!(
+            store.complete_welcome(),
+            Err(StorageError::Invalid)
+        ));
+        let link = root.path().join("profile-link");
+        symlink(&profile, &link).expect("directory link");
+        assert!(Store::at(&link, &link).load_preferences().is_err());
+        assert!(
+            Store::at(&link, &link)
+                .save_preferences(Preferences::default())
+                .is_err()
+        );
+    }
+
+    #[test]
     fn profile_round_trips_only_local_choices_and_keeps_mru_order() {
         let root = tempfile::tempdir().expect("profile");
         let store = || Store::at(&root.path().join("config"), &root.path().join("data"));
@@ -578,6 +1050,9 @@ mod tests {
             appearance: Appearance::Dark,
             locale: Locale::Portuguese,
             scale_percent: 150,
+            reduce_motion: true,
+            underline_links: true,
+            auto_fetch_minutes: 10,
         };
         let mut recent = RecentRepositories::default();
         for path in ["one", "two", "one"] {

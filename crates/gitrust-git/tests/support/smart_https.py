@@ -55,10 +55,16 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         body = self.read_body()
-        output = subprocess.run(
+        host_env = {
+            key: os.environ[key]
+            for key in ("SYSTEMROOT", "WINDIR")
+            if os.name == "nt" and key in os.environ
+        }
+        result = subprocess.run(
             [sys.argv[1], "http-backend"], input=body, capture_output=True,
             env={
-                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                **host_env,
+                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                 "GIT_PROJECT_ROOT": os.getcwd(), "GIT_HTTP_EXPORT_ALL": "1",
                 "GIT_PROTOCOL": self.headers.get("Git-Protocol", ""),
                 "REQUEST_METHOD": self.command, "PATH_INFO": url.path,
@@ -67,8 +73,12 @@ class Handler(BaseHTTPRequestHandler):
                 "CONTENT_TYPE": self.headers.get("Content-Type", ""),
             },
             check=False,
-        ).stdout
-        headers, _, response = output.partition(b"\r\n\r\n")
+        )
+        if result.returncode:
+            sys.stderr.buffer.write(result.stderr)
+            self.send_error(500, "Fixture Git backend failed")
+            return
+        headers, _, response = result.stdout.partition(b"\r\n\r\n")
         headers = [line.decode("latin1").split(":", 1) for line in headers.split(b"\r\n") if b":" in line]
         status = next((int(value.split()[0]) for key, value in headers if key == "Status"), 200)
         self.send_response(status)

@@ -1,6 +1,11 @@
+#[path = "image_diff.rs"]
+mod image_diff;
+
 use std::collections::BTreeSet;
 
-use gitrust_core::changes::{ChangePreview, PatchRow, PatchSelection};
+use gitrust_core::changes::{
+    ChangePreview, DiffOptions, PartialActions, PatchRow, PatchSelection, bidi_control,
+};
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -222,7 +227,7 @@ impl<'a> Diff<'a> {
 fn patch_rows(preview: &ChangePreview, mode: DiffMode) -> &[PatchRow] {
     match mode {
         DiffMode::Unified => &preview.unified,
-        DiffMode::Split => &preview.split,
+        DiffMode::Split => preview.split_rows(),
     }
 }
 
@@ -277,7 +282,7 @@ fn selection_at(source: Diff<'_>, mode: DiffMode, index: usize) -> [Option<Patch
     let Diff::Real(preview) = source else {
         return [None; 2];
     };
-    if !preview.partial {
+    if preview.partial == PartialActions::None {
         return [None; 2];
     }
     match patch_rows(preview, mode)[index] {
@@ -306,15 +311,153 @@ fn swap_if(mut cells: [Cell<'_>; 2], swap: bool) -> [Cell<'_>; 2] {
 }
 
 #[derive(Debug, Default)]
+struct DiffSearch {
+    focus: bool,
+    query: String,
+    applied: String,
+    rows: Vec<usize>,
+    selected: usize,
+    scroll: Option<usize>,
+    input_id: Option<(Id, DiffMode, usize)>,
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct DiffView {
     #[cfg(test)]
     visible: Range<usize>,
     copied: bool,
     focus_on_open: bool,
     active: Option<(Id, DiffMode)>,
+    search: Option<DiffSearch>,
+    selection_anchor: Option<PatchSelection>,
+    discard_request: Option<PatchSelection>,
+    images: image_diff::ImageDiff,
 }
 
 impl DiffView {
+    pub(crate) fn open_search(&mut self) -> bool {
+        if self.active.is_none() {
+            return false;
+        }
+        self.search.get_or_insert_with(DiffSearch::default).focus = true;
+        true
+    }
+
+    pub(crate) fn option_controls(
+        ui: &mut Ui,
+        preview: &ChangePreview,
+        l: Language,
+    ) -> Option<DiffOptions> {
+        use gitrust_core::changes::ChangeSide;
+        if preview.binary || preview.key.side == ChangeSide::Conflict {
+            return None;
+        }
+        let mut options = preview.options;
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(
+                &mut options.ignore_whitespace,
+                l.local("Hide whitespace", "Ocultar espaços em branco"),
+            );
+            if ui
+                .add_enabled(
+                    options.context < 120,
+                    egui::Button::new(l.local("Expand context", "Expandir contexto")),
+                )
+                .clicked()
+            {
+                options.context = options.context.saturating_add(20).min(120);
+            }
+            if options.context != 3
+                && ui
+                    .small_button(l.local("Reset context", "Redefinir contexto"))
+                    .clicked()
+            {
+                options.context = 3;
+            }
+        });
+        (options != preview.options).then_some(options)
+    }
+
+    fn search_bar(
+        &mut self,
+        ui: &mut Ui,
+        id: Id,
+        source: Diff<'_>,
+        mode: DiffMode,
+        l: Language,
+        p: Palette,
+    ) {
+        let open = ui
+            .button(l.local("Find in diff", "Buscar no diff"))
+            .clicked()
+            || ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::F));
+        if open {
+            self.search.get_or_insert_with(DiffSearch::default).focus = true;
+        }
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let count = source.count(mode);
+        let source_key = match source {
+            Diff::Real(preview) => std::ptr::from_ref(preview) as usize,
+            _ => count,
+        };
+        let key = (id, mode, source_key);
+        let mut close = false;
+        ui.horizontal_wrapped(|ui| {
+            let field = components::search(ui, id.with("diff-search"), l, p, &mut search.query);
+            if std::mem::take(&mut search.focus) {
+                field.request_focus();
+            }
+            if search.input_id != Some(key) || search.applied != search.query {
+                search.input_id = Some(key);
+                search.applied.clone_from(&search.query);
+                search.rows.clear();
+                if !search.query.is_empty() {
+                    search.rows.extend((0..count).filter(|&row| {
+                        source
+                            .row(mode, row)
+                            .iter()
+                            .any(|cell| cell.text.contains(&search.query))
+                    }));
+                }
+                search.selected = 0;
+                search.scroll = search.rows.first().copied();
+            }
+            if !search.rows.is_empty() {
+                let previous = ui
+                    .small_button("↑")
+                    .on_hover_text(l.local("Previous match", "Ocorrência anterior"))
+                    .clicked();
+                let next = ui
+                    .small_button("↓")
+                    .on_hover_text(l.local("Next match", "Próxima ocorrência"))
+                    .clicked()
+                    || field.has_focus()
+                        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+                if previous || next {
+                    let count = search.rows.len();
+                    search.selected =
+                        (search.selected + if previous { count - 1 } else { 1 }) % count;
+                    search.scroll = Some(search.rows[search.selected]);
+                }
+                ui.label(format!("{} / {}", search.selected + 1, search.rows.len()));
+            } else if !search.query.is_empty() {
+                ui.label(l.local("No matches", "Nenhuma ocorrência"));
+            }
+            close = ui.small_button(l.text(Text::Close)).clicked()
+                || field.has_focus()
+                    && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        });
+        if close {
+            self.search = None;
+        }
+    }
+
+    pub(crate) fn take_discard_request(&mut self) -> Option<PatchSelection> {
+        self.discard_request.take()
+    }
+
     pub(crate) fn focus_on_open(&mut self) {
         self.focus_on_open = true;
     }
@@ -385,6 +528,18 @@ impl DiffView {
         let mut copy = commit_path.is_some_and(|path| {
             commit_diff_header(ui, path, mode, l, p, self.copied, source.count(*mode) > 0)
         });
+        if let Diff::Real(preview) = source {
+            if preview.has_bidi {
+                ui.colored_label(p.warning, l.local(
+                    "Bidirectional Unicode controls detected. Inspect this text for Trojan Source.",
+                    "Controles Unicode bidirecionais detectados. Revise o texto para identificar Trojan Source.",
+                ));
+            }
+            if let Some(media) = &preview.media {
+                self.images.show(ui, media, l, p);
+                return;
+            }
+        }
         if source.count(*mode) == 0 {
             self.active = None;
             self.copied = false;
@@ -400,6 +555,7 @@ impl DiffView {
             copy = diff_toolbar(ui, mode, l, p, self.copied);
         }
         self.active = Some((id, *mode));
+        self.search_bar(ui, id, source, *mode, l, p);
         if *mode == DiffMode::Split {
             split_header(ui, l, p, (ui.available_width() / 2.0).floor());
         }
@@ -443,6 +599,12 @@ impl DiffView {
                     scroll = scroll.scroll_offset(offset);
                 }
             }
+            if let Some(row) = self.search.as_mut().and_then(|search| search.scroll.take()) {
+                #[allow(clippy::cast_precision_loss)]
+                let offset = LINE_HEIGHT * row as f32;
+                scroll = scroll.vertical_scroll_offset(offset);
+            }
+            let syntax = matches!(source, Diff::Real(preview) if preview.key.path.extension().is_some_and(|extension| extension == "rs"));
             let area = scroll.show_viewport(ui, |ui, viewport| {
                 let pane = (viewport.width() / 2.0).floor().max(1.0);
                 let split_overflow = (GUTTER + text_width - pane).max(0.0);
@@ -475,8 +637,32 @@ impl DiffView {
                             .layout(Layout::left_to_right(Align::Center)),
                     );
                     row_ui.spacing_mut().item_spacing.x = 0.0;
-                    render_row(&mut row_ui, cells, mode, width, offset, l, p);
-                    if let Some(selection) = selection.as_deref_mut() {
+                    render_row(&mut row_ui, cells, mode, width, offset, l, p, syntax);
+                    if self.search.as_ref().is_some_and(|search| search.rows.binary_search(&index).is_ok()) {
+                        row_ui.painter().rect_stroke(row, 0.0, egui::Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+                    }
+                    let left = row.left() + GUTTER;
+                    let text_rect = Rect::from_min_max(egui::pos2(left.min(row.right()), row.top()), row.max);
+                    let text_response = row_ui.interact(text_rect, row_ui.scope_id().with("diff-context"), Sense::click());
+                    text_response.context_menu(|ui| {
+                        if ui.button(l.local("Copy line", "Copiar linha")).clicked() {
+                            let text = cells.iter().filter(|cell| cell.tone != Tone::Missing)
+                                .map(|cell| cell.text).collect::<Vec<_>>().join("\n");
+                            ui.ctx().copy_text(text);
+                            ui.close();
+                        }
+                        if ui.button(l.text(Text::CopyFullDiff)).clicked() {
+                            ui.ctx().copy_text(copy_diff(source));
+                            ui.close();
+                        }
+                        if ui.button(l.local("Find in diff", "Buscar no diff")).clicked() {
+                            self.search.get_or_insert_with(DiffSearch::default).focus = true;
+                            ui.close();
+                        }
+                    });
+                    if let Some(selection) = selection.as_deref_mut()
+                        && let Diff::Real(preview) = source
+                    {
                         for (side, item) in
                             selection_at(source, mode, index).into_iter().enumerate()
                         {
@@ -486,14 +672,28 @@ impl DiffView {
                                 } else {
                                     row.center().x
                                 };
-                                patch_checkbox(
-                                    &mut row_ui,
-                                    selection,
-                                    item,
-                                    egui::pos2(left + 3.0, y),
-                                    l,
-                                    p,
+                                let selected = selection.contains(&item);
+                                let checkbox = patch_checkbox(
+                                    &mut row_ui, selected, item, egui::pos2(left + 3.0, y), l, p,
                                 );
+                                if checkbox.clicked() {
+                                    let shift = row_ui.input(|input| input.modifiers.shift);
+                                    update_patch_selection(preview, selection, &mut self.selection_anchor, item, shift);
+                                }
+                                if preview.partial == PartialActions::Worktree
+                                {
+                                    checkbox.context_menu(|ui| {
+                                        let label = if item.line.is_some() {
+                                            l.local("Discard line…", "Descartar linha…")
+                                        } else {
+                                            l.local("Discard hunk…", "Descartar trecho…")
+                                        };
+                                        if ui.button(label).clicked() {
+                                            self.discard_request = Some(item);
+                                            ui.close();
+                                        }
+                                    });
+                                }
                             }
                         }
                     }
@@ -531,13 +731,12 @@ impl DiffView {
 
 fn patch_checkbox(
     ui: &mut Ui,
-    selection: &mut BTreeSet<PatchSelection>,
+    selected: bool,
     item: PatchSelection,
     position: egui::Pos2,
     l: Language,
     p: Palette,
-) {
-    let selected = selection.contains(&item);
+) -> egui::Response {
     let label = if item.line.is_some() {
         l.local("Select line", "Selecionar linha")
     } else {
@@ -572,9 +771,50 @@ fn patch_checkbox(
             egui::Stroke::new(1.3, p.background),
         ));
     }
-    if response.on_hover_text(label).clicked() && !selection.remove(&item) {
-        selection.insert(item);
+    response.on_hover_text(label)
+}
+
+fn update_patch_selection(
+    preview: &ChangePreview,
+    selection: &mut BTreeSet<PatchSelection>,
+    anchor: &mut Option<PatchSelection>,
+    item: PatchSelection,
+    shift: bool,
+) {
+    let include = !selection.contains(&item);
+    let spanning = shift && !selection.is_empty() && item.line.is_some();
+    let previous = anchor.filter(|_| spanning).unwrap_or(item);
+    let start = previous.min(item);
+    let end = previous.max(item);
+    let set = |selection: &mut BTreeSet<PatchSelection>, choice, include| {
+        if include {
+            selection.insert(choice);
+        } else {
+            selection.remove(&choice);
+        }
+    };
+    for hunk in start.hunk..=end.hunk {
+        let Some(data) = preview.hunks.get(hunk) else {
+            continue;
+        };
+        let lines = data
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.old.is_some() != line.new.is_some())
+            .map(|(line, _)| PatchSelection {
+                hunk,
+                line: Some(line),
+            });
+        for choice in lines.clone() {
+            if item.line.is_none() || (start..=end).contains(&choice) {
+                set(selection, choice, include);
+            }
+        }
+        let all = lines.into_iter().all(|choice| selection.contains(&choice));
+        set(selection, PatchSelection { hunk, line: None }, all);
     }
+    *anchor = item.line.map(|_| item);
 }
 
 fn keyboard_scroll(ui: &Ui, offset: egui::Vec2) -> Option<egui::Vec2> {
@@ -601,6 +841,7 @@ fn rows_in_view(viewport: Rect, count: usize) -> Range<usize> {
     first.min(count)..last.min(count)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_row(
     ui: &mut Ui,
     [a, b]: [Cell<'_>; 2],
@@ -609,17 +850,48 @@ fn render_row(
     offset: f32,
     l: Language,
     p: Palette,
+    syntax: bool,
 ) {
     if mode == DiffMode::Split && a.tone != Tone::Hunk {
-        render_cell(ui, a, [a.number, None], width / 2.0, false, offset, l, p);
-        render_cell(ui, b, [None, b.number], width / 2.0, false, offset, l, p);
+        render_cell(
+            ui,
+            a,
+            [a.number, None],
+            width / 2.0,
+            false,
+            offset,
+            l,
+            p,
+            syntax,
+        );
+        render_cell(
+            ui,
+            b,
+            [None, b.number],
+            width / 2.0,
+            false,
+            offset,
+            l,
+            p,
+            syntax,
+        );
     } else {
         let numbers = match a.tone {
             Tone::Plain => [a.number, b.number],
             Tone::Added => [None, a.number],
             _ => [a.number, None],
         };
-        render_cell(ui, a, numbers, width, mode == DiffMode::Unified, 0.0, l, p);
+        render_cell(
+            ui,
+            a,
+            numbers,
+            width,
+            mode == DiffMode::Unified,
+            0.0,
+            l,
+            p,
+            syntax,
+        );
     }
 }
 
@@ -781,6 +1053,7 @@ fn render_cell(
     offset: f32,
     l: Language,
     p: Palette,
+    syntax: bool,
 ) {
     let (background, tone, edit) = cell.tone.colors(p);
     let (rect, _) = ui.allocate_exact_size(vec2(width, LINE_HEIGHT), egui::Sense::hover());
@@ -825,18 +1098,41 @@ fn render_cell(
             }
             let mut column = 0;
             let has_tabs = cell.text.contains('\t');
-            let mut append = |text, background| {
+            let mut append = |text, highlight| {
                 let text = expand_tabs(text, has_tabs.then_some(&mut column));
-                job.append(
-                    &text,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: code(),
-                        color: tone,
-                        background,
-                        ..Default::default()
-                    },
-                );
+                let text = if text.chars().any(bidi_control) {
+                    Cow::Owned(
+                        text.chars()
+                            .map(|ch| if bidi_control(ch) { '�' } else { ch })
+                            .collect(),
+                    )
+                } else {
+                    text
+                };
+                let mut part = |value, color| {
+                    job.append(
+                        value,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: code(),
+                            color,
+                            background: highlight,
+                            ..Default::default()
+                        },
+                    );
+                };
+                if syntax && cell.tone != Tone::Hunk {
+                    let surface = if highlight == Color32::TRANSPARENT {
+                        background
+                    } else {
+                        highlight
+                    };
+                    for (value, kind) in crate::syntax::tokens(&text) {
+                        part(value, kind.color(surface, tone));
+                    }
+                } else {
+                    part(&text, tone);
+                }
             };
             if let Some((start, end)) = cell.edit {
                 append(&cell.text[..start], Color32::TRANSPARENT);
@@ -1179,5 +1475,190 @@ mod refinement_tests {
             }
         }
         assert!(found);
+    }
+}
+
+#[cfg(test)]
+mod advanced_tests {
+    use super::*;
+    use egui::{Context, Event, RawInput};
+
+    #[test]
+    fn ctrl_f_focuses_incremental_search_and_indexes_matches_once() {
+        let ctx = Context::default();
+        let p = Palette::for_theme(egui::Theme::Light);
+        let mut view = DiffView::default();
+        let mut mode = DiffMode::Unified;
+        let mut render = |events| {
+            let mut output = ctx.run_ui(
+                RawInput {
+                    events,
+                    ..RawInput::default()
+                },
+                |ui| {
+                    view.show(
+                        ui,
+                        Id::unique("find-test"),
+                        Diff::Stress(100),
+                        &mut mode,
+                        Language::English,
+                        p,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+        };
+        render(Vec::new());
+        render(vec![Event::Key {
+            key: Key::F,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }]);
+        render(vec![Event::Text("find nothing".into())]);
+        let search = view.search.as_ref().expect("Ctrl+F opens diff search");
+        assert_eq!(search.applied, "find nothing");
+        assert_eq!(search.rows, [] as [usize; 0]);
+    }
+}
+
+#[cfg(test)]
+mod patch_selection_tests {
+    use super::*;
+    use gitrust_core::changes::{ChangeKey, ChangeSide, PatchHunk, PatchLine};
+
+    #[test]
+    fn hunk_and_line_checks_stay_in_sync_and_shift_selection_crosses_hunks() {
+        let hunk = PatchHunk {
+            header: String::new(),
+            lines: (1..=3)
+                .map(|line| PatchLine {
+                    old: (line != 3).then_some(line),
+                    new: (line != 1).then_some(line),
+                    text: String::new(),
+                    newline: true,
+                })
+                .collect(),
+        };
+        let patch = ChangePreview {
+            key: ChangeKey {
+                path: "tracked".into(),
+                side: ChangeSide::Unstaged,
+            },
+            text: String::new(),
+            binary: false,
+            media: None,
+            options: DiffOptions::default(),
+            has_bidi: false,
+            hunks: vec![hunk.clone(), hunk],
+            metadata: Vec::new(),
+            unified: Vec::new(),
+            split: std::sync::OnceLock::new(),
+            columns: 0,
+            partial: PartialActions::Worktree,
+        };
+        let header = |hunk| PatchSelection { hunk, line: None };
+        let line = |hunk, index| PatchSelection {
+            hunk,
+            line: Some(index),
+        };
+        let mut anchor = None;
+        let mut selected = BTreeSet::new();
+        update_patch_selection(&patch, &mut selected, &mut anchor, header(0), false);
+        assert_eq!(
+            selected,
+            BTreeSet::from([header(0), line(0, 0), line(0, 2)])
+        );
+        update_patch_selection(&patch, &mut selected, &mut anchor, line(0, 0), false);
+        assert_eq!(selected, BTreeSet::from([line(0, 2)]));
+        update_patch_selection(&patch, &mut selected, &mut anchor, line(0, 0), false);
+        assert_eq!(
+            selected,
+            BTreeSet::from([header(0), line(0, 0), line(0, 2)])
+        );
+        update_patch_selection(&patch, &mut selected, &mut anchor, line(1, 2), true);
+        assert_eq!(
+            selected,
+            BTreeSet::from([
+                header(0),
+                header(1),
+                line(0, 0),
+                line(0, 2),
+                line(1, 0),
+                line(1, 2)
+            ])
+        );
+        update_patch_selection(&patch, &mut selected, &mut anchor, header(1), false);
+        assert_eq!(
+            selected,
+            BTreeSet::from([header(0), line(0, 0), line(0, 2)])
+        );
+    }
+}
+
+#[cfg(test)]
+mod context_menu_tests {
+    use super::*;
+
+    fn text_position(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(value) if value.galley.job.text.contains(text) => {
+                Some(value.pos + vec2(4.0, 5.0))
+            }
+            egui::Shape::Vec(items) => items.iter().find_map(|item| text_position(item, text)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn diff_line_context_menu_shows_copy_and_find() {
+        let ctx = egui::Context::default();
+        let mut view = DiffView::default();
+        let mut mode = DiffMode::Unified;
+        let mut render = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 400.0))),
+                    ..egui::RawInput::default()
+                },
+                |ui| {
+                    view.show(
+                        ui,
+                        Id::unique("test-diff-menu"),
+                        Diff::Stress(32),
+                        &mut mode,
+                        Language::English,
+                        Palette::for_theme(egui::Theme::Dark),
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let _ = render(Vec::new());
+        let pos = render(Vec::new())
+            .iter()
+            .find_map(|shape| text_position(&shape.shape, "cache.lookup"))
+            .expect("visible diff text");
+        let _ = render(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = render(vec![egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Secondary,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        let shapes = render(Vec::new());
+        for name in ["Copy line", Language::English.text(Text::CopyFullDiff)] {
+            assert!(
+                shapes
+                    .iter()
+                    .any(|shape| text_position(&shape.shape, name).is_some()),
+                "{name}"
+            );
+        }
     }
 }

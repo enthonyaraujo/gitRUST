@@ -18,6 +18,7 @@ This directory records significant architectural decisions made in **gitRUST**, 
 | [ADR-0010](0010-branches-history-and-merge.md) | Branches, history, and merge | Proposed | 05 |
 | [ADR-0011](0011-remote-operations.md) | Explicit network operations and authentication | Proposed | 06 |
 | [ADR-0012](0012-github-integration.md) | Native GitHub App integration | Proposed | 07 |
+| [ADR-0013](0013-native-browser-oauth.md) | Native GitHub OAuth browser authorization *(public `v1.0.0` release adopts secretless Device Flow + PAT; follow-up ADR planned in Wave 5)* | Proposed | 07.1 |
 
 ## Lifecycle States
 
