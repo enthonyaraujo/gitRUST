@@ -1,0 +1,47 @@
+#ifndef AppVersion
+  #define AppVersion "1.0.0"
+#endif
+
+[Setup]
+AppId={{8F6C3E4A-2B9D-4C1E-9A7B-5D8E1F2A3B4C}
+AppName=gitRUST
+AppVersion={#AppVersion}
+AppVerName=gitRUST {#AppVersion}
+AppPublisher=Enthony Araujo
+AppPublisherURL=https://github.com/enthonyaraujo/gitRUST
+AppSupportURL=https://github.com/enthonyaraujo/gitRUST/issues
+AppUpdatesURL=https://github.com/enthonyaraujo/gitRUST/releases
+DefaultDirName={autopf}\gitRUST
+DefaultGroupName=gitRUST
+AllowNoIcons=yes
+LicenseFile=..\..\LICENSE
+OutputDir=..\..\dist\windows
+OutputBaseFilename=gitrust-{#AppVersion}-windows-x86_64-setup
+SetupIconFile=..\..\dist\windows\gitrust.ico
+UninstallDisplayIcon={app}\gitrust.exe
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[Files]
+Source: "..\..\target\release\gitrust.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\gitRUST"; Filename: "{app}\gitrust.exe"
+Name: "{group}\{cm:UninstallProgram,gitRUST}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\gitRUST"; Filename: "{app}\gitrust.exe"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\gitrust.exe"; Description: "{cm:LaunchProgram,gitRUST}"; Flags: nowait postinstall skipifsilent
