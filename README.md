@@ -4,6 +4,12 @@ A fast, native desktop Git client written 100% in Rust with [`egui`](https://git
 
 No Electron, no WebView, no JavaScript, and no telemetry. Built with **Linux (Wayland and X11)** as Tier 1, with cross-platform Windows and macOS builds verified in CI.
 
+## Preview
+
+| Dark | Light | GitHub Desktop |
+| :---: | :---: | :---: |
+| <img src="docs/screenshots/dark.png" alt="gitRUST dark theme" width="100%"> | <img src="docs/screenshots/light.png" alt="gitRUST light theme" width="100%"> | <img src="docs/screenshots/github-desktop.png" alt="gitRUST GitHub Desktop theme" width="100%"> |
+
 ## Highlights
 
 - **Native performance:** Single process, event-driven rendering (`< 1%` idle CPU, `<= 100 MB` idle USS, `< 30 MB` stripped binary).
