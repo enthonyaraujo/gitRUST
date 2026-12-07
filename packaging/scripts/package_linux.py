@@ -412,6 +412,8 @@ def build_appimage(
         squash_path = tmp_path / "gitrust.squashfs"
         populate_appdir(stage_dir, appdir, epoch)
 
+        mksquashfs_env = os.environ.copy()
+        mksquashfs_env.pop("SOURCE_DATE_EPOCH", None)
         subprocess.run(
             [
                 mksquashfs,
@@ -430,6 +432,7 @@ def build_appimage(
                 "1",
             ],
             check=True,
+            env=mksquashfs_env,
         )
 
         with output_path.open("wb") as out:
