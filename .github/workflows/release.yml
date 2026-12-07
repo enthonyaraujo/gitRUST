@@ -1,0 +1,348 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      package_release:
+        description: "Package release revision number"
+        required: false
+        default: "1"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  APPIMAGE_RUNTIME_URL: "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64"
+  APPIMAGE_RUNTIME_SHA256: "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+
+jobs:
+  verify:
+    name: Release Gate & Metadata Validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux desktop headers and metadata validators
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            desktop-file-utils \
+            appstream
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy across workspace and all targets
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit and integration tests
+        env:
+          GITRUST_REQUIRE_HTTPS_FIXTURE: "1"
+        run: cargo test --locked --workspace --no-fail-fast
+
+      - name: Run cargo-deny (licenses, advisories, bans, sources)
+        uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2
+        with:
+          arguments: --locked
+
+      - name: Validate Linux desktop and AppStream metadata
+        run: |
+          desktop-file-validate packaging/linux/gitrust.desktop
+          appstreamcli validate --pedantic --no-net packaging/linux/io.github.enthonyaraujo.gitrust.metainfo.xml
+
+  package-linux:
+    name: Build Reproducible Linux Tier 1 Packages
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            desktop-file-utils \
+            appstream \
+            rpm \
+            squashfs-tools
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Verify release tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_version="${GITHUB_REF_NAME#v}"
+          cargo_version="$(python3 -c 'from pathlib import Path; import sys; sys.path.insert(0, "packaging/scripts"); from package_linux import read_workspace_version; print(read_workspace_version(Path(".")))')"
+          if [[ "$tag_version" != "$cargo_version" ]]; then
+            echo "error: tag version ($tag_version) does not match Cargo.toml ($cargo_version)" >&2
+            exit 1
+          fi
+
+      - name: Build optimized Linux release binary
+        run: cargo build --locked --workspace --release
+
+      - name: Verify binary size budget (<= 30 MB)
+        shell: bash
+        run: |
+          set -euo pipefail
+          size="$(stat -c %s target/release/gitrust)"
+          echo "Release binary size: ${size} bytes"
+          test "$size" -le 30000000
+
+      - name: Download and verify pinned AppImage Type-2 runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/appimage-runtime
+          curl -fsSL "$APPIMAGE_RUNTIME_URL" -o /tmp/appimage-runtime/runtime-x86_64
+          echo "${APPIMAGE_RUNTIME_SHA256}  /tmp/appimage-runtime/runtime-x86_64" | sha256sum -c -
+          chmod 0755 /tmp/appimage-runtime/runtime-x86_64
+
+      - name: Assemble Linux packages twice and verify identical SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          pkg_release="${{ inputs.package_release || '1' }}"
+          python3 packaging/scripts/package_linux.py \
+            --binary target/release/gitrust \
+            --output-dir dist/run-1 \
+            --release "$pkg_release" \
+            --formats tarball deb rpm appimage \
+            --appimage-runtime /tmp/appimage-runtime/runtime-x86_64 \
+            --require-validators
+          python3 packaging/scripts/package_linux.py \
+            --binary target/release/gitrust \
+            --output-dir dist/run-2 \
+            --release "$pkg_release" \
+            --formats tarball deb rpm appimage \
+            --appimage-runtime /tmp/appimage-runtime/runtime-x86_64 \
+            --require-validators
+          diff -u dist/run-1/SHA256SUMS dist/run-2/SHA256SUMS
+          (cd dist/run-1 && sha256sum -c SHA256SUMS)
+
+          next_release="$((pkg_release + 1))"
+          python3 packaging/scripts/package_linux.py \
+            --binary target/release/gitrust \
+            --output-dir dist/upgrade-check \
+            --release "$next_release" \
+            --formats deb rpm \
+            --require-validators
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-x86_64-release
+          path: dist/run-1/*
+          if-no-files-found: error
+
+      - name: Upload upgrade verification packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-x86_64-upgrade-check
+          path: dist/upgrade-check/*
+          if-no-files-found: error
+
+  verify-ubuntu-deb:
+    name: Verify Ubuntu .deb Install, Upgrade & Uninstall
+    needs: package-linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-x86_64-release
+          path: dist/release
+
+      - name: Download upgrade packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-x86_64-upgrade-check
+          path: dist/upgrade
+
+      - name: Run clean install, launch, upgrade, and uninstall in Ubuntu 26.04 container
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$PWD/dist:/work:ro" \
+            ubuntu:26.04 \
+            bash -euo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y /work/release/gitrust_*.deb
+              gitrust --version
+              gitrust --help >/dev/null
+              test -f /usr/share/applications/gitrust.desktop
+              test -f /usr/share/metainfo/io.github.enthonyaraujo.gitrust.metainfo.xml
+              test -f /usr/share/doc/gitrust/copyright
+              test -f /usr/share/doc/gitrust/licenses/ring/LICENSE
+              test -f /usr/share/doc/gitrust/licenses/fonts/epaint_default_fonts/UFL.txt
+              apt-get install -y /work/upgrade/gitrust_*.deb
+              gitrust --version
+              apt-get purge -y gitrust
+              test ! -e /usr/bin/gitrust
+            '
+
+  verify-fedora-rpm:
+    name: Verify Fedora .rpm Install, Upgrade & Uninstall
+    needs: package-linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-x86_64-release
+          path: dist/release
+
+      - name: Download upgrade packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-x86_64-upgrade-check
+          path: dist/upgrade
+
+      - name: Run clean install, launch, upgrade, and uninstall in Fedora 44 container
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$PWD/dist:/work:ro" \
+            fedora:44 \
+            bash -euo pipefail -c '
+              dnf install -y /work/release/gitrust-*.rpm
+              gitrust --version
+              gitrust --help >/dev/null
+              test -f /usr/share/applications/gitrust.desktop
+              test -f /usr/share/metainfo/io.github.enthonyaraujo.gitrust.metainfo.xml
+              test -f /usr/share/licenses/gitrust/LICENSE
+              test -f /usr/share/licenses/gitrust/ring/LICENSE
+              test -f /usr/share/licenses/gitrust/fonts/epaint_default_fonts/UFL.txt
+              dnf upgrade -y /work/upgrade/gitrust-*.rpm
+              gitrust --version
+              dnf remove -y gitrust
+              test ! -e /usr/bin/gitrust
+            '
+
+  verify-portable:
+    name: Verify Portable Tarball, AppImage & Checksums
+    needs: package-linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-x86_64-release
+          path: dist/release
+
+      - name: Verify SHA256SUMS, tarball, and AppImage extract-and-run
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist/release && sha256sum -c SHA256SUMS)
+          mkdir -p /tmp/tarball-check
+          tar -xzf dist/release/gitrust-*-linux-x86_64.tar.gz -C /tmp/tarball-check
+          /tmp/tarball-check/gitrust-*-linux-x86_64/bin/gitrust --version
+          chmod +x dist/release/gitrust-*-x86_64.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 dist/release/gitrust-*-x86_64.AppImage --version
+          APPIMAGE_EXTRACT_AND_RUN=1 dist/release/gitrust-*-x86_64.AppImage --help >/dev/null
+
+  publish:
+    name: Publish GitHub Release
+    needs:
+      - package-linux
+      - verify-ubuntu-deb
+      - verify-fedora-rpm
+      - verify-portable
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-x86_64-release
+          path: dist/release
+
+      - name: Verify checksums before publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist/release && sha256sum -c SHA256SUMS)
+
+      - name: Create GitHub Release with verified Linux Tier 1 artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" \
+            dist/release/* \
+            --verify-tag \
+            --title "gitRUST ${GITHUB_REF_NAME}" \
+            --generate-notes
