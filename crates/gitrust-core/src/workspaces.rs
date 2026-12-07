@@ -62,6 +62,8 @@ pub enum Appearance {
     Light,
     /// Dark palette.
     Dark,
+    /// GitHub Desktop dark palette (cool slate and Primer blue).
+    GitHubDesktop,
 }
 
 /// Saved interface language.

@@ -14,9 +14,7 @@ use repositories::{FormKind, ManagerUi};
 
 pub(crate) use dialogs::preferences;
 
-use egui::{
-    Button, CentralPanel, Id, Key, Label, Modifiers, RichText, ScrollArea, ThemePreference, Ui,
-};
+use egui::{Button, CentralPanel, Id, Key, Label, Modifiers, RichText, ScrollArea, Ui};
 use gitrust_core::{AppEvent, AppState};
 
 use crate::components::{self as c, Icon, ListSelection, Row};
@@ -66,7 +64,7 @@ pub enum DiagnosticView {
 #[derive(Clone, Copy, Debug)]
 pub struct UiOptions {
     /// Appearance preference, including the window system's reported color scheme.
-    pub theme: ThemePreference,
+    pub theme: gitrust_core::workspaces::Appearance,
     /// Interface language.
     pub language: Language,
     /// User scale, multiplying the monitor scale.
@@ -84,7 +82,7 @@ pub struct UiOptions {
 impl Default for UiOptions {
     fn default() -> Self {
         Self {
-            theme: ThemePreference::System,
+            theme: gitrust_core::workspaces::Appearance::System,
             language: Language::English,
             zoom: 1.0,
             reduce_motion: false,
@@ -229,7 +227,7 @@ impl Desktop {
     pub fn new(ctx: &egui::Context, options: UiOptions) -> Self {
         theme::install(ctx);
         ctx.options_mut(|options| options.zoom_with_keyboard = false);
-        ctx.set_theme(options.theme);
+        theme::apply(ctx, options.theme);
         ctx.set_zoom_factor(options.zoom);
         let mut view = Self {
             options,
@@ -351,7 +349,7 @@ impl Desktop {
             action: None,
             show_logs: false,
         };
-        let p = Palette::for_theme(ui.ctx().theme());
+        let p = Palette::current(ui.ctx());
         let l = self.options.language;
         let compact = rect.width() < size::COMPACT;
         c::set_underlined_links(ui.ctx(), self.options.underline_links);

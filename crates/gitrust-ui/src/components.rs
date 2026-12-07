@@ -313,7 +313,7 @@ pub(crate) fn dropdown<T: Copy + PartialEq>(
         .selected_text(selected)
         .show_ui(ui, |ui| {
             for &(choice, label) in options {
-                let p = Palette::for_theme(ui.ctx().theme());
+                let p = Palette::current(ui.ctx());
                 if menu_choice(ui, label, *value == choice, p).clicked() {
                     *value = choice;
                     ui.close();

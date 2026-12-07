@@ -76,7 +76,7 @@ fn system_theme_follows_input_and_explicit_theme_overrides_it() {
         );
         assert_eq!(ctx.theme(), theme);
     }
-    ctx.set_theme(ThemePreference::Light);
+    ctx.set_theme(egui::ThemePreference::Light);
     let _ = render(
         &ctx,
         &mut shell,

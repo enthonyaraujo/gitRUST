@@ -611,7 +611,7 @@ impl NavigationUi {
                 let mut action = commit_metadata(ui, detail, l);
                 self.branch_from_commit(ui, view, detail, writable, l);
                 ui.separator();
-                let p = Palette::for_theme(ui.ctx().theme());
+                let p = Palette::current(ui.ctx());
                 if let Some(patch) = commit_files(ui, detail, view, l, 195.0, p) {
                     action = Some(patch);
                     self.pane = Pane::Diff;

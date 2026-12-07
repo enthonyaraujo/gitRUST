@@ -191,6 +191,7 @@ impl Store {
             0 => Appearance::System,
             1 => Appearance::Light,
             2 => Appearance::Dark,
+            3 => Appearance::GitHubDesktop,
             _ => return Err(StorageError::Invalid),
         };
         let locale = match language {
@@ -228,6 +229,7 @@ impl Store {
             Appearance::System => 0,
             Appearance::Light => 1,
             Appearance::Dark => 2,
+            Appearance::GitHubDesktop => 3,
         });
         bytes.push(match value.locale {
             Locale::English => 0,

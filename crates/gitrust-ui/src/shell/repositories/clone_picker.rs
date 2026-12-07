@@ -415,7 +415,7 @@ mod tests {
                     view,
                     &mut accounts,
                     Language::English,
-                    Palette::for_theme(ui.ctx().theme()),
+                    Palette::current(ui.ctx()),
                 );
             });
             output.textures_delta.clear();

@@ -5,12 +5,12 @@ use clone_picker::{Picker as ClonePicker, Source as CloneSource};
 
 use std::path::{Component, Path, PathBuf};
 
-use egui::{Button, Id, RichText, ScrollArea, ThemePreference, Ui};
+use egui::{Button, Id, RichText, ScrollArea, Ui};
 use gitrust_core::github::{self, RepositoryKey};
 use gitrust_core::remotes::{Auth, Credential, Remote, RemoteAction, RemoteIntent};
 use gitrust_core::workspaces::{
-    Activity, Appearance, Checkout, DesktopTool, Locale, Preferences, ProvisionKind,
-    RepositoryAction, RepositoryView, TransferPhase, WorkspaceIssue,
+    Activity, Checkout, DesktopTool, Locale, Preferences, ProvisionKind, RepositoryAction,
+    RepositoryView, TransferPhase, WorkspaceIssue,
 };
 
 use super::{
@@ -1922,12 +1922,8 @@ impl Desktop {
     ) {
         let [theme, language, zoom] = overridden;
         if !theme {
-            self.options.theme = match saved.appearance {
-                Appearance::System => ThemePreference::System,
-                Appearance::Dark => ThemePreference::Dark,
-                Appearance::Light => ThemePreference::Light,
-            };
-            ctx.set_theme(self.options.theme);
+            self.options.theme = saved.appearance;
+            crate::theme::apply(ctx, self.options.theme);
         }
         if !language {
             self.options.language = match saved.locale {
@@ -1951,11 +1947,7 @@ impl UiOptions {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn preferences(self) -> Preferences {
         Preferences {
-            appearance: match self.theme {
-                ThemePreference::System => Appearance::System,
-                ThemePreference::Light => Appearance::Light,
-                ThemePreference::Dark => Appearance::Dark,
-            },
+            appearance: self.theme,
             locale: match self.language {
                 Language::English => Locale::English,
                 Language::Portuguese => Locale::Portuguese,
@@ -1988,7 +1980,7 @@ mod branch_pull_tests {
         });
         let ctx = egui::Context::default();
         let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
-            managed.branch_popup(ui, Language::English, Palette::for_theme(ui.ctx().theme()));
+            managed.branch_popup(ui, Language::English, Palette::current(ui.ctx()));
         });
         frame.textures_delta.clear();
         assert!(matches!(

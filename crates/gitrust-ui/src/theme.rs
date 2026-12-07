@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use egui::{
-    Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, Style,
-    TextStyle, Theme, Visuals,
+    Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Id, Stroke,
+    Style, TextStyle, Theme, ThemePreference, Visuals,
 };
+use gitrust_core::workspaces::Appearance;
 
 const fn rgb(value: u32) -> Color32 {
     let [_, r, g, b] = value.to_be_bytes();
@@ -135,6 +136,47 @@ impl Palette {
         }
     }
 
+    /// GitHub Desktop-inspired cool slate and Primer blue dark palette.
+    pub(crate) const fn github_desktop() -> Self {
+        Self {
+            background: rgb(0x0024_292e),
+            surface: rgb(0x001f_2428),
+            elevated: rgb(0x002b_3137),
+            selected: rgb(0x002d_3948),
+            border: rgb(0x006a_737d),
+            divider: rgb(0x003a_4149),
+            text: rgb(0x00f6_f8fa),
+            muted: rgb(0x00b1_bac4),
+            disabled: rgb(0x008b_949e),
+            accent: rgb(0x001f_6feb),
+            on_accent: Color32::WHITE,
+            focus: rgb(0x0079_c0ff),
+            hover: rgb(0x0030_363d),
+            active: rgb(0x003b_434b),
+            selection: rgb(0x001f_4266),
+            success: rgb(0x007e_e787),
+            warning: rgb(0x00e3_b341),
+            error: rgb(0x00ff_a198),
+            info: rgb(0x0079_c0ff),
+            added_line: rgb(0x001b_3425),
+            removed_line: rgb(0x003b_2025),
+            added_edit: rgb(0x0024_4d33),
+            removed_edit: rgb(0x005c_2b31),
+        }
+    }
+
+    pub(crate) fn current(ctx: &Context) -> Self {
+        let appearance = ctx
+            .data(|data| data.get_temp::<Appearance>(appearance_id()))
+            .unwrap_or(Appearance::System);
+        match appearance {
+            Appearance::GitHubDesktop => Self::github_desktop(),
+            Appearance::System | Appearance::Light | Appearance::Dark => {
+                Self::for_theme(ctx.theme())
+            }
+        }
+    }
+
     pub(crate) const fn status(self, status: FileStatus) -> Color32 {
         match status {
             FileStatus::Added | FileStatus::Staged => self.success,
@@ -206,8 +248,31 @@ pub(crate) fn install(ctx: &Context) {
     ctx.set_theme(egui::ThemePreference::System);
 }
 
+fn appearance_id() -> Id {
+    Id::unique("gitrust-appearance")
+}
+
+pub(crate) fn apply(ctx: &Context, appearance: Appearance) {
+    ctx.data_mut(|data| data.insert_temp(appearance_id(), appearance));
+    let dark_palette = match appearance {
+        Appearance::GitHubDesktop => Palette::github_desktop(),
+        Appearance::System | Appearance::Light | Appearance::Dark => {
+            Palette::for_theme(Theme::Dark)
+        }
+    };
+    ctx.set_style_of(Theme::Dark, style_for(Theme::Dark, dark_palette));
+    ctx.set_theme(match appearance {
+        Appearance::System => ThemePreference::System,
+        Appearance::Light => ThemePreference::Light,
+        Appearance::Dark | Appearance::GitHubDesktop => ThemePreference::Dark,
+    });
+}
+
 fn style(theme: Theme) -> Style {
-    let p = Palette::for_theme(theme);
+    style_for(theme, Palette::for_theme(theme))
+}
+
+fn style_for(theme: Theme, p: Palette) -> Style {
     let mut visuals = match theme {
         Theme::Dark => Visuals::dark(),
         Theme::Light => Visuals::light(),
@@ -290,8 +355,11 @@ mod tests {
 
     #[test]
     fn text_and_diff_roles_meet_wcag_aa_reference() {
-        for theme in [Theme::Light, Theme::Dark] {
-            let p = Palette::for_theme(theme);
+        for (name, p) in [
+            ("Light", Palette::for_theme(Theme::Light)),
+            ("Dark", Palette::for_theme(Theme::Dark)),
+            ("GitHubDesktop", Palette::github_desktop()),
+        ] {
             for bg in [
                 p.background,
                 p.surface,
@@ -303,7 +371,7 @@ mod tests {
                 p.removed_line,
             ] {
                 for fg in [p.text, p.muted] {
-                    assert!(ratio(fg, bg) >= 4.5, "{theme:?}: {fg:?} on {bg:?}");
+                    assert!(ratio(fg, bg) >= 4.5, "{name}: {fg:?} on {bg:?}");
                 }
             }
             for (fg, bg) in [
@@ -313,7 +381,7 @@ mod tests {
                 (p.text, p.added_edit),
                 (p.text, p.removed_edit),
             ] {
-                assert!(ratio(fg, bg) >= 4.5, "{theme:?}: {fg:?} on {bg:?}");
+                assert!(ratio(fg, bg) >= 4.5, "{name}: {fg:?} on {bg:?}");
             }
             for status in FileStatus::ALL {
                 assert!(ratio(p.status(status), p.selected) >= 4.5);

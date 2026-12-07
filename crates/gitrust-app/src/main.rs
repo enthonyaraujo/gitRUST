@@ -127,10 +127,11 @@ where
             }
             "--theme" => {
                 ui_options.theme = match option(&mut iter, flag)?.as_str() {
-                    "system" => egui::ThemePreference::System,
-                    "light" => egui::ThemePreference::Light,
-                    "dark" => egui::ThemePreference::Dark,
-                    _ => return Err("--theme expects system, light or dark".into()),
+                    "system" => gitrust_core::workspaces::Appearance::System,
+                    "light" => gitrust_core::workspaces::Appearance::Light,
+                    "dark" => gitrust_core::workspaces::Appearance::Dark,
+                    "github-desktop" => gitrust_core::workspaces::Appearance::GitHubDesktop,
+                    _ => return Err("--theme expects system, light, dark or github-desktop".into()),
                 };
             }
             "--language" => ui_options.language = Language::from_locale(&option(&mut iter, flag)?),
@@ -204,7 +205,7 @@ fn print_help(metadata: &AppMetadata) {
          USAGE:\n    {bin} [OPTIONS]\n\n\
          OPTIONS:\n    -h, --help                      Show this help message and exit\n    \
          -V, --version                   Show version information and exit\n        \
-         --theme <system|light|dark> Set the initial theme\n\
+         --theme <system|light|dark|github-desktop> Set the initial theme\n\
          --language <en-US|pt-BR>    Set the initial interface language\n\
          --scale <100|125|150|200>   Set the initial interface scale\n\
          --reduce-motion            Use a static fetch indicator\n\
@@ -878,7 +879,7 @@ mod tests {
             }
         );
         assert_eq!(options.diagnostics, Some(DiagnosticView::History));
-        assert_eq!(options.theme, egui::ThemePreference::Dark);
+        assert_eq!(options.theme, gitrust_core::workspaces::Appearance::Dark);
         assert_eq!(options.language, Language::Portuguese);
         assert!(parse_launch_mode(["gitrust", "--smoke-size", "bad"]).is_err());
         assert!(parse_launch_mode(["gitrust", "--smoke-size", "50x50"]).is_err());

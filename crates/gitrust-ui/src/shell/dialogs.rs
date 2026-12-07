@@ -1,4 +1,5 @@
-use egui::{Button, Id, RichText, ScrollArea, ThemePreference, Ui};
+use egui::{Button, Id, RichText, ScrollArea, Ui};
+use gitrust_core::workspaces::Appearance;
 use gitrust_core::{
     AppState,
     workspaces::{
@@ -438,9 +439,10 @@ pub(crate) fn preferences(ui: &mut Ui, options: &mut UiOptions) {
                 "theme-preference",
                 &mut options.theme,
                 &[
-                    (ThemePreference::System, l.text(Text::System)),
-                    (ThemePreference::Light, l.text(Text::Light)),
-                    (ThemePreference::Dark, l.text(Text::Dark)),
+                    (Appearance::System, l.text(Text::System)),
+                    (Appearance::Light, l.text(Text::Light)),
+                    (Appearance::Dark, l.text(Text::Dark)),
+                    (Appearance::GitHubDesktop, "GitHub Desktop"),
                 ],
             )
             .labelled_by(label.id);
@@ -491,7 +493,7 @@ pub(crate) fn preferences(ui: &mut Ui, options: &mut UiOptions) {
             ui.end_row();
         });
     if previous.theme != options.theme {
-        ui.ctx().set_theme(options.theme);
+        crate::theme::apply(ui.ctx(), options.theme);
     }
     if (previous.zoom - options.zoom).abs() > f32::EPSILON {
         ui.ctx().set_zoom_factor(options.zoom);
