@@ -18,7 +18,7 @@ LicenseFile=..\..\LICENSE
 OutputDir=..\..\dist\windows
 OutputBaseFilename=gitrust-{#AppVersion}-windows-x86_64-setup
 SetupIconFile=..\..\dist\windows\gitrust.ico
-UninstallDisplayIcon={app}\gitrust.exe
+UninstallDisplayIcon={app}\gitrust.ico
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -36,12 +36,13 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\..\target\release\gitrust.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\windows\gitrust.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\gitRUST"; Filename: "{app}\gitrust.exe"
+Name: "{group}\gitRUST"; Filename: "{app}\gitrust.exe"; IconFilename: "{app}\gitrust.ico"
 Name: "{group}\{cm:UninstallProgram,gitRUST}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\gitRUST"; Filename: "{app}\gitrust.exe"; Tasks: desktopicon
+Name: "{autodesktop}\gitRUST"; Filename: "{app}\gitrust.exe"; IconFilename: "{app}\gitrust.ico"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\gitrust.exe"; Description: "{cm:LaunchProgram,gitRUST}"; Flags: nowait postinstall skipifsilent
