@@ -238,8 +238,9 @@ jobs:
               test -f /usr/share/applications/gitrust.desktop
               test -f /usr/share/metainfo/io.github.enthonyaraujo.gitrust.metainfo.xml
               test -f /usr/share/doc/gitrust/copyright
-              test -f /usr/share/doc/gitrust/licenses/ring/LICENSE
-              test -f /usr/share/doc/gitrust/licenses/fonts/epaint_default_fonts/UFL.txt
+              test -f /usr/share/licenses/gitrust/LICENSE
+              test -f /usr/share/licenses/gitrust/ring/LICENSE
+              test -f /usr/share/licenses/gitrust/fonts/epaint_default_fonts/UFL.txt
               apt-get install -y /work/upgrade/gitrust_*.deb
               gitrust --version
               apt-get purge -y gitrust

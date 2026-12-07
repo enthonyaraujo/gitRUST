@@ -236,14 +236,7 @@ def build_deb(stage_dir: Path, output_path: Path, version: str, release: str, ep
 
     for path in sorted(stage_dir.rglob("*")):
         rel = path.relative_to(stage_dir).as_posix()
-        # Map share/licenses/gitrust/... -> usr/share/doc/gitrust/licenses/... for Debian convention.
-        if rel == "share/licenses" or rel == "share/licenses/gitrust":
-            continue
-        if rel.startswith("share/licenses/gitrust/"):
-            sub = rel.removeprefix("share/licenses/gitrust/")
-            usr_rel = f"usr/share/doc/gitrust/licenses/{sub}"
-        else:
-            usr_rel = f"usr/{rel}"
+        usr_rel = f"usr/{rel}"
 
         arcname = f"./{usr_rel}"
         if path.is_dir():
@@ -256,7 +249,6 @@ def build_deb(stage_dir: Path, output_path: Path, version: str, release: str, ep
             md5 = hashlib.md5(content).hexdigest()
             md5_lines.append(f"{md5}  {usr_rel}")
 
-    data_entries.append(("./usr/share/doc/gitrust/licenses/", None, 0o755, None))
     copyright_text = (
         "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n"
         "Upstream-Name: gitRUST\n"
@@ -266,7 +258,7 @@ def build_deb(stage_dir: Path, output_path: Path, version: str, release: str, ep
         "License: MIT\n"
         " Full project MIT license and all statically linked crate, font (Adobe OFL-1.1,\n"
         " epaint_default_fonts), ring (Apache-2.0 AND ISC), and Apache-2.0 redistribution\n"
-        " notices are installed under /usr/share/doc/gitrust/licenses/.\n"
+        " notices are installed under /usr/share/licenses/gitrust/.\n"
     ).encode("utf-8")
     data_entries.append(("./usr/share/doc/gitrust/copyright", copyright_text, 0o644, None))
     installed_bytes += len(copyright_text)
