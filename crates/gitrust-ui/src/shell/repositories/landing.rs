@@ -202,14 +202,19 @@ impl ManagerUi {
         let previous_height = ui.data(|data| data.get_temp::<f32>(height_id));
         if let Some(height) = previous_height {
             // On short viewports the surrounding scroll area keeps the whole block reachable.
-            ui.add_space((ui.available_height() - height).max(0.0) * 0.5);
+            ui.add_space((ui.available_height() - height).max(0.0) * 0.34);
         }
-        let block = centered_column(ui, 350.0, |ui| {
+        let compact = ui.ctx().content_rect().height() < 460.0;
+        let block = centered_column(ui, if compact { 350.0 } else { 440.0 }, |ui| {
             ui.vertical_centered(|ui| {
-                c::Icon::Repo.show(ui, 30.0, p.accent);
-                ui.heading(RichText::new(l.text(Text::NoRepository)).size(28.0));
+                c::Icon::Repo.show(ui, if compact { 28.0 } else { 32.0 }, p.accent);
+                if compact {
+                    ui.heading(l.text(Text::NoRepository));
+                } else {
+                    ui.heading(RichText::new(l.text(Text::NoRepository)).size(30.0));
+                }
             });
-            ui.add_space(8.0);
+            ui.add_space(if compact { 6.0 } else { 8.0 });
             if self.view.activity != Activity::Starting && !self.view.git_available {
                 if ui
                     .button(l.local("Retry Git discovery", "Buscar Git novamente"))
@@ -218,53 +223,7 @@ impl ManagerUi {
                     self.send(RepositoryAction::RetryGit);
                 }
             } else {
-                ui.add_enabled_ui(self.usable(), |ui| {
-                    let button_width = (ui.available_width() * 0.58).min(200.0);
-                    let control_height = ui.spacing().interact_size.y;
-                    for (kind, command, icon, label) in [
-                        (
-                            FormKind::Create,
-                            Command::NewRepository,
-                            c::Icon::Branch,
-                            l.local("Create a new repository", "Criar novo repositório"),
-                        ),
-                        (
-                            FormKind::Open,
-                            Command::Open,
-                            c::Icon::Repo,
-                            l.local("Add local repository", "Adicionar repositório local"),
-                        ),
-                        (
-                            FormKind::Clone,
-                            Command::CloneRepository,
-                            c::Icon::Remote,
-                            l.local("Clone a repository", "Clonar repositório"),
-                        ),
-                    ] {
-                        ui.horizontal_wrapped(|ui| {
-                            icon.show(ui, 18.0, p.muted);
-                            let clicked = ui
-                                .allocate_ui_with_layout(
-                                    vec2(button_width, control_height),
-                                    Layout::top_down_justified(Align::Min),
-                                    |ui| {
-                                        if kind == FormKind::Open {
-                                            c::primary(ui, label, p)
-                                        } else {
-                                            ui.add(outlined_button(label, p))
-                                        }
-                                        .clicked()
-                                    },
-                                )
-                                .inner;
-                            if clicked {
-                                self.open_form(kind);
-                            }
-                            ui.spacing_mut().item_spacing.x = 3.0;
-                            ui.horizontal(|ui| shortcut_keys(ui, command, p));
-                        });
-                    }
-                });
+                self.empty_landing_actions(ui, compact, p, l);
             }
             if !self.view.recent.paths.is_empty() {
                 ui.add_space(16.0);
@@ -282,6 +241,71 @@ impl ManagerUi {
             ui.ctx()
                 .request_discard("center the empty repository workspace");
         }
+    }
+
+    fn empty_landing_actions(&mut self, ui: &mut Ui, compact: bool, p: Palette, l: Language) {
+        ui.add_enabled_ui(self.usable(), |ui| {
+            let button_width = if compact {
+                (ui.available_width() * 0.56).min(198.0)
+            } else {
+                (ui.available_width() * 0.56).min(240.0)
+            };
+            let control_height = if compact {
+                ui.spacing().interact_size.y
+            } else {
+                (ui.spacing().interact_size.y + 8.0).max(36.0)
+            };
+            if !compact {
+                ui.spacing_mut().interact_size.y = control_height;
+                ui.spacing_mut().button_padding = vec2(12.0, 5.0);
+            }
+            for (kind, command, icon, label) in [
+                (
+                    FormKind::Create,
+                    Command::NewRepository,
+                    c::Icon::Branch,
+                    l.local("Create a new repository", "Criar novo repositório"),
+                ),
+                (
+                    FormKind::Open,
+                    Command::Open,
+                    c::Icon::Repo,
+                    l.local("Add local repository", "Adicionar repositório local"),
+                ),
+                (
+                    FormKind::Clone,
+                    Command::CloneRepository,
+                    c::Icon::Remote,
+                    l.local("Clone a repository", "Clonar repositório"),
+                ),
+            ] {
+                ui.horizontal_wrapped(|ui| {
+                    icon.show(ui, 20.0, p.muted);
+                    let clicked = ui
+                        .allocate_ui_with_layout(
+                            vec2(button_width, control_height),
+                            Layout::top_down_justified(Align::Min),
+                            |ui| {
+                                if kind == FormKind::Open {
+                                    c::primary(ui, label, p)
+                                } else {
+                                    ui.add(outlined_button(label, p))
+                                }
+                                .clicked()
+                            },
+                        )
+                        .inner;
+                    if clicked {
+                        self.open_form(kind);
+                    }
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.horizontal(|ui| shortcut_keys(ui, command, p));
+                });
+                if !compact {
+                    ui.add_space(2.0);
+                }
+            }
+        });
     }
 }
 

@@ -83,7 +83,9 @@ impl Form {
             .chosen
             .clone()
             .unwrap_or_else(|| PathBuf::from(&self.path));
-        if self.kind == FormKind::Open {
+        if self.kind == FormKind::Open
+            || (self.kind == FormKind::Clone && !self.github_source() && self.name.is_empty())
+        {
             return Some(path);
         }
         let name = Path::new(&self.name);
@@ -1578,48 +1580,53 @@ impl ManagerUi {
                 &mut form.branch,
             );
         }
+        let simple_url_clone = form.kind == FormKind::Clone && !form.github_source();
         let path_label = if form.kind == FormKind::Open {
             l.local("Repository or subdirectory", "Repositório ou subdiretório")
+        } else if simple_url_clone {
+            l.local("Local path", "Caminho local")
         } else {
             l.local("Destination parent directory", "Diretório pai do destino")
         };
-        if field(ui, "destination", path_label, &mut form.path).changed() {
-            form.chosen = None;
-        }
-        if ui
-            .button(l.local("Browse folders…", "Procurar pastas…"))
-            .clicked()
-        {
-            self.send(if form.kind == FormKind::Open {
-                RepositoryAction::Browse
-            } else {
-                RepositoryAction::BrowseDestination
-            });
-        }
-        if form.kind != FormKind::Open {
-            field(
-                ui,
-                "project",
-                l.local("New directory name", "Nome do novo diretório"),
-                &mut form.name,
-            );
-            if let Some(destination) = form.destination() {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(destination.to_string_lossy())
-                            .small()
-                            .color(p.muted),
-                    )
-                    .wrap(),
+        if simple_url_clone {
+            if url_clone_path_field(ui, form, path_label, l) {
+                self.send(RepositoryAction::BrowseDestination);
+            }
+        } else {
+            if field(ui, "destination", path_label, &mut form.path).changed() {
+                form.chosen = None;
+            }
+            if ui
+                .button(l.local("Browse folders…", "Procurar pastas…"))
+                .clicked()
+            {
+                self.send(if form.kind == FormKind::Open {
+                    RepositoryAction::Browse
+                } else {
+                    RepositoryAction::BrowseDestination
+                });
+            }
+            if form.kind != FormKind::Open {
+                field(
+                    ui,
+                    "project",
+                    l.local("New directory name", "Nome do novo diretório"),
+                    &mut form.name,
                 );
+                if let Some(destination) = form.destination() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(destination.to_string_lossy())
+                                .small()
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                }
             }
         }
         if form.kind == FormKind::Create {
             template_fields(ui, &mut form.templates, l);
-        }
-        if form.kind == FormKind::Clone && !form.github_source() {
-            form.auth
-                .show(ui, super::remotes::ssh_url(&form.url), false, l);
         }
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
@@ -1710,6 +1717,22 @@ fn recent_context_menu(
         }
     });
     action
+}
+
+fn url_clone_path_field(ui: &mut Ui, form: &mut Form, path_label: &str, l: Language) -> bool {
+    let label = ui.label(RichText::new(path_label).family(weight()));
+    ui.horizontal(|ui| {
+        let field_width = (ui.available_width() - 96.0).max(160.0);
+        let input = ui.add_sized(
+            egui::vec2(field_width, crate::theme::size::CONTROL),
+            egui::TextEdit::singleline(&mut form.path).id_salt("destination"),
+        );
+        if input.labelled_by(label.id).changed() {
+            form.chosen = None;
+        }
+        ui.button(l.local("Choose…", "Escolher…")).clicked()
+    })
+    .inner
 }
 
 fn field(ui: &mut Ui, id: &'static str, label: &str, value: &mut String) -> egui::Response {
