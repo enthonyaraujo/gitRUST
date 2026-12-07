@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-07
+
 ### Added
 
-- **Wave 7 — Linux Tier 1 Branding, Packaging, Release Pipeline & Stage D Validation (`feat/official-release-v1`, `Cargo.toml` kept at `0.1.0-alpha.0` until all Stage D gates pass):**
+- **Official `v1.0.0` Release (Linux Tier 1 — Wayland & X11):**
   - Added official first-party graphite/copper vector SVG (`packaging/linux/icons/hicolor/scalable/apps/gitrust.svg`) and hicolor PNG icons (`16x16` through `512x512`) and embedded the 256×256 window icon via `ViewportBuilder::with_icon(...)` in `gitrust-app`.
   - Added validated Linux FreeDesktop metadata (`packaging/linux/gitrust.desktop`) and AppStream 1.0 component metadata (`packaging/linux/io.github.enthonyaraujo.gitrust.metainfo.xml`), verified with `desktop-file-validate` and `appstreamcli validate --pedantic --no-net`.
   - Added deterministic, `SOURCE_DATE_EPOCH`-reproducible Linux packaging scripts (`packaging/scripts/collect_notices.py`, `generate_sbom.py`, `package_linux.py`) and `packaging/linux/gitrust.spec` generating `.tar.gz`, `.deb`, `.rpm`, `.AppImage`, SPDX 2.3 JSON SBOM, `SHA256SUMS`, and complete third-party redistribution notices (`MIT`, `Apache-2.0`, `ring`, Adobe `OFL-1.1`, `epaint_default_fonts`).

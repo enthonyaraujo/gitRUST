@@ -63,11 +63,13 @@
   <content_rating type="oars-1.1" />
 
   <releases>
-    <release version="0.1.0~alpha.0" date="2026-12-07" type="development">
+    <release version="1.0.0" date="2026-12-07" type="stable">
       <description>
         <p>
-          Pre-release Linux Tier 1 packaging and Stage D validation candidate
-          for the upcoming 1.0.0 release.
+          First official 1.0.0 release of gitRUST for Linux Tier 1 (Wayland and
+          X11), featuring native Rust Git workflows, virtualized diffs with
+          syntax highlighting and image comparison, secretless GitHub App Device
+          Flow, and reproducible Linux packaging.
         </p>
       </description>
     </release>

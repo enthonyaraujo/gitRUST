@@ -58,5 +58,5 @@ cp -a "%{gitrust_stage_dir}/share/licenses/gitrust/." %{buildroot}%{_datadir}/li
 %license %{_datadir}/licenses/gitrust/
 
 %changelog
-* Mon Dec 07 2026 Enthony Araujo de Oliveira <enthonyaraujo01@gmail.com> - 0.1.0~alpha.0-1
-- Initial Linux Tier 1 RPM packaging for gitRUST.
+* Mon Dec 07 2026 Enthony Araujo de Oliveira <enthonyaraujo01@gmail.com> - 1.0.0-1
+- First official 1.0.0 Linux Tier 1 release of gitRUST.
