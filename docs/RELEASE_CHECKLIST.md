@@ -27,7 +27,7 @@
   - T5.1 implements primary Device Flow, advanced PAT and native vault adapters. The release gate still requires a live disposable GitHub account and native Windows/macOS vault sessions. See [GitHub App sign-in](GITHUB_APP_SETUP.md).
   - [ ] `P0-15`: Cross-platform HTTPS credential helper & OpenSSH discovery, interactive SSH TOFU host-key confirmation (`known_hosts`), controlled passphrase handling.
   - T5.2 adds platform helper discovery and bounded native OpenSSH prompts. Linux loopback covers trust, rejection, changed keys and encrypted identities. Verify native Windows and macOS transport and helpers before release.
-  - [x] `P0-16`: Cross-platform portability fixes (`NUL`, portable Git editor policy, cross-OS remote/rebase tests) and automatic 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) green. *(Hosted CI run `47552050815` passed all 6 jobs at `97ad88a`; re-confirm on Wave 7 commits once pushed)*
+  - [x] `P0-16`: Cross-platform portability fixes (`NUL`, portable Git editor policy, cross-OS remote/rebase tests) and automatic 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) green. *(Hosted CI run `47835997885` passed all 6 jobs on Wave 7 commit `0a677cc`, including `cargo-deny` after remediating `RUSTSEC-2026-0650`)*
   - [x] `P0-17`: Critical performance fixes (`PERF-01`, `PERF-02`, `PERF-03`, `PERF-05`, `PERF-06`, `PERF-11`) and Linux release executable `<= 30 MB`. *(Waves 1–2; re-verified in Wave 7: `26.81 MB` Fedora 45 / `26.79 MB` Ubuntu 24.04)*
   - [x] `P0-18`: Linux Tier 1 branding, packaging (`.desktop`, AppStream, icons, `.deb`, `.rpm`, `.tar.gz`, `.AppImage`), `release.yml` (reproducible `SHA256SUMS` + SPDX 2.3 SBOM + full license notices). *(Wave 7: verified with `desktop-file-validate`, `appstreamcli validate --pedantic --no-net`, double-build `SHA256SUMS` parity, `ubuntu:26.04` `.deb` and `fedora:44` `.rpm` install/upgrade/uninstall, and AppImage Wayland/XWayland smoke tests)*
   - [ ] `P0-19`: All repository documentation synchronized with actual behavior and free of stale alpha/stage claims. *(Wave 7 synchronized active docs; final `1.0.0` docs freeze occurs alongside the post-Stage D version bump)*
@@ -54,16 +54,14 @@
 
 ## 2. Automated Quality, MSRV & Supply-Chain Gates
 
-- [ ] `cargo fmt --all -- --check` exits `0`.
-- [ ] `cargo check --locked --workspace --all-targets` exits `0`.
-- [ ] `cargo clippy --locked --workspace --all-targets -- -D warnings` exits `0`.
-- [ ] `cargo test --locked --workspace` passes `100%` with zero regressions.
-- [ ] `cargo build --locked --workspace --release` succeeds cleanly.
-- [ ] `cargo deny --locked check` passes 4/4 (`advisories ok, bans ok, licenses ok, sources ok`).
-- [ ] MSRV `1.97.1` check + tests pass in CI (`msrv` job).
-- [ ] Automatic 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) passes 100%.
-
-The Wave 6 hosted CI run (`47552050815` at `97ad88a`) passed all six jobs (`lint`, `msrv`, `ubuntu-latest`, `windows-latest`, `macos-latest`, `supply-chain`). Wave 7 local Linux stable + MSRV `1.97.1` gates pass on the current revision; re-verify the hosted 3-OS CI and `cargo-deny` jobs on the final release revision before bumping to `1.0.0`.
+- [x] `cargo fmt --all -- --check` exits `0`.
+- [x] `cargo check --locked --workspace --all-targets` exits `0`.
+- [x] `cargo clippy --locked --workspace --all-targets -- -D warnings` exits `0`.
+- [x] `cargo test --locked --workspace` passes `100%` with zero regressions.
+- [x] `cargo build --locked --workspace --release` succeeds cleanly.
+- [x] `cargo deny --locked check` passes 4/4 (`advisories ok, bans ok, licenses ok, sources ok`). *(Verified in hosted CI run `47835997885` on `0a677cc` after upgrading `serde_json` to `1.0.157` for `RUSTSEC-2026-0650`)*
+- [x] MSRV `1.97.1` check + tests pass locally and in CI (`msrv` job, run `47835997885`).
+- [x] Automatic 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) passes 100% (run `47835997885` on `0a677cc`; re-confirm on final `1.0.0` version-bump commit).
 
 ---
 
@@ -101,10 +99,10 @@ The Wave 6 hosted CI run (`47552050815` at `97ad88a`) passed all six jobs (`lint
   - [x] Settled 60s idle CPU `< 1.0%`: measured `0.0167%` (Wayland) and `0.0000%` (XWayland) on both empty workspace and 10k-file/3k-commit open repository; post-fetch `Duration::MAX` cutoff after 24h verified headlessly in Wave 2. *(Wave 7, `2026-12-07`)*
   - [x] Settled idle `USS <= 100 MB`: measured `63.02 MB` / `35.29 MB` empty and `81.67 MB` / `83.84 MB` on 10k-file/3k-commit open repository. *(Wave 7, `2026-12-07`)*
   - [x] Symmetric open-repository comparison (`gitRUST` vs. `GitHub Desktop` `3.4.13-linux1` opening the same disposable 10k-file / 3k-commit repository) recorded in [`docs/audits/PERFORMANCE_AUDIT.md`](audits/PERFORMANCE_AUDIT.md#7-stage-d-wave-7-measurements-2026-12-07) (`83.84 MB` vs `282.94 MB` USS, `97.46 MB` vs `420.68 MB` PSS, `1` vs `12` processes).
-  - [ ] 60-minute soak test: `< 5 MB` `USS` drift, stable thread and file-descriptor counts.
+  - [ ] 60-minute soak test: `< 5 MB` `USS` drift, stable thread and file-descriptor counts. *(Abbreviated 15-minute run on `0a677cc` measured `-0.36 MB` USS drift, `17` threads, `71` FDs before stopping early at maintainer request; full 60-minute run pending)*
 - [ ] **Tier C (Real Physical Desktop Sessions — Linux Tier 1):**
-  - [ ] Interactive validation on real **Fedora** desktop session (GNOME Wayland and XWayland — window lifecycle smoke tests passed on Fedora 45 for both native binary and `.AppImage`; full interactive QA pending).
-  - [ ] Interactive validation on real **Ubuntu** desktop session (GNOME Wayland and XWayland).
+  - [ ] Interactive validation on real **Fedora** desktop session (GNOME Wayland and XWayland — Fedora 45 Wayland/XWayland HiDPI `100%`–`200%` framebuffer captures, IME views, live public HTTPS clone, portal/editor/terminal checks, and AppImage smoke passed; interactive human walkthrough pending).
+  - [ ] Interactive validation on real **Ubuntu** desktop session (GNOME Wayland and XWayland — installed `ubuntu:26.04` `.deb` passed graphical Wayland and XWayland smoke on an isolated virtual monitor; physical bare-metal Ubuntu session pending).
   - [ ] Verified responsiveness during real `clone`, `fetch`, `pull`, and `push` (UI remains interactive, Cancel works).
   - [ ] Verified Wayland IME composition, HiDPI fractional scaling (`125%`, `150%`, `200%`), native file picker portal, external editor/terminal launch, and AccessKit/Orca checks.
 - [x] **Release Binary Size:** Distributed release executable `<= 30 MB` (`26,805,992` bytes Fedora 45; `26,792,024` bytes `ubuntu:24.04` glibc-2.39 candidate).

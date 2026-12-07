@@ -232,7 +232,17 @@ Measured inside a private `gnome-shell --headless --wayland --virtual-monitor 12
 | **Idle `RssAnon` (Heap + Stack)** | `35.56 MB` | `35.21 MB` | **`36.11 MB`** | **`38.88 MB`** | **`165.01 MB`** | **4.2× higher** |
 | **60s Idle `USS` Drift** | `-0.02 MB` | `-25.70 MB` | `-0.45 MB` | `-0.02 MB` | `-59.80 MB` | Stable |
 
-### 7.3 Remaining Open Stage D Performance Gates
+### 7.3 Additional Wave 7 Follow-up Checks (`0a677cc`, 2026-12-07)
 
-- **60-minute soak test (Tier B/C):** Pending dedicated 60-minute continuous run verifying `< 5 MB` `USS` drift and stable thread/FD counts.
-- **Tier C physical interactive desktop validation:** Smoke tests passed on the physical Fedora 45 GNOME session (Wayland and XWayland, native binary and AppImage), while full interactive QA on physical Fedora and Ubuntu sessions (Wayland IME composition, fractional HiDPI scaling, portal file picker, editor/terminal launch, AccessKit/Orca, and live network transfer responsiveness) remains open before the final `v1.0.0` version cut.
+- **Physical Fedora 45 Tier C Spot Checks:**
+  - Fractional HiDPI scaling (`--scale 100`, `125`, `150`, `200`) captured non-blank GPU framebuffers (`--smoke-screenshot`) on both native Wayland (`1024×644` logical viewport scaling cleanly) and XWayland (`2048×1288`, `2350×1300`, `2820×1560`, `3840×2022`).
+  - Wayland IME focused editor diagnostic views (`compose-summary`, `compose-description`, `keyboard`) passed lifecycle smoke on Fedora 45 Wayland; live `public_https_clone_materializes_and_validates_a_workspace` cloned `https://github.com/enthonyaraujo/gitRUST.git` cleanly in `1.65 s`; `org.freedesktop.portal.FileChooser` (`v4`) and native editors/terminals (`code`, `codium`, `ptyxis`, `kitty`) were verified on the host.
+- **Ubuntu 26.04 `.deb` Graphical Smoke (Container on Isolated Virtual Monitor):**
+  - Installing the `ubuntu:24.04`-built `.deb` (`0a677cc`, `26,792,024` bytes) inside `ubuntu:26.04` passed `--smoke-test` over both native Wayland and XWayland with Intel RPL-P Vulkan.
+- **Abbreviated 15-Minute Soak Run (Stopped Early at Maintainer Request):**
+  - On the isolated `1200x800@60` virtual monitor exercising external file edits, commits, and branch switches/merges on a 1,000-file / 100-commit disposable repo (`0a677cc`), telemetry across minutes `0`–`15` remained flat: `USS` `73.94 MB` → `73.58 MB` (`-0.36 MB` drift), `threads` `17` → `17`, `fds` `71` → `71`, interval CPU `0.0333%`–`0.0667%`.
+
+### 7.4 Remaining Open Stage D Performance Gates
+
+- **Full 60-minute soak test (Tier B/C):** Interrupted at minute 15 by maintainer request; full uninterrupted 60-minute run remains open before the `v1.0.0` version cut.
+- **Tier C physical interactive desktop validation:** Physical bare-metal **Ubuntu** GNOME session (Wayland & XWayland) and interactive human walkthrough of Wayland IME composition, file picker dialog, external editor/terminal launch, Orca screen reader with AT-SPI active, and live clone/fetch/pull/push cancellation remain open before the final `v1.0.0` version cut.
