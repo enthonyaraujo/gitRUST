@@ -15,12 +15,12 @@ This document defines the staged engineering plan for **gitRUST**. Each stage ha
 | **04** | Changes and Commits | Completed on Linux and integrated | Yes |
 | **05** | Branches and History | Completed on Linux and integrated | Yes |
 | **06** | Remote Operations | Completed on Linux and integrated | Yes |
-| **07** | GitHub Integration | Linux implementation under review (public Device Flow + PAT transition planned in Wave 5) | Yes |
-| **08** | Cross-Platform Portability & 3-OS CI Gate | Planned (Wave 6 — automatic Linux/Windows/macOS CI; Linux Tier 1 official desktop support) | Yes |
-| **09** | Daily Workflow Parity & Core Hardening | Planned (Waves 1–4 — P0/P1 Git workflows, diff/image parity, settings, security & performance hardening) | Yes |
+| **07** | GitHub Integration | Implemented on Linux (Wave 5: secretless Device Flow + PAT, orgs, PRs/CI, clone picker; live disposable-account E2E & Win/macOS vault QA pending Stage D) | Yes |
+| **08** | Cross-Platform Portability & 3-OS CI Gate | Implemented and passing hosted 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`, MSRV `1.97.1`, `cargo-deny`); native Windows/macOS graphical QA remains post-`v1.0.0` | Yes |
+| **09** | Daily Workflow Parity & Core Hardening | Implemented and verified locally on Linux (Waves 1–4: P0/P1 Git workflows, diff/image parity, settings, security & performance hardening) | Yes |
 | **10** | Additional Provider Integrations & Advanced `v1.1` Git Workflows | Planned (Post-`v1.0.0`: interactive rebase squash/reorder, worktrees UI, full LFS/submodules, GHES, GitLab/Bitbucket) | Post-`v1.0.0` |
-| **11** | Continuous Security & Performance Auditing | Active (`2026-12-02` baseline completed; Stage D verification gates `v1.0.0`) | Continuous + `v1.0.0` Gate |
-| **12** | Distribution and Release | Planned (Wave 7 — Linux Tier 1 packaging `.deb`/`.rpm`/AppImage/Flatpak, SBOM, license notices) | Yes (Linux Tier 1) |
+| **11** | Continuous Security & Performance Auditing | Active (`2026-12-02` baseline + Stage D Tier A/B measurements recorded; 60-min soak & Tier C physical Ubuntu QA remain open) | Continuous + `v1.0.0` Gate |
+| **12** | Distribution and Release | Implemented for Linux Tier 1 (Wave 7: icon branding, `.desktop`/AppStream, reproducible `.deb`/`.rpm`/`.tar.gz`/`.AppImage`, SBOM, `SHA256SUMS`, `release.yml`); `1.0.0` cut awaits remaining Stage D gates | Yes (Linux Tier 1) |
 
 > **Official `v1.0.0` Audit & Execution Artifacts:**
 > - [Functional Parity Audit](audits/FUNCTIONAL_PARITY.md) (`128` capabilities vs. GitHub Desktop `3.7.2-beta1` read-only reference)

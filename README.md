@@ -8,13 +8,14 @@ Inspired by the approachable workflow of [GitHub Desktop](https://github.com/des
 
 ## Current Project Status
 
-> **Current status:** Pre-release (`v0.1.0-alpha.0`, Stage 07 Linux implementation under review; active `v1.0.0` official release preparation on branch `feat/official-release-v1` targeting Linux Tier 1 with preserved Windows/macOS portability).
+> **Current status:** Pre-release (`v0.1.0-alpha.0`, active `v1.0.0` release candidate on branch `feat/official-release-v1` targeting **Linux Tier 1** with automatic 3-OS CI portability checks on Linux, Windows, and macOS). `Cargo.toml` remains at `0.1.0-alpha.0` until all remaining Stage D external QA gates in [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md) pass.
 
-- **Repositories.** Open, create, or clone repositories over HTTPS or SSH. On startup, gitRUST reopens the last workspace and reuses approval for local Git metadata when the repository identity still matches.
-- **Changes and History.** Review staged and unstaged diffs, stage files or selected changes, create and amend commits, and inspect commit history. The branch picker switches local branches and offers context actions on right-click.
-- **Remote operations.** Fetch `origin` directly from the toolbar. When the current branch is ahead of its upstream and has no incoming commits, gitRUST shows the pending commit count and a push action. Routine success messages stay out of the workspace. Errors and recovery controls appear in the workspace footer.
-- **GitHub.** Sign in through the default browser using the gitRUST OAuth App and return to the original window after authorization. Local Git workflows are available without a linked account. Development builds may require [OAuth App configuration](docs/GITHUB_OAUTH_SETUP.md).
-- **Settings.** Choose Light, Dark, or System appearance, English or Brazilian Portuguese, and 100%–200% zoom.
+- **Repositories.** Open, create (with optional `README.md`, `.gitignore`, license, `.gitattributes`, and initial commit templates), or clone repositories over HTTPS, SSH (with interactive TOFU host-key verification and masked passphrase prompts), or the GitHub repository picker. Safe detection guards Git LFS, submodules, shallow clones, and skipped local Git hooks.
+- **Changes and History.** Review staged, unstaged, and untracked changes in unified or split virtualized diffs with Rust syntax highlighting, whitespace/context controls, in-diff search, Trojan Source bidi warnings, and a 4-mode image diff viewer. Stage or discard files, hunks, or lines (with OS Trash support), resolve conflicts with guided `Use Ours` / `Use Theirs` actions, manage stashes, tags, branches, cherry-pick/revert, and search full commit history.
+- **Remote operations.** Fetch, pull, push (including OID-pinned `--force-with-lease`), publish branches, and recover from common remote errors directly from the workspace toolbar and footer. Periodic background auto-fetch is strictly opt-in (disabled by default) and pauses when unfocused.
+- **GitHub.** Sign in using secretless **GitHub App Device Flow** (primary) or **Personal Access Token** (advanced) backed by native OS credential vaults, inspect organizations, repositories, pull requests, and CI checks, and open contextual links on GitHub. Local Git workflows require no GitHub account. See [GitHub App sign-in](docs/GITHUB_APP_SETUP.md).
+- **Settings.** Multi-tab settings for Light/Dark/System appearance, English or Brazilian Portuguese, 100%–200% zoom, persistent global/local Git author identity (`user.name`, `user.email`, `init.defaultBranch`), external editors and terminals, accessibility (`Reduce motion`, `Underline links`), and opt-in auto-fetch.
+- **Linux Tier 1 Packaging.** Embedded desktop window icon, validated `.desktop` and AppStream metadata, and reproducible `.deb`, `.rpm`, `.tar.gz`, and `.AppImage` builds with bundled license notices, SPDX SBOM, and `SHA256SUMS` under [`packaging/`](packaging/README.md).
 
 Run `gitrust --diagnostics` to explore the component gallery. See the [official `v1.0.0` release checklist](docs/RELEASE_CHECKLIST.md), [roadmap](docs/ROADMAP.md), and [functional parity audit](docs/audits/FUNCTIONAL_PARITY.md) for current readiness and open gates.
 
@@ -42,7 +43,8 @@ gitRUST/
 │   ├── gitrust-storage/    # Versioned local persistence and OS credential store boundary
 │   └── gitrust-providers/  # Native GitHub API and authentication boundary
 ├── docs/                   # Architecture, roadmap, build, security, performance, and ADRs
-├── .github/                # Multi-platform CI workflows and issue templates
+├── packaging/              # Linux Tier 1 icons, .desktop, AppStream, RPM/DEB/AppImage/SBOM scripts
+├── .github/                # Multi-platform CI and reproducible Linux release workflows
 ├── Cargo.toml              # Workspace manifest, shared dependencies, and strict lints
 └── deny.toml               # License and advisory policy for cargo-deny
 ```

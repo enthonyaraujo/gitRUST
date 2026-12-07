@@ -1,6 +1,6 @@
 # Architecture Overview
 
-> **Document Scope:** Reflects the active 6-crate workspace architecture through Stage 07.1 (Linux implementation under review). [UI architecture](UI_ARCHITECTURE.md) details the presentation layer, and [`docs/audits/TRACEABILITY_MATRIX.md`](audits/TRACEABILITY_MATRIX.md) tracks the `v1.0.0` hardening and parity waves.
+> **Document Scope:** Reflects the active 6-crate workspace architecture through Waves 1–7 (`v1.0.0` Linux Tier 1 release preparation). [UI architecture](UI_ARCHITECTURE.md) details the presentation layer, [`packaging/README.md`](../packaging/README.md) documents Linux Tier 1 distribution packaging, and [`docs/audits/TRACEABILITY_MATRIX.md`](audits/TRACEABILITY_MATRIX.md) tracks the `v1.0.0` hardening and parity waves.
 
 ---
 
@@ -43,10 +43,10 @@ flowchart TD
 | --- | --- | --- | --- |
 | `gitrust-core` | **Implemented** | Pure domain models, workspace/changes/navigation/remotes/GitHub contracts, runtime diagnostics, and the deterministic `AppEvent` reducer. | None (`std` only) |
 | `gitrust-ui` | **Implemented** | Native `egui` shell and design system decoupled from OS windowing and headlessly testable via `egui::Context`. | `gitrust-core`, `egui` |
-| `gitrust-app` | **Active (Stages 00–07.1)** | Native entrypoint (`gitrust`), workspace coordinator, GitHub actor, native file/OAuth/desktop integrations, watcher lifecycle, and `eframe`/`wgpu` bootstrap. | `gitrust-core`, `gitrust-git`, `gitrust-storage`, `gitrust-ui`, `gitrust-providers`, `eframe`, `egui`, `rfd`, `notify`, `crossbeam-channel`, `image`, `tracing`, `tracing-subscriber`; Linux: `winit`, `rustix`, `tempfile` |
-| `gitrust-git` | **Active (Stages 02–06)** | Typed repository discovery, inspection, provisioning, local writes, branch/merge/stash/rebase operations, and explicit HTTPS/SSH remote operations. | `gitrust-core`, `process-wrap`, `tempfile`, `url`; Unix: `rustix` |
-| `gitrust-storage` | **Active (Stages 03 & 07 Linux)** | Versioned preferences, recents, workspace approvals, GitHub bindings, and Linux Secret Service credential vault (Windows/macOS vaults planned in Wave 5). | `gitrust-core`, `directories`, `tempfile`; Linux: `secret-service` |
-| `gitrust-providers` | **Active (Stage 07 under review)** | Native GitHub REST and authentication flows under strict HTTPS policy. Additional providers remain post-`v1.0.0` (Stage 10). | `gitrust-core`, `ureq`, `rustls-native-certs`, `serde`, `serde_json`, `base64`, `getrandom`, `sha2`, `subtle`, `form_urlencoded`, `crossbeam-channel` |
+| `gitrust-app` | **Implemented (Waves 1–7)** | Native entrypoint (`gitrust`), embedded application icon, workspace coordinator, GitHub actor, native file/OAuth/desktop integrations, watcher lifecycle, and `eframe`/`wgpu` bootstrap. | `gitrust-core`, `gitrust-git`, `gitrust-storage`, `gitrust-ui`, `gitrust-providers`, `eframe`, `egui`, `rfd`, `notify`, `crossbeam-channel`, `image`, `tracing`, `tracing-subscriber`, `tempfile`; Linux: `winit`, `rustix` |
+| `gitrust-git` | **Implemented (Waves 1–6)** | Typed repository discovery, inspection, provisioning, local writes, OS Trash discard, conflict recovery, branch/tag/merge/stash/rebase operations, and cross-platform HTTPS/SSH remote operations. | `gitrust-core`, `process-wrap`, `tempfile`, `trash`, `url`, `urlencoding`, `zeroize`; Unix: `rustix`; Linux: `notify`, `sha2` |
+| `gitrust-storage` | **Implemented (Waves 1–6)** | Versioned preferences, layout, integrations, recents, workspace approvals, GitHub bindings, rotating runtime logs, and native OS credential vaults (Linux Secret Service, Windows Credential Manager, macOS Keychain). | `gitrust-core`, `directories`, `tempfile`, `zeroize`; Linux: `secret-service` |
+| `gitrust-providers` | **Implemented (Wave 5)** | Native GitHub REST, secretless Device Flow + PAT authentication, organizations, pull requests, and CI checks under strict HTTPS policy. Additional providers remain post-`v1.0.0` (Stage 10). | `gitrust-core`, `ureq`, `rustls-native-certs`, `serde`, `serde_json`, `base64`, `getrandom`, `sha2`, `subtle`, `form_urlencoded`, `crossbeam-channel`, `zeroize` |
 
 ### Documented Adjustments to the Reference Directory Layout
 

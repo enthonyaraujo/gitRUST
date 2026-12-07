@@ -174,3 +174,65 @@ The Linux x86_64 release executable fell from **38,721,984 bytes** before T2.5 t
 | `engine_status_batch_workers_4` | 35.749 | 20.958 |
 
 The 100,000-file case met its 100 ms target, but its absolute p50 was higher than the historical run. The native Git control also slowed in that run. The shorter status cases, large diff, and all three batch cases improved. The local smoke tests exercised Wayland and XWayland on the Intel Vulkan adapter. The Stage D physical-session and soak gates remain open.
+
+---
+
+## 7. Stage D Wave 7 Measurements (2026-12-07)
+
+Measured on the same Fedora Linux 45 Workstation reference host (Intel Core i5-13420H, 12 logical CPUs, Intel RPL-P UHD Graphics via `PowerPreference::LowPower`, `rustc 1.99.1`, `git 2.56.1`) with the Wave 7 release build (`target/release/gitrust` with embedded 256×256 icon). The `2026-12-02` baseline in Section 2 and the Wave 2 record in Section 6 remain unchanged.
+
+- **Distributed Release Binary Size (`<= 30,000,000` bytes target):**
+  - Fedora 45 host release build: **`26,805,992` bytes** (`26.81 MB` / `25.56 MiB`) — **PASS**.
+  - `ubuntu:24.04` (`glibc 2.39`) portable Linux Tier 1 release candidate build: **`26,792,024` bytes** (`26.79 MB` / `25.55 MiB`) — **PASS**.
+
+### 7.1 Tier A — Headless Benchmarks (`cargo bench --locked -p gitrust-git --bench engine` & `gitrust-ui`)
+
+| Case | `2026-12-02` p50 (ms) | Wave 7 p50 (ms) | Wave 7 p95 (ms) | Delta vs. `2026-12-02` |
+| --- | ---: | ---: | ---: | ---: |
+| `engine_status_100` | `5.840` | **`2.807`** | `3.275` | `-51.9%` |
+| `engine_status_1000` | `12.934` | **`8.135`** | `10.405` | `-37.1%` |
+| `engine_status_10000` | `34.374` | **`29.509`** | `41.902` | `-14.2%` |
+| `engine_status_100000` | `60.713` | **`57.346`** | `70.551` | **`-5.5%`** *(target `<= 100 ms`)* |
+| `engine_diff_100000_lines` | `35.502` | **`34.394`** | `49.836` | `-3.1%` |
+| `engine_history_3000_page_50` | `21.960` | **`14.878`** | `36.613` | `-32.2%` |
+| `engine_status_batch_workers_1` | `149.149` | **`53.504`** | `77.540` | `-64.1%` |
+| `engine_status_batch_workers_2` | `74.222` | **`29.290`** | `38.118` | `-60.5%` |
+| `engine_status_batch_workers_4` | `35.749` | **`19.569`** | `26.171` | `-45.3%` |
+
+Virtualized release UI benchmarks (`cargo test --locked --release -p gitrust-ui -- --ignored --nocapture`):
+
+| Fixture | Median (ms/frame) | p95 (ms/frame) | Gate (`<= 1.0 ms` p95) |
+| --- | ---: | ---: | --- |
+| `100` list entries | `0.064 ms` | `0.071 ms` | PASS |
+| `1,000` list entries | `0.062 ms` | `0.072 ms` | PASS |
+| `10,000` list entries | `0.062 ms` | `0.065 ms` | PASS |
+| `100,000` highlighted Rust diff lines | **`0.062 ms`** | **`0.065 ms`** | **PASS** *(ideal `<= 0.5 ms`)* |
+| `1,024` branches | `0.059 ms` | `0.069 ms` | PASS |
+| `512` GitHub checks | `0.039 ms` | `0.043 ms` | PASS |
+| `1,024` files in discard review | `0.013 ms` | `0.013 ms` | PASS |
+
+### 7.2 Tier B — Isolated Virtual-Monitor Startup, 60s Idle & Symmetric 10k-File / 3k-Commit Comparison
+
+Measured inside a private `gnome-shell --headless --wayland --virtual-monitor 1200x800@60` compositor with ephemeral profiles. Warm startup uses `N = 5` PTY-timed runs after one warmup. Idle windows settle (`5 s` empty, `6 s` open repo for `gitRUST`; `12 s` for `GitHub Desktop`) before a `60.0 s` observation window.
+
+- **Warm Startup Latency (`<= 500 ms` target):**
+  - `gitRUST` (Wayland + Vulkan): **`139.91 ms`** median (`129.09 – 174.98 ms`, smoke lifecycle `435.36 ms`) — **PASS**.
+  - `gitRUST` (XWayland + Vulkan): **`156.48 ms`** median (`126.19 – 161.85 ms`, smoke lifecycle `447.32 ms`) — **PASS**.
+
+- **60s Settled Idle — Empty Workspace vs. Symmetric Disposable 10,000-File / 100-Modified / 3,000-Commit Repository:**
+
+| Metric (End of `60.0 s` Window) | `gitRUST` Empty (Wayland) | `gitRUST` Empty (XWayland) | `gitRUST` 10k/3k Repo (Wayland) | `gitRUST` 10k/3k Repo (XWayland) | `GitHub Desktop` `3.4.13-linux1` 10k/3k Repo (XWayland) | Ratio (`GHD / gitRUST` XWayland 10k/3k) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Active Processes** | `1` | `1` | **`1`** | **`1`** | **`12`** | **12.0× more** |
+| **Active Threads** | `16` | `17` | **`17`** | **`18`** | **`100`** | **5.6× more** |
+| **60s Settled Idle CPU** | **`0.0167%`** (`1` tick) | **`0.0000%`** (`0` ticks) | **`0.0167%`** (`1` tick) | **`0.0000%`** (`0` ticks) | **`0.5667%`** (`34` ticks) | Lower CPU (`< 1%`) |
+| **Idle `VmRSS` (Process Tree)** | `158.14 MB` | `111.03 MB` | `158.06 MB` | `160.55 MB` | `756.10 MB` | **4.7× higher** |
+| **Idle `PSS` (Process Tree)** | `81.87 MB` | `48.58 MB` | **`95.60 MB`** | **`97.46 MB`** | **`420.68 MB`** | **4.3× higher** |
+| **Idle `USS` (Unique Private RAM)** | **`63.02 MB`** | **`35.29 MB`** | **`81.67 MB`** | **`83.84 MB`** | **`282.94 MB`** | **3.4× higher** |
+| **Idle `RssAnon` (Heap + Stack)** | `35.56 MB` | `35.21 MB` | **`36.11 MB`** | **`38.88 MB`** | **`165.01 MB`** | **4.2× higher** |
+| **60s Idle `USS` Drift** | `-0.02 MB` | `-25.70 MB` | `-0.45 MB` | `-0.02 MB` | `-59.80 MB` | Stable |
+
+### 7.3 Remaining Open Stage D Performance Gates
+
+- **60-minute soak test (Tier B/C):** Pending dedicated 60-minute continuous run verifying `< 5 MB` `USS` drift and stable thread/FD counts.
+- **Tier C physical interactive desktop validation:** Smoke tests passed on the physical Fedora 45 GNOME session (Wayland and XWayland, native binary and AppImage), while full interactive QA on physical Fedora and Ubuntu sessions (Wayland IME composition, fractional HiDPI scaling, portal file picker, editor/terminal launch, AccessKit/Orca, and live network transfer responsiveness) remains open before the final `v1.0.0` version cut.

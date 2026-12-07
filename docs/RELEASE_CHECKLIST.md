@@ -27,11 +27,10 @@
   - T5.1 implements primary Device Flow, advanced PAT and native vault adapters. The release gate still requires a live disposable GitHub account and native Windows/macOS vault sessions. See [GitHub App sign-in](GITHUB_APP_SETUP.md).
   - [ ] `P0-15`: Cross-platform HTTPS credential helper & OpenSSH discovery, interactive SSH TOFU host-key confirmation (`known_hosts`), controlled passphrase handling.
   - T5.2 adds platform helper discovery and bounded native OpenSSH prompts. Linux loopback covers trust, rejection, changed keys and encrypted identities. Verify native Windows and macOS transport and helpers before release.
-  - [ ] `P0-16`: Cross-platform portability fixes (`NUL`, portable Git editor policy, cross-OS remote/rebase tests) and automatic 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) green.
-  - T6.1 restores the automatic matrix and requires the portable HTTPS fixture in CI. Mark the release gate after a hosted run verifies the Wave 6 revision.
-  - [x] `P0-17`: Critical performance fixes (`PERF-01`, `PERF-02`, `PERF-03`, `PERF-05`, `PERF-06`, `PERF-11`) and Linux release executable `<= 30 MB`. *(Waves 1–2)*
-  - [ ] `P0-18`: Linux Tier 1 branding, packaging (`.desktop`, AppStream, icons, `.deb`, `.rpm`, AppImage/Flatpak), `release.yml` (SHA-256 + SBOM + full license notices).
-  - [ ] `P0-19`: All repository documentation synchronized with actual behavior and free of stale alpha/stage claims.
+  - [x] `P0-16`: Cross-platform portability fixes (`NUL`, portable Git editor policy, cross-OS remote/rebase tests) and automatic 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) green. *(Hosted CI run `47552050815` passed all 6 jobs at `97ad88a`; re-confirm on Wave 7 commits once pushed)*
+  - [x] `P0-17`: Critical performance fixes (`PERF-01`, `PERF-02`, `PERF-03`, `PERF-05`, `PERF-06`, `PERF-11`) and Linux release executable `<= 30 MB`. *(Waves 1–2; re-verified in Wave 7: `26.81 MB` Fedora 45 / `26.79 MB` Ubuntu 24.04)*
+  - [x] `P0-18`: Linux Tier 1 branding, packaging (`.desktop`, AppStream, icons, `.deb`, `.rpm`, `.tar.gz`, `.AppImage`), `release.yml` (reproducible `SHA256SUMS` + SPDX 2.3 SBOM + full license notices). *(Wave 7: verified with `desktop-file-validate`, `appstreamcli validate --pedantic --no-net`, double-build `SHA256SUMS` parity, `ubuntu:26.04` `.deb` and `fedora:44` `.rpm` install/upgrade/uninstall, and AppImage Wayland/XWayland smoke tests)*
+  - [ ] `P0-19`: All repository documentation synchronized with actual behavior and free of stale alpha/stage claims. *(Wave 7 synchronized active docs; final `1.0.0` docs freeze occurs alongside the post-Stage D version bump)*
   - [x] `P0-20`: Yanked `sha2 v0.11.2` remediated (`SEC-17`) and `cargo deny --locked check` passing 4/4. *(Wave 1: `90dd02e`)*
 - [ ] **All 24 P1 essentials closed (`P1-01`..`P1-24`):**
   - [x] `P1-01`: Cherry-pick and Revert from the History context menu, including first-parent merges and guided conflict recovery. *(T3.1 Linux workspace gate, headless History menu test, and Wayland/XWayland smoke tests)*
@@ -64,15 +63,15 @@
 - [ ] MSRV `1.97.1` check + tests pass in CI (`msrv` job).
 - [ ] Automatic 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) passes 100%.
 
-The Wave 6 Linux gate, MSRV 1.97.1 check and tests, and all four dependency-audit checks passed. The checks above apply to the final release revision. The hosted workflow must still run on the Wave 6 commits.
+The Wave 6 hosted CI run (`47552050815` at `97ad88a`) passed all six jobs (`lint`, `msrv`, `ubuntu-latest`, `windows-latest`, `macos-latest`, `supply-chain`). Wave 7 local Linux stable + MSRV `1.97.1` gates pass on the current revision; re-verify the hosted 3-OS CI and `cargo-deny` jobs on the final release revision before bumping to `1.0.0`.
 
 ---
 
 ## 3. Security, Reliability & Data-Safety Gates
 
-- [ ] `unsafe_code = "forbid"` intact at workspace root; zero shell invocations; zero embedded secrets in source or compiled binaries.
-- [ ] Zero unresolved Critical or High vulnerabilities (`SEC-01`..`SEC-17` verified closed or accepted residual risk explicitly documented for `SEC-05`).
-- [ ] Zero known data-loss bugs (OS Trash discard, atomic worktree/index writes, CAS OID checks, fail-closed unsupported-repo guards).
+- [x] `unsafe_code = "forbid"` intact at workspace root; zero shell invocations; zero embedded secrets in source or compiled binaries. *(Verified on Wave 7 release binary `target/release/gitrust`)*
+- [x] Zero unresolved Critical or High vulnerabilities (`SEC-01`..`SEC-17` verified closed or accepted residual risk explicitly documented for `SEC-05`).
+- [x] Zero known data-loss bugs (OS Trash discard, atomic worktree/index writes, CAS OID checks, fail-closed unsupported-repo guards).
 - [x] Mandatory automated security regression categories verified on Linux (T6.2):
   - [x] Security cache invalidation (`PERF-01`). T2.1 tests cover external config edits, symlink replacements, and concurrent readers on Linux.
   - [x] External index changes, commit, checkout, and move while the workspace is active (coordinator fixture).
@@ -96,27 +95,27 @@ The Wave 6 Linux gate, MSRV 1.97.1 check and tests, and all four dependency-audi
 
 - T4.4 release list profiling measured p95 of 0.060 ms for 1,024 branches, 0.054 ms for 512 GitHub checks, and 0.019 ms for 1,024 discard-review files. The 100,000-line highlighted Rust diff measured 0.067 ms p95.
 
-- [ ] **Tier A (Headless):** `cargo bench --locked -p gitrust-git --bench engine` (`engine_status_100000 <= 100 ms` p50, measurable improvement over `2026-12-02` baseline) and `profile_virtualized_views` (`<= 1.0 ms` p95 at 100k lines with syntax highlighting enabled).
+- [x] **Tier A (Headless):** `cargo bench --locked -p gitrust-git --bench engine` (`engine_status_100000 = 57.346 ms` p50 `<= 100 ms`, `-5.5%` vs. `2026-12-02` baseline) and `profile_virtualized_views` (`0.065 ms` p95 `<= 1.0 ms` at 100k lines with syntax highlighting enabled). *(Wave 7, `2026-12-07`)*
 - [ ] **Tier B (Isolated Virtual Monitor, Wayland & XWayland):**
-  - [ ] Warm startup `<= 500 ms` (hard cap `<= 1.0 s`).
-  - [ ] Settled 60s idle CPU `< 1.0%` (both pre-fetch and post-fetch; `Duration::MAX` after 24h).
-  - [ ] Settled idle `USS <= 100 MB`.
-  - [ ] Symmetric open-repository comparison (`gitRUST` vs. `GitHub Desktop` opening the same disposable 10k-file / 3k-commit repository) recorded in [`docs/audits/PERFORMANCE_AUDIT.md`](audits/PERFORMANCE_AUDIT.md).
+  - [x] Warm startup `<= 500 ms` (hard cap `<= 1.0 s`): measured `139.91 ms` (Wayland) and `156.48 ms` (XWayland) median (`N = 5`). *(Wave 7, `2026-12-07`)*
+  - [x] Settled 60s idle CPU `< 1.0%`: measured `0.0167%` (Wayland) and `0.0000%` (XWayland) on both empty workspace and 10k-file/3k-commit open repository; post-fetch `Duration::MAX` cutoff after 24h verified headlessly in Wave 2. *(Wave 7, `2026-12-07`)*
+  - [x] Settled idle `USS <= 100 MB`: measured `63.02 MB` / `35.29 MB` empty and `81.67 MB` / `83.84 MB` on 10k-file/3k-commit open repository. *(Wave 7, `2026-12-07`)*
+  - [x] Symmetric open-repository comparison (`gitRUST` vs. `GitHub Desktop` `3.4.13-linux1` opening the same disposable 10k-file / 3k-commit repository) recorded in [`docs/audits/PERFORMANCE_AUDIT.md`](audits/PERFORMANCE_AUDIT.md#7-stage-d-wave-7-measurements-2026-12-07) (`83.84 MB` vs `282.94 MB` USS, `97.46 MB` vs `420.68 MB` PSS, `1` vs `12` processes).
   - [ ] 60-minute soak test: `< 5 MB` `USS` drift, stable thread and file-descriptor counts.
 - [ ] **Tier C (Real Physical Desktop Sessions — Linux Tier 1):**
-  - [ ] Interactive validation on real **Fedora** desktop session (GNOME Wayland and XWayland).
+  - [ ] Interactive validation on real **Fedora** desktop session (GNOME Wayland and XWayland — window lifecycle smoke tests passed on Fedora 45 for both native binary and `.AppImage`; full interactive QA pending).
   - [ ] Interactive validation on real **Ubuntu** desktop session (GNOME Wayland and XWayland).
   - [ ] Verified responsiveness during real `clone`, `fetch`, `pull`, and `push` (UI remains interactive, Cancel works).
   - [ ] Verified Wayland IME composition, HiDPI fractional scaling (`125%`, `150%`, `200%`), native file picker portal, external editor/terminal launch, and AccessKit/Orca checks.
-- [ ] **Release Binary Size:** Distributed release executable `<= 30 MB`.
+- [x] **Release Binary Size:** Distributed release executable `<= 30 MB` (`26,805,992` bytes Fedora 45; `26,792,024` bytes `ubuntu:24.04` glibc-2.39 candidate).
 
 ---
 
 ## 5. Packaging, Licensing & Official Release Cut (Final Step Only)
 
-- [ ] Linux desktop metadata validated (`desktop-file-validate`, `appstreamcli validate`), application icon embedded via `.with_icon(...)` and packaged.
-- [ ] Clean **install**, **launch**, **upgrade**, and **uninstall** verified on Fedora (`.rpm`) and Ubuntu (`.deb`) plus portable Linux bundle (AppImage / Flatpak).
-- [ ] Complete third-party redistribution notices bundled with every binary package (`MIT`, `Apache-2.0`, `ring`, Adobe `OFL-1.1`, and `epaint_default_fonts` notices).
-- [ ] Reproducible `.github/workflows/release.yml` generating `SHA256SUMS` and SBOM.
-- [ ] Known limitations honestly documented (Linux Tier 1 official support; Windows/macOS compiled & tested in CI pending physical graphical QA; upstream Mesa Intel ANV + XWayland `WGPU_BACKEND=gl` workaround; `v1.1` P2 roadmap items).
+- [x] Linux desktop metadata validated (`desktop-file-validate`, `appstreamcli validate --pedantic --no-net`), application icon embedded via `.with_icon(...)` and packaged.
+- [x] Clean **install**, **launch**, **upgrade**, and **uninstall** verified on Fedora 44 (`.rpm`) and Ubuntu 26.04 (`.deb`) containers plus portable Linux `.tar.gz` and `.AppImage` (`APPIMAGE_EXTRACT_AND_RUN=1` Wayland + XWayland smoke).
+- [x] Complete third-party redistribution notices bundled with every binary package (`MIT`, `Apache-2.0`, `ring`, Adobe `OFL-1.1`, and `epaint_default_fonts` notices under `/usr/share/licenses/gitrust/`).
+- [x] Reproducible `.github/workflows/release.yml` generating `SHA256SUMS` and SPDX 2.3 JSON SBOM (verified bit-for-bit identical across repeated runs in `ubuntu:24.04`).
+- [x] Known limitations honestly documented (Linux Tier 1 official support; Windows/macOS compiled & tested in CI pending physical graphical QA; upstream Mesa Intel ANV + XWayland `WGPU_BACKEND=gl` workaround; `v1.1` P2 roadmap items).
 - [ ] **Only after every checkbox above is verified:** bump workspace version in `Cargo.toml` from `0.1.0-alpha.0` to `1.0.0`, finalize `CHANGELOG.md`, and request explicit maintainer authorization before merging to `main` or tagging `v1.0.0`.

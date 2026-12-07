@@ -191,3 +191,18 @@ If Git reports dubious ownership, inspect the canonical path in the approval dia
 ## Stage 07 GitHub fixtures
 
 Run `cargo test --locked -p gitrust-providers` for deterministic HTTPS policy and REST contract tests using controlled loopback responses. The Linux vault integration test is opt-in and requires an isolated Secret Service session. A live Device Flow requires the owner's [GitHub App](GITHUB_APP_SETUP.md).
+
+## Linux Tier 1 Packaging (Wave 7)
+
+Reproducible Linux packages (`.tar.gz`, `.deb`, `.rpm`, and optional `.AppImage`) plus an SPDX 2.3 SBOM, bundled third-party license notices, and `SHA256SUMS` are assembled by [`packaging/scripts/package_linux.py`](../packaging/scripts/package_linux.py). See [`packaging/README.md`](../packaging/README.md) for prerequisites, `SOURCE_DATE_EPOCH` usage, and container install/upgrade/uninstall checks.
+
+```bash
+desktop-file-validate packaging/linux/gitrust.desktop
+appstreamcli validate --pedantic --no-net packaging/linux/io.github.enthonyaraujo.gitrust.metainfo.xml
+SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
+python3 packaging/scripts/package_linux.py \
+  --binary target/release/gitrust \
+  --output-dir dist/linux \
+  --formats tarball deb rpm \
+  --require-validators
+```
