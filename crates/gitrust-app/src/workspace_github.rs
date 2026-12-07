@@ -86,17 +86,23 @@ impl Coordinator {
         }
     }
 
+    /// Official public GitHub App Client ID for secretless Device Flow sign-in.
+    const DEFAULT_GITHUB_CLIENT_ID: &'static str = "Iv23licOiHln8rNmkGR5";
+
     pub(super) fn initialize_welcome(&mut self) {
         let completed = self.store.as_ref().map(Store::welcome_completed);
         self.view.offer_welcome = self.view.recent.paths.is_empty()
             && self.view.github.client_id.is_empty()
             && !self.view.storage_issue
             && matches!(completed, Some(Ok(false)));
-        if self.view.github.client_id.is_empty()
-            && let Some(id) = option_env!("GITRUST_GITHUB_CLIENT_ID")
-                .filter(|id| gitrust_providers::github::ClientId::new(id).is_ok())
-        {
-            self.view.github.client_id = id.into();
+        if self.view.github.client_id.is_empty() {
+            let candidate = std::env::var("GITRUST_GITHUB_CLIENT_ID")
+                .ok()
+                .or_else(|| option_env!("GITRUST_GITHUB_CLIENT_ID").map(str::to_owned))
+                .unwrap_or_else(|| String::from(Self::DEFAULT_GITHUB_CLIENT_ID));
+            if gitrust_providers::github::ClientId::new(&candidate).is_ok() {
+                self.view.github.client_id = candidate;
+            }
         }
     }
 
