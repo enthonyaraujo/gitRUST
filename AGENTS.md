@@ -64,3 +64,25 @@ When modifying UI or windowing behavior, launch the compiled binary on the avail
 
 - Do not automatically commit, push, merge, tag, create releases, or mutate remotes unless explicitly instructed by the maintainer.
 - Never perform destructive Git operations (`reset --hard`, `clean -fd`, force pushes) without explicit authorization.
+
+## 8. Cross-Agent Handoff (`HANDOFF.md`)
+
+- Both AGY and OpenCode (and any other coding agent working in this repository) must maintain a concise `HANDOFF.md` file at the repository root so work can seamlessly continue across tools or sessions.
+- **When starting a task or resuming work:** check if `HANDOFF.md` exists and read it alongside `git status` / `git diff` to recover the current state.
+- **When updating:** overwrite `HANDOFF.md` after completing any meaningful implementation milestone, investigation, or before ending a session (skip trivial Q&A that makes no changes).
+- Keep `HANDOFF.md` short, current, and structured with:
+  1. **Goal** — what is being built or fixed.
+  2. **Completed** — concrete changes already made and verified.
+  3. **In Progress / Remaining** — exact next steps to continue.
+  4. **Key Files & Decisions** — relevant paths, trade-offs, or constraints discovered.
+- `HANDOFF.md` is a local working file ignored by Git; do not commit it.
+
+## 9. Trello Task Tracking (`gitRUST` Board)
+
+- All coding agents (AGY, Codex, Claude, OpenCode, and any other assistant with Trello access) must keep the **gitRUST** Trello board (`https://trello.com/b/xlfMvQY4/gitrust`, workspace **Projetos**) synchronized with `HANDOFF.md` and repository progress.
+- **Truth boundary:** repository code and verified test output prove implementation; Trello tracks task order, specifications, active ownership, and review status.
+- **Local read access** uses `python3 scripts/trello-gitrust.py` from the repository root. It reads `Em andamento`, `A fazer`, and `Documentos Importantes` by default. See [local Trello access](docs/BUILD.md#local-trello-access) for credentials and list selection. Use an authorized Trello client for card updates.
+- **When starting work:** read `AGENTS.md`, `HANDOFF.md`, and check the board's `Em andamento` and `A fazer` lists (plus the `DIRETRIZES` card in `Documentos Importantes`). Move the task being worked on to `Em andamento`.
+- **Card format:** keep cards structured with `Onde`, `Referência`, `O que fazer`, `Regras que não podem faltar` (when applicable), `Pronto quando` (verifiable checklist), and `Depende de`. Use the color labels defined in `ORGANIZAÇÃO POR CORES`.
+- **When finishing a task locally:** after passing the mandatory validation gate (§6), update the card description (or add a concise comment if needed) with **Estado implementado**, **Commit**, **Validações**, and **Pendências**, move the card to `REVISÃO (BACK END)` or `REVISÃO (FRONT END)`, and overwrite `HANDOFF.md`. Never mark a card complete or move it to `Concluído` without explicit maintainer approval.
+- **If Trello MCP is unavailable in a session:** state it honestly in `HANDOFF.md` and in the user report so the next agent or maintainer can sync the card.
