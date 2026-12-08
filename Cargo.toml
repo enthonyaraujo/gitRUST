@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.97.1"
 license = "MIT"
@@ -19,11 +19,11 @@ publish = false
 
 [workspace.dependencies]
 # Internal workspace crates
-gitrust-core = { version = "1.0.0", path = "crates/gitrust-core" }
-gitrust-git = { version = "1.0.0", path = "crates/gitrust-git" }
-gitrust-ui = { version = "1.0.0", path = "crates/gitrust-ui" }
-gitrust-storage = { version = "1.0.0", path = "crates/gitrust-storage" }
-gitrust-providers = { version = "1.0.0", path = "crates/gitrust-providers" }
+gitrust-core = { version = "1.0.1", path = "crates/gitrust-core" }
+gitrust-git = { version = "1.0.1", path = "crates/gitrust-git" }
+gitrust-ui = { version = "1.0.1", path = "crates/gitrust-ui" }
+gitrust-storage = { version = "1.0.1", path = "crates/gitrust-storage" }
+gitrust-providers = { version = "1.0.1", path = "crates/gitrust-providers" }
 
 # Native GUI framework (explicitly excluding web_screen_reader and web targets)
 egui = { version = "0.37.0", default-features = false, features = [

@@ -85,5 +85,8 @@ fi
 %license %{_datadir}/licenses/gitrust/
 
 %changelog
+* Tue Dec 08 2026 Enthony Araujo de Oliveira <enthonyaraujo01@gmail.com> - 1.0.1-1
+- Stabilize Settings and Clone modals, prevent Working bar flicker on window move, remove commit summary 50/72 limiter, and add safe per-user data and credential cleanup on uninstall.
+
 * Mon Dec 07 2026 Enthony Araujo de Oliveira <enthonyaraujo01@gmail.com> - 1.0.0-1
 - First official 1.0.0 Linux Tier 1 release of gitRUST.

@@ -63,6 +63,17 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.0.1" date="2026-12-08" type="stable">
+      <description>
+        <p>
+          Patch release fixing Settings modal resizing across tabs, removing
+          the duplicate scroll area in the Clone Repository dialog, eliminating
+          intermittent Working bar flicker when dragging the window, removing
+          the 50/72 commit summary limiter, and adding safe per-user data and
+          OS keychain cleanup on uninstall.
+        </p>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-12-07" type="stable">
       <description>
         <p>
