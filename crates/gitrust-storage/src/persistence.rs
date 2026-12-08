@@ -1470,11 +1470,16 @@ mod tests {
         fs::create_dir_all(&victim).expect("victim dir");
         fs::write(victim.join("important.txt"), b"keep").expect("victim file");
 
-        let symlink_config = root.path().join("config").join("gitrust");
+        let app_dir = if cfg!(target_os = "macos") {
+            "io.gitRUST.gitRUST"
+        } else {
+            "gitrust"
+        };
+        let symlink_config = root.path().join("config").join(app_dir);
         fs::create_dir_all(symlink_config.parent().expect("parent")).expect("config parent");
         symlink(&victim, &symlink_config).expect("create symlink");
-        let missing_data = root.path().join("data").join("gitrust");
-        let missing_cache = root.path().join("cache").join("gitrust");
+        let missing_data = root.path().join("data").join(app_dir);
+        let missing_cache = root.path().join("cache").join(app_dir);
 
         let report = Store::purge_profile_dirs(&symlink_config, &missing_data, &missing_cache);
         assert_eq!(report.removed_directories, 0);
