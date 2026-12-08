@@ -60,18 +60,6 @@ fn append_trailer(description: &mut String, trailer: &str) {
     description.push_str(trailer);
 }
 
-fn subject_counter(title: &str, p: Palette) -> egui::RichText {
-    let count = title.trim().chars().count();
-    let color = match count {
-        0..=50 => p.muted,
-        51..=72 => p.warning,
-        _ => p.error,
-    };
-    egui::RichText::new(format!("{count} / 50 / 72"))
-        .color(color)
-        .small()
-}
-
 impl ChangesUi {
     pub(super) fn composer(
         &mut self,
@@ -145,11 +133,6 @@ impl ChangesUi {
                 &mut self.draft.title,
             );
         });
-        ui.label(subject_counter(&self.draft.title, p))
-            .on_hover_text(l.local(
-                "Subject length: 50 recommended, 72 maximum recommended",
-                "Tamanho do resumo: 50 recomendado, máximo recomendado de 72",
-            ));
         let description = l.local("Description", "Descrição");
         let height = (ui.available_height() - 66.0).max(34.0);
         Frame::new()
@@ -339,15 +322,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn summary_counter_uses_characters_and_exposes_both_thresholds() {
-        let p = Palette::for_theme(egui::Theme::Dark);
-        for count in [50, 51, 72, 73] {
-            let title = format!(" {} ", "á".repeat(count));
-            assert_eq!(
-                subject_counter(&title, p).text(),
-                format!("{count} / 50 / 72")
-            );
+    fn composer_allows_long_commit_summaries_without_character_limit() {
+        fn has_text(shape: &egui::Shape, needle: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.job.text.contains(needle),
+                egui::Shape::Vec(shapes) => shapes.iter().any(|child| has_text(child, needle)),
+                _ => false,
+            }
         }
+        let ctx = egui::Context::default();
+        let mut ui_state = ChangesUi {
+            counts: [1, 0, 0, 0],
+            ..ChangesUi::default()
+        };
+        ui_state.draft.title =
+            "fix(ui,packaging): stabilize modals, prevent Working bar flicker, and purge user data on uninstall"
+                .into();
+        let workspace = Workspace {
+            path: std::path::PathBuf::from("/tmp/repo"),
+            checkout: Checkout::Branch("main".into()),
+            has_remote: false,
+            changes: None,
+            safety: gitrust_core::workspaces::RepositorySafety::default(),
+        };
+        let view = ChangesView::default();
+        let p = Palette::for_theme(egui::Theme::Dark);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(360.0, 260.0),
+                )),
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                let _ = ui_state.composer(ui, &workspace, &view, Language::English, p, true);
+            },
+        );
+        output.textures_delta.clear();
+        assert!(
+            !output
+                .shapes
+                .iter()
+                .any(|shape| has_text(&shape.shape, "/ 50 / 72")),
+            "commit composer must not display a 50/72 character limit counter"
+        );
     }
 
     #[test]

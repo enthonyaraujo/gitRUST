@@ -94,6 +94,19 @@ fn push_github_path(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), StorageErr
     Ok(())
 }
 
+/// Summary of a safe per-user `gitRUST` data and credential purge.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PurgeReport {
+    /// Number of validated `gitRUST`-owned directories removed.
+    pub removed_directories: usize,
+    /// Number of validated `gitRUST`-owned auxiliary files removed (such as the Linux OAuth handler).
+    pub removed_files: usize,
+    /// Number of OS keychain/vault records removed, or `None` if the vault was unreachable.
+    pub removed_credentials: Option<usize>,
+    /// Number of candidate paths skipped because they failed strict safety checks.
+    pub skipped_unsafe_paths: usize,
+}
+
 /// Native per-user local settings and workspace storage.
 #[derive(Debug)]
 pub struct Store {
@@ -617,6 +630,206 @@ impl Store {
             }
         }
         write_atomic(&self.recent, &bytes)
+    }
+
+    /// Safely remove all per-user `gitRUST` configuration, local data, cache,
+    /// auxiliary desktop OAuth handler files, and OS keychain credentials.
+    ///
+    /// Never removes user Git repositories or paths outside the verified
+    /// `gitRUST`-owned directories.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::NoUserDirectory`] if platform user directories
+    /// cannot be resolved.
+    pub fn purge_user_data(
+        extra_device_clients: &[&str],
+        extra_browser_clients: &[&str],
+    ) -> Result<PurgeReport, StorageError> {
+        let dirs =
+            ProjectDirs::from("io", "gitRUST", "gitRUST").ok_or(StorageError::NoUserDirectory)?;
+        let config_dir = dirs.config_dir();
+        let data_dir = dirs.data_local_dir();
+        let cache_dir = dirs.cache_dir();
+
+        let mut device_clients: Vec<String> = extra_device_clients
+            .iter()
+            .filter(|id| !id.is_empty())
+            .map(|id| (*id).to_owned())
+            .collect();
+        let mut browser_clients: Vec<String> = extra_browser_clients
+            .iter()
+            .filter(|id| !id.is_empty())
+            .map(|id| (*id).to_owned())
+            .collect();
+
+        if let Ok((saved_device, saved_browser, _)) = Self::at(config_dir, data_dir).load_github() {
+            if !saved_device.is_empty() && !device_clients.contains(&saved_device) {
+                device_clients.push(saved_device);
+            }
+            if !saved_browser.is_empty() && !browser_clients.contains(&saved_browser) {
+                browser_clients.push(saved_browser);
+            }
+        }
+
+        let device_refs: Vec<&str> = device_clients.iter().map(String::as_str).collect();
+        let browser_refs: Vec<&str> = browser_clients.iter().map(String::as_str).collect();
+        let removed_credentials = crate::CredentialVault
+            .purge_all(&device_refs, &browser_refs)
+            .ok();
+
+        let mut report = Self::purge_profile_dirs(config_dir, data_dir, cache_dir);
+        report.removed_credentials = removed_credentials;
+
+        #[cfg(target_os = "linux")]
+        purge_linux_auxiliary_paths(&mut report);
+
+        Ok(report)
+    }
+
+    /// Safely remove strictly validated `gitRUST` profile directories without touching
+    /// symlinks or directories outside the expected application namespace.
+    #[must_use]
+    pub fn purge_profile_dirs(config: &Path, data: &Path, cache: &Path) -> PurgeReport {
+        let mut report = PurgeReport::default();
+        let mut seen: Vec<&Path> = Vec::with_capacity(3);
+        for candidate in [config, data, cache] {
+            if seen.contains(&candidate) {
+                continue;
+            }
+            seen.push(candidate);
+            remove_validated_app_dir(candidate, &mut report);
+            #[cfg(windows)]
+            remove_empty_windows_ancestors(candidate);
+        }
+        report
+    }
+}
+
+fn is_expected_app_dir(path: &Path) -> bool {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        path.file_name() == Some(std::ffi::OsStr::new("gitrust"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        path.file_name() == Some(std::ffi::OsStr::new("io.gitRUST.gitRUST"))
+    }
+    #[cfg(windows)]
+    {
+        let tail = path.file_name().and_then(std::ffi::OsStr::to_str);
+        let parent = path.parent().and_then(Path::file_name);
+        let grandparent = path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name);
+        matches!(tail, Some("config" | "data" | "cache"))
+            && parent == Some(std::ffi::OsStr::new("gitRUST"))
+            && grandparent == Some(std::ffi::OsStr::new("gitRUST"))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        path.file_name() == Some(std::ffi::OsStr::new("gitrust"))
+    }
+}
+
+fn remove_validated_app_dir(path: &Path, report: &mut PurgeReport) {
+    if !is_expected_app_dir(path) {
+        report.skipped_unsafe_paths += 1;
+        return;
+    }
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(_) => {
+            report.skipped_unsafe_paths += 1;
+            return;
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        report.skipped_unsafe_paths += 1;
+        return;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.uid() != rustix::process::getuid().as_raw() {
+            report.skipped_unsafe_paths += 1;
+            return;
+        }
+    }
+    if fs::remove_dir_all(path).is_ok() {
+        report.removed_directories += 1;
+    }
+}
+
+#[cfg(windows)]
+fn remove_empty_windows_ancestors(path: &Path) {
+    for ancestor in [path.parent(), path.parent().and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+    {
+        if ancestor.file_name() == Some(std::ffi::OsStr::new("gitRUST"))
+            && fs::symlink_metadata(ancestor)
+                .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        {
+            let _ = fs::remove_dir(ancestor);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn purge_linux_auxiliary_paths(report: &mut PurgeReport) {
+    use std::os::unix::fs::MetadataExt as _;
+    let uid = rustix::process::getuid().as_raw();
+
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".local/share"))
+                .filter(|path| path.is_absolute())
+        })
+    {
+        let oauth_desktop = data_home
+            .join("applications")
+            .join("io.github.enthonyaraujo.gitRUST.OAuth.desktop");
+        if let Ok(meta) = fs::symlink_metadata(&oauth_desktop) {
+            if !meta.file_type().is_symlink() && meta.is_file() && meta.uid() == uid {
+                if fs::remove_file(&oauth_desktop).is_ok() {
+                    report.removed_files += 1;
+                }
+            } else {
+                report.skipped_unsafe_paths += 1;
+            }
+        }
+    }
+
+    if let Some(runtime_root) = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        let runtime_dir = runtime_root.join("gitrust");
+        if let Ok(meta) = fs::symlink_metadata(&runtime_dir) {
+            if !meta.file_type().is_symlink()
+                && meta.is_dir()
+                && meta.uid() == uid
+                && meta.mode().trailing_zeros() >= 6
+            {
+                if fs::remove_dir_all(&runtime_dir).is_ok() {
+                    report.removed_directories += 1;
+                }
+            } else {
+                report.skipped_unsafe_paths += 1;
+            }
+        }
     }
 }
 
@@ -1157,5 +1370,115 @@ mod tests {
         recent.open(path);
         store.save_recent(&recent).expect("save native bytes");
         assert_eq!(store.load_recent().expect("reload native bytes"), recent);
+    }
+
+    #[test]
+    fn purge_profile_dirs_removes_only_validated_app_directories() {
+        let root = tempfile::tempdir().expect("isolated purge root");
+        #[cfg(target_os = "linux")]
+        let (config, data, cache) = (
+            root.path().join("config").join("gitrust"),
+            root.path().join("data").join("gitrust"),
+            root.path().join("cache").join("gitrust"),
+        );
+        #[cfg(target_os = "macos")]
+        let (config, data, cache) = (
+            root.path()
+                .join("Application Support")
+                .join("io.gitRUST.gitRUST"),
+            root.path()
+                .join("Application Support")
+                .join("io.gitRUST.gitRUST"),
+            root.path().join("Caches").join("io.gitRUST.gitRUST"),
+        );
+        #[cfg(windows)]
+        let (config, data, cache) = (
+            root.path()
+                .join("roaming")
+                .join("gitRUST")
+                .join("gitRUST")
+                .join("config"),
+            root.path()
+                .join("local")
+                .join("gitRUST")
+                .join("gitRUST")
+                .join("data"),
+            root.path()
+                .join("local")
+                .join("gitRUST")
+                .join("gitRUST")
+                .join("cache"),
+        );
+
+        let user_repo = root.path().join("user-git-repo");
+        fs::create_dir_all(user_repo.join(".git")).expect("sentinel repo");
+        fs::write(
+            user_repo.join(".git").join("HEAD"),
+            b"ref: refs/heads/main\n",
+        )
+        .expect("sentinel HEAD");
+
+        let store = Store::at(&config, &data);
+        store.complete_welcome().expect("welcome marker");
+        store
+            .save_preferences(Preferences {
+                scale_percent: 125,
+                ..Preferences::default()
+            })
+            .expect("preferences");
+        let mut recents = RecentRepositories::default();
+        recents.open(user_repo.clone());
+        store.save_recent(&recents).expect("recents");
+        store.save_pat_marker(true).expect("pat marker");
+        fs::create_dir_all(data.join("logs")).expect("logs dir");
+        fs::write(data.join("logs").join("runtime.log"), b"sanitized log\n").expect("log");
+        fs::create_dir_all(&cache).expect("cache dir");
+        fs::write(cache.join("entry.tmp"), b"cached").expect("cache entry");
+
+        let report = Store::purge_profile_dirs(&config, &data, &cache);
+        assert!(report.removed_directories >= 2);
+        assert_eq!(report.skipped_unsafe_paths, 0);
+        assert!(!config.exists());
+        assert!(!data.exists());
+        assert!(!cache.exists());
+
+        // Re-opening after purge starts in clean first-run state.
+        assert!(!store.welcome_completed().expect("fresh welcome"));
+        assert_eq!(
+            store.load_recent().expect("fresh recents").paths,
+            Vec::<PathBuf>::new()
+        );
+        assert!(!store.pat_saved().expect("fresh pat"));
+
+        // User Git repository must remain untouched.
+        assert!(user_repo.join(".git").join("HEAD").is_file());
+
+        // Refuses non-gitRUST directories (such as a user repository passed by mistake).
+        let rejected = Store::purge_profile_dirs(&user_repo, &user_repo, &user_repo);
+        assert_eq!(rejected.removed_directories, 0);
+        assert_eq!(rejected.skipped_unsafe_paths, 1);
+        assert!(user_repo.join(".git").join("HEAD").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_profile_dirs_refuses_symlinks_and_preserves_targets() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("isolated symlink test");
+        let victim = root.path().join("victim-repo");
+        fs::create_dir_all(&victim).expect("victim dir");
+        fs::write(victim.join("important.txt"), b"keep").expect("victim file");
+
+        let symlink_config = root.path().join("config").join("gitrust");
+        fs::create_dir_all(symlink_config.parent().expect("parent")).expect("config parent");
+        symlink(&victim, &symlink_config).expect("create symlink");
+        let missing_data = root.path().join("data").join("gitrust");
+        let missing_cache = root.path().join("cache").join("gitrust");
+
+        let report = Store::purge_profile_dirs(&symlink_config, &missing_data, &missing_cache);
+        assert_eq!(report.removed_directories, 0);
+        assert_eq!(report.skipped_unsafe_paths, 1);
+        assert!(victim.join("important.txt").is_file());
     }
 }

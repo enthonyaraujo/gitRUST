@@ -66,6 +66,8 @@ enum LaunchMode {
     PrintVersion,
     /// Prints usage summary to stdout and exits.
     PrintHelp,
+    /// Removes per-user `gitRUST` data, config, cache, and saved OS keychain credentials.
+    PurgeUserData,
 }
 
 fn parse_dimensions(raw: &str) -> Result<[f32; 2], String> {
@@ -103,6 +105,7 @@ where
         match flag {
             "--version" | "-V" => return Ok(LaunchMode::PrintVersion),
             "--help" | "-h" => return Ok(LaunchMode::PrintHelp),
+            "--purge-user-data" => return Ok(LaunchMode::PurgeUserData),
             "--diagnostics" => ui_options.diagnostics = Some(DiagnosticView::Gallery),
             "--reduce-motion" => ui_options.reduce_motion = true,
             "--diagnostic-view" => {
@@ -217,7 +220,8 @@ fn print_help(metadata: &AppMetadata) {
          --smoke-test                Launch native window, verify render/resize, and exit cleanly\n        \
          --smoke-initial-size        Keep default window size during --smoke-test\n        \
          --smoke-size <WxH>          Request logical viewport size '<WxH>' during --smoke-test\n        \
-         --smoke-screenshot <PATH>   Write captured GPU framebuffer as binary PPM (P6) during --smoke-test",
+         --smoke-screenshot <PATH>   Write captured GPU framebuffer as binary PPM (P6) during --smoke-test\n        \
+         --purge-user-data           Remove local gitRUST settings, data, cache, and saved GitHub credentials",
         name = metadata.name,
         version = metadata.version,
         stage_id = metadata.stage_id,
@@ -735,6 +739,41 @@ fn run_interactive(metadata: AppMetadata, options: UiOptions) -> ExitCode {
     }
 }
 
+fn run_purge_user_data() -> ExitCode {
+    const DEFAULT_GITHUB_CLIENT_ID: &str = "Iv23licOiHln8rNmkGR5";
+    let mut device_clients = vec![DEFAULT_GITHUB_CLIENT_ID.to_owned()];
+    if let Some(build_client) = option_env!("GITRUST_GITHUB_CLIENT_ID")
+        && !build_client.is_empty()
+        && !device_clients.iter().any(|id| id == build_client)
+    {
+        device_clients.push(build_client.to_owned());
+    }
+    if let Ok(env_client) = std::env::var("GITRUST_GITHUB_CLIENT_ID")
+        && !env_client.is_empty()
+        && !device_clients.iter().any(|id| id == &env_client)
+    {
+        device_clients.push(env_client);
+    }
+    let mut browser_clients = Vec::new();
+    if let Some(build_oauth) = option_env!("GITRUST_GITHUB_OAUTH_CLIENT_ID")
+        && !build_oauth.is_empty()
+    {
+        browser_clients.push(build_oauth.to_owned());
+    }
+    if let Ok(env_oauth) = std::env::var("GITRUST_GITHUB_OAUTH_CLIENT_ID")
+        && !env_oauth.is_empty()
+        && !browser_clients.iter().any(|id| id == &env_oauth)
+    {
+        browser_clients.push(env_oauth);
+    }
+    let device_refs: Vec<&str> = device_clients.iter().map(String::as_str).collect();
+    let browser_refs: Vec<&str> = browser_clients.iter().map(String::as_str).collect();
+    match gitrust_storage::Store::purge_user_data(&device_refs, &browser_refs) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
 fn main() -> ExitCode {
     install_panic_hook(gitrust_storage::Store::discover().ok());
     if let Some(code) = run_internal_helper() {
@@ -759,6 +798,7 @@ fn main() -> ExitCode {
             print_help(&metadata);
             ExitCode::SUCCESS
         }
+        LaunchMode::PurgeUserData => run_purge_user_data(),
         LaunchMode::Interactive(options) => run_interactive(metadata, options),
         LaunchMode::SmokeTest(smoke_opts, options) => {
             init_logging();
@@ -848,6 +888,10 @@ mod tests {
         assert!(matches!(
             parse_launch_mode(["gitrust", "-h"]),
             Ok(LaunchMode::PrintHelp)
+        ));
+        assert!(matches!(
+            parse_launch_mode(["gitrust", "--purge-user-data"]),
+            Ok(LaunchMode::PurgeUserData)
         ));
         assert!(matches!(
             parse_launch_mode(["gitrust", "--smoke-test"]),

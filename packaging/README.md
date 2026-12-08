@@ -45,3 +45,12 @@ Every generated package (`.tar.gz`, `.deb`, `.rpm`, and `.AppImage`) includes:
 - Adobe `SourceSans3-LICENSE.md` and `SourceCodePro-LICENSE.md` (SIL OFL 1.1).
 - `epaint_default_fonts` notices (`Hack-Regular.txt`, `OFL.txt`, `UFL.txt`, `egui-icons.txt`, `emoji-icon-font-mit-license.txt`).
 - `ring` notices (`LICENSE`, `LICENSE-BoringSSL`, `LICENSE-other-bits`, `third_party-fiat-LICENSE`).
+
+## Uninstall & Per-User Data Cleanup
+
+`gitRUST` provides a native `--purge-user-data` CLI flag that removes only verified `gitRUST`-owned configuration, local data, cache, Linux OAuth handler, and OS keychain/Secret Service credentials without touching user Git repositories:
+
+- **Fedora / RHEL (`.rpm`):** `%preun` runs `gitrust --purge-user-data` automatically on full uninstall (`$1 == 0`) while preserving data across upgrades (`$1 >= 1`).
+- **Ubuntu / Debian (`.deb`):** `postrm` removes verified `gitRUST` user directories and clears Secret Service entries (when `secret-tool` is available) on `apt purge gitrust`, preserving data on upgrades and plain `remove`. Users can also run `gitrust --purge-user-data` before removal.
+- **Windows (Inno Setup):** the uninstaller prompts whether to remove local settings, data, and saved GitHub credentials via `gitrust.exe --purge-user-data` (or accepts `/PURGEUSERDATA` during silent uninstall).
+- **macOS (`.app` / `.dmg`) and portable Linux builds (`.tar.gz`, `.AppImage`):** run `gitrust --purge-user-data` (for example `/Applications/gitRUST.app/Contents/MacOS/gitrust --purge-user-data`) before deleting the application bundle or binary.

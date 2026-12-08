@@ -169,15 +169,19 @@ impl Picker {
         {
             ui.label(&active.profile.login);
         }
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             let label = l.local("Filter by owner/repository", "Filtrar por dono/repositório");
-            c::text_field(
-                ui,
-                Id::unique("clone-github-filter"),
-                label,
-                &mut self.query,
+            let button_width = 84.0;
+            let field_width =
+                (ui.available_width() - button_width - ui.spacing().item_spacing.x).max(120.0);
+            ui.add_sized(
+                egui::vec2(field_width, crate::theme::size::CONTROL),
+                egui::TextEdit::singleline(&mut self.query)
+                    .id(Id::unique("clone-github-filter"))
+                    .hint_text(label),
             )
-            .accessible_name(label);
+            .accessible_name(label)
+            .on_hover_text(label);
             if ui
                 .add_enabled(!view.busy, Button::new(l.local("Refresh", "Atualizar")))
                 .clicked()
@@ -249,10 +253,13 @@ impl Picker {
                 "No repositories match this filter.",
                 "Nenhum repositório corresponde ao filtro.",
             ));
+            return None;
         }
+        let max_height = (ui.ctx().content_rect().height() - 380.0).clamp(78.0, 220.0);
         ScrollArea::vertical()
             .id_salt("clone-github-rows")
-            .max_height(154.0)
+            .max_height(max_height)
+            .auto_shrink([false, true])
             .show_rows(ui, 26.0, repos.len(), |ui, visible| {
                 for index in visible {
                     let repo = repos[index];
@@ -443,6 +450,83 @@ mod tests {
         view.accounts = accounts.into();
         picker.update_account(&view);
         render(&mut picker, &view, "Reconnect to load");
+    }
+
+    #[test]
+    fn clone_modal_uses_single_scroll_area_and_fits_viewports() {
+        use super::super::{FormKind, ManagerUi};
+        use gitrust_core::workspaces::RepositoryView;
+
+        for (viewport_w, viewport_h) in [(1200.0, 800.0), (800.0, 520.0)] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut manager = ManagerUi::default();
+            let mut github_view = view();
+            let repositories: Vec<Repository> = (0..30)
+                .map(|index| repo("team", &format!("project-{index:02}"), index % 2 == 0))
+                .collect();
+            github_view.clone_catalog = Some(CloneCatalog {
+                account: account(),
+                generation: 1,
+                repositories: repositories.into(),
+                notice: None,
+                next: Some(2),
+            });
+            manager.view = RepositoryView {
+                github: github_view,
+                ..RepositoryView::default()
+            };
+            manager.open_form(FormKind::Clone);
+
+            let mut confirm_visible = false;
+            let mut modal_rect = None;
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(viewport_w, viewport_h),
+                        )),
+                        ..egui::RawInput::default()
+                    },
+                    |ui| {
+                        manager.dialogs(
+                            ui,
+                            Palette::for_theme(egui::Theme::Dark),
+                            Language::English,
+                        );
+                    },
+                );
+                output.textures_delta.clear();
+                modal_rect = ctx.memory(|m| m.area_rect(Id::unique("workspace-form")));
+                let limit = ctx.content_rect();
+                if let Some(update) = output.platform_output.accesskit_update {
+                    confirm_visible |= update.nodes.iter().any(|(_, node)| {
+                        node.label() == Some("Confirm clone")
+                            && node.bounds().is_some_and(|rect| {
+                                rect.y0 >= f64::from(limit.top())
+                                    && rect.y1 <= f64::from(limit.bottom())
+                            })
+                    });
+                }
+            }
+
+            let outer_scroll_id = Id::unique("workspace-form").with("workspace-form-scroll");
+            assert!(
+                egui::scroll_area::State::load(&ctx, outer_scroll_id).is_none(),
+                "clone modal must not wrap form in an outer ScrollArea"
+            );
+            let modal_rect = modal_rect.expect("workspace-form modal rect must exist");
+            assert!(
+                modal_rect.height() <= viewport_h,
+                "clone modal ({} px) exceeded viewport height ({viewport_h} px)",
+                modal_rect.height()
+            );
+            assert!(
+                confirm_visible,
+                "Confirm clone button must stay visible at {viewport_w}x{viewport_h}"
+            );
+        }
     }
 
     fn contains(shape: &egui::Shape, label: &str) -> bool {

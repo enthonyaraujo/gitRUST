@@ -291,6 +291,7 @@ struct Coordinator {
     watch_epoch: u64,
     watch_events: Sender<(u64, bool)>,
     debounce: Debounce,
+    unfocused_since: Option<Instant>,
     auto_fetch: AutoFetch,
     operation_epoch: u64,
     ssh_answer: Option<SshAnswer>,
@@ -329,6 +330,7 @@ impl Coordinator {
             watch_epoch: 0,
             watch_events,
             debounce: Debounce::default(),
+            unfocused_since: None,
             auto_fetch: AutoFetch::default(),
             operation_epoch: 0,
             ssh_answer: None,
@@ -664,15 +666,28 @@ impl Coordinator {
     }
 
     fn focus_changed(&mut self, focused: bool) {
+        self.focus_changed_at(focused, Instant::now());
+    }
+
+    fn focus_changed_at(&mut self, focused: bool, now: Instant) {
+        const FOCUS_REFRESH_MIN_AWAY: Duration = Duration::from_secs(3);
         if self.auto_fetch.focused != focused {
             self.auto_fetch.focused = focused;
-            self.auto_fetch.schedule(Instant::now());
+            self.auto_fetch.schedule(now);
         }
         if focused {
-            if self.view.active.is_some() {
-                self.debounce.record(Instant::now());
+            let away = self
+                .unfocused_since
+                .take()
+                .map(|since| now.saturating_duration_since(since));
+            let should_refresh = self.view.active.is_some()
+                && (!self.view.watching
+                    || away.is_some_and(|duration| duration >= FOCUS_REFRESH_MIN_AWAY));
+            if should_refresh {
+                self.debounce.record(now);
             }
         } else {
+            self.unfocused_since.get_or_insert(now);
             self.cancel_auto_fetch();
         }
     }
@@ -1523,6 +1538,52 @@ mod tests {
                 .recv_timeout(Duration::from_millis(100))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn transient_focus_blips_do_not_trigger_refresh_when_watching() {
+        let (events, _) = bounded(1);
+        let (watch, _) = bounded(1);
+        let (complete, _) = bounded(1);
+        let mailbox = Arc::new(Mutex::new(ViewUpdate::default()));
+        let mut service = Coordinator::new(
+            None,
+            mailbox,
+            egui::Context::default(),
+            events,
+            watch,
+            complete,
+        );
+        service.view.active = Some(Workspace {
+            path: PathBuf::from("/tmp/example-repo"),
+            checkout: Checkout::Branch("main".into()),
+            has_remote: false,
+            changes: None,
+            safety: gitrust_core::workspaces::RepositorySafety::default(),
+        });
+        service.view.watching = true;
+
+        let t0 = Instant::now();
+        // Initial focus when already watching must not schedule a duplicate refresh.
+        service.focus_changed_at(true, t0);
+        assert!(service.debounce.0.is_none());
+
+        // A brief focus loss/regain (e.g. window manager grab while dragging the titlebar)
+        // must not trigger a redundant Git refresh while filesystem watching is active.
+        service.focus_changed_at(false, t0 + Duration::from_millis(500));
+        service.focus_changed_at(true, t0 + Duration::from_millis(2_000));
+        assert!(service.debounce.0.is_none());
+
+        // Returning after being away for >= 3s schedules a legitimate refresh.
+        service.focus_changed_at(false, t0 + Duration::from_secs(3));
+        service.focus_changed_at(true, t0 + Duration::from_secs(6));
+        assert!(service.debounce.0.is_some());
+
+        // When filesystem watching is unavailable, focus regain remains the refresh fallback.
+        service.debounce.0 = None;
+        service.view.watching = false;
+        service.focus_changed_at(true, t0 + Duration::from_secs(7));
+        assert!(service.debounce.0.is_some());
     }
 
     #[test]

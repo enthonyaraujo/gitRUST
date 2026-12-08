@@ -242,10 +242,21 @@ jobs:
               test -f /usr/share/licenses/gitrust/LICENSE
               test -f /usr/share/licenses/gitrust/ring/LICENSE
               test -f /usr/share/licenses/gitrust/fonts/epaint_default_fonts/UFL.txt
+              mkdir -p /root/.config/gitrust /root/.local/share/gitrust/logs /root/.cache/gitrust /root/.local/share/applications /root/user-repo/.git
+              touch /root/.config/gitrust/preferences.bin /root/.local/share/gitrust/recent.bin /root/.cache/gitrust/cache.tmp
+              touch /root/.local/share/applications/io.github.enthonyaraujo.gitRUST.OAuth.desktop
+              echo "ref: refs/heads/main" > /root/user-repo/.git/HEAD
               apt-get install -y /work/upgrade/gitrust_*.deb
               gitrust --version
+              test -f /root/.config/gitrust/preferences.bin
+              test -f /root/.local/share/gitrust/recent.bin
               apt-get purge -y gitrust
               test ! -e /usr/bin/gitrust
+              test ! -e /root/.config/gitrust
+              test ! -e /root/.local/share/gitrust
+              test ! -e /root/.cache/gitrust
+              test ! -e /root/.local/share/applications/io.github.enthonyaraujo.gitRUST.OAuth.desktop
+              test -f /root/user-repo/.git/HEAD
             '
 
   verify-fedora-rpm:
@@ -282,10 +293,21 @@ jobs:
               test -f /usr/share/licenses/gitrust/LICENSE
               test -f /usr/share/licenses/gitrust/ring/LICENSE
               test -f /usr/share/licenses/gitrust/fonts/epaint_default_fonts/UFL.txt
+              mkdir -p /root/.config/gitrust /root/.local/share/gitrust/logs /root/.cache/gitrust /root/.local/share/applications /root/user-repo/.git
+              touch /root/.config/gitrust/preferences.bin /root/.local/share/gitrust/recent.bin /root/.cache/gitrust/cache.tmp
+              touch /root/.local/share/applications/io.github.enthonyaraujo.gitRUST.OAuth.desktop
+              echo "ref: refs/heads/main" > /root/user-repo/.git/HEAD
               dnf upgrade -y /work/upgrade/gitrust-*.rpm
               gitrust --version
+              test -f /root/.config/gitrust/preferences.bin
+              test -f /root/.local/share/gitrust/recent.bin
               dnf remove -y gitrust
               test ! -e /usr/bin/gitrust
+              test ! -e /root/.config/gitrust
+              test ! -e /root/.local/share/gitrust
+              test ! -e /root/.cache/gitrust
+              test ! -e /root/.local/share/applications/io.github.enthonyaraujo.gitRUST.OAuth.desktop
+              test -f /root/user-repo/.git/HEAD
             '
 
   verify-portable:
@@ -311,6 +333,18 @@ jobs:
           chmod +x dist/release/gitrust-*-x86_64.AppImage
           APPIMAGE_EXTRACT_AND_RUN=1 dist/release/gitrust-*-x86_64.AppImage --version
           APPIMAGE_EXTRACT_AND_RUN=1 dist/release/gitrust-*-x86_64.AppImage --help >/dev/null
+          PURGE_TMP="$(mktemp -d)"
+          mkdir -p "$PURGE_TMP/config/gitrust" "$PURGE_TMP/data/gitrust/logs" "$PURGE_TMP/cache/gitrust" "$PURGE_TMP/data/applications" "$PURGE_TMP/user-repo/.git"
+          touch "$PURGE_TMP/config/gitrust/preferences.bin" "$PURGE_TMP/data/gitrust/recent.bin" "$PURGE_TMP/data/applications/io.github.enthonyaraujo.gitRUST.OAuth.desktop"
+          echo "ref: refs/heads/main" > "$PURGE_TMP/user-repo/.git/HEAD"
+          XDG_CONFIG_HOME="$PURGE_TMP/config" XDG_DATA_HOME="$PURGE_TMP/data" XDG_CACHE_HOME="$PURGE_TMP/cache" \
+            /tmp/tarball-check/gitrust-*-linux-x86_64/bin/gitrust --purge-user-data
+          test ! -e "$PURGE_TMP/config/gitrust"
+          test ! -e "$PURGE_TMP/data/gitrust"
+          test ! -e "$PURGE_TMP/cache/gitrust"
+          test ! -e "$PURGE_TMP/data/applications/io.github.enthonyaraujo.gitRUST.OAuth.desktop"
+          test -f "$PURGE_TMP/user-repo/.git/HEAD"
+          rm -rf "$PURGE_TMP"
 
   package-windows:
     name: Build Windows x86_64 Installer

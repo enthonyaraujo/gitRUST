@@ -291,12 +291,79 @@ def build_deb(stage_dir: Path, output_path: Path, version: str, release: str, ep
         " and zero telemetry.\n"
     ).encode("utf-8")
     md5_bytes = ("\n".join(sorted(md5_lines)) + "\n").encode("utf-8")
+    postrm_script = (
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "\n"
+        'if [ "${1:-}" != "purge" ]; then\n'
+        "    exit 0\n"
+        "fi\n"
+        "\n"
+        "safe_remove_gitrust_dir() {\n"
+        '    target="$1"\n'
+        '    [ -n "$target" ] || return 0\n'
+        '    case "$target" in\n'
+        "        /*..*|*'/../'*|*'/..') return 0 ;;\n"
+        "        /*/gitrust)\n"
+        '            if [ -d "$target" ] && [ ! -L "$target" ]; then\n'
+        '                rm -rf -- "$target"\n'
+        "            fi\n"
+        "            ;;\n"
+        "    esac\n"
+        "}\n"
+        "\n"
+        "safe_remove_oauth_desktop() {\n"
+        '    target="$1"\n'
+        '    [ -n "$target" ] || return 0\n'
+        '    case "$target" in\n'
+        "        /*/applications/io.github.enthonyaraujo.gitRUST.OAuth.desktop)\n"
+        '            if [ -f "$target" ] && [ ! -L "$target" ]; then\n'
+        '                rm -f -- "$target"\n'
+        "            fi\n"
+        "            ;;\n"
+        "    esac\n"
+        "}\n"
+        "\n"
+        "purge_home() {\n"
+        '    user="$1"\n'
+        '    uid="$2"\n'
+        '    home="$3"\n'
+        '    [ -n "$home" ] && [ -d "$home" ] && [ ! -L "$home" ] || return 0\n'
+        '    safe_remove_gitrust_dir "$home/.config/gitrust"\n'
+        '    safe_remove_gitrust_dir "$home/.local/share/gitrust"\n'
+        '    safe_remove_gitrust_dir "$home/.cache/gitrust"\n'
+        '    safe_remove_oauth_desktop "$home/.local/share/applications/io.github.enthonyaraujo.gitRUST.OAuth.desktop"\n'
+        '    safe_remove_gitrust_dir "/run/user/$uid/gitrust"\n'
+        '    if [ -S "/run/user/$uid/bus" ] && command -v secret-tool >/dev/null 2>&1; then\n'
+        '        if [ "$uid" -eq 0 ]; then\n'
+        '            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" secret-tool clear application gitRUST >/dev/null 2>&1 || true\n'
+        "        elif command -v runuser >/dev/null 2>&1; then\n"
+        '            runuser -u "$user" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" secret-tool clear application gitRUST >/dev/null 2>&1 || true\n'
+        "        fi\n"
+        "    fi\n"
+        "}\n"
+        "\n"
+        'purge_home root 0 /root\n'
+        'if [ -r /etc/passwd ]; then\n'
+        '    while IFS=: read -r user _ uid _ _ home _; do\n'
+        '        case "$uid" in\n'
+        "            ''|*[!0-9]*) continue ;;\n"
+        "        esac\n"
+        '        if [ "$uid" -ge 1000 ] && [ "$uid" -lt 65534 ]; then\n'
+        '            purge_home "$user" "$uid" "$home"\n'
+        "        fi\n"
+        "    done < /etc/passwd\n"
+        "fi\n"
+        "\n"
+        "exit 0\n"
+    ).encode("utf-8")
 
     control_tar = build_deterministic_targz(
         [
             ("./", None, 0o755, None),
             ("./control", control_text, 0o644, None),
             ("./md5sums", md5_bytes, 0o644, None),
+            ("./postrm", postrm_script, 0o755, None),
         ],
         epoch,
     )

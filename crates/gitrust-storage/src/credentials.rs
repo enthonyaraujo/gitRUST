@@ -178,6 +178,31 @@ mod linux {
             }
             Ok(())
         }
+
+        /// Remove every credential entry stored by `gitRUST` from the OS secret vault.
+        ///
+        /// # Errors
+        /// Returns `Unavailable` if the native Secret Service cannot be reached.
+        pub fn purge_all(
+            self,
+            _device_clients: &[&str],
+            _browser_clients: &[&str],
+        ) -> Result<usize, Error> {
+            let service = connect()?;
+            let items = service
+                .search_items(HashMap::from([("application", "gitRUST")]))
+                .map_err(|_| Error::Unavailable)?;
+            if !items.locked.is_empty() {
+                let _ = service.unlock_all(&items.locked.iter().collect::<Vec<_>>());
+            }
+            let mut removed = 0usize;
+            for item in items.unlocked.into_iter().chain(items.locked) {
+                if item.delete().is_ok() {
+                    removed += 1;
+                }
+            }
+            Ok(removed)
+        }
     }
 }
 
@@ -220,6 +245,14 @@ impl CredentialVault {
         _method: gitrust_core::github::AuthMethod,
         _id: u64,
     ) -> Result<(), CredentialError> {
+        Err(CredentialError::Unavailable)
+    }
+
+    pub fn purge_all(
+        self,
+        _device_clients: &[&str],
+        _browser_clients: &[&str],
+    ) -> Result<usize, CredentialError> {
         Err(CredentialError::Unavailable)
     }
 }
@@ -347,6 +380,51 @@ mod native {
             }
             ids.retain(|other| *other != id);
             save_index(&index, &ids)
+        }
+
+        pub fn purge_all(
+            self,
+            device_clients: &[&str],
+            browser_clients: &[&str],
+        ) -> Result<usize, Error> {
+            use gitrust_core::github::PAT_NAMESPACE;
+
+            let mut removed = 0usize;
+            let mut purge_scope = |client: &str, method: AuthMethod| {
+                if client.is_empty() {
+                    return;
+                }
+                let service = scope(client, method);
+                let Ok(index) = entry(&service, "accounts") else {
+                    return;
+                };
+                if let Ok(ids) = accounts(&index) {
+                    for id in ids {
+                        if let Ok(item) = entry(&service, &id.to_string())
+                            && item.delete_credential().is_ok()
+                        {
+                            removed += 1;
+                        }
+                    }
+                }
+                if index.delete_credential().is_ok() {
+                    removed += 1;
+                }
+            };
+            for client in device_clients {
+                purge_scope(client, AuthMethod::Device);
+            }
+            for client in browser_clients {
+                purge_scope(client, AuthMethod::Browser);
+                if !client.is_empty()
+                    && let Ok(secret) = entry("io.gitrust.oauth-client", client)
+                    && secret.delete_credential().is_ok()
+                {
+                    removed += 1;
+                }
+            }
+            purge_scope(PAT_NAMESPACE, AuthMethod::Pat);
+            Ok(removed)
         }
     }
 }

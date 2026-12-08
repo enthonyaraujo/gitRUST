@@ -3,7 +3,7 @@
 mod credentials;
 mod persistence;
 pub use credentials::{CredentialError, CredentialVault};
-pub use persistence::{GithubBindings, StorageError, Store};
+pub use persistence::{GithubBindings, PurgeReport, StorageError, Store};
 
 use gitrust_core::CrateStageStatus;
 

@@ -46,3 +46,46 @@ Name: "{autodesktop}\gitRUST"; Filename: "{app}\gitrust.exe"; IconFilename: "{ap
 
 [Run]
 Filename: "{app}\gitrust.exe"; Description: "{cm:LaunchProgram,gitRUST}"; Flags: nowait postinstall skipifsilent
+
+[CustomMessages]
+english.PurgeUserDataPrompt=Do you also want to remove gitRUST local settings, data, and saved GitHub authentication?%n%nYour Git repositories will not be touched.
+brazilianportuguese.PurgeUserDataPrompt=Deseja também remover as configurações locais, dados do gitRUST e a autenticação salva do GitHub?%n%nSeus repositórios Git não serão alterados.
+
+[Code]
+function HasUninstallParam(const Param: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), Param) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
+  ShouldPurge: Boolean;
+  ExePath: String;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    ExePath := ExpandConstant('{app}\gitrust.exe');
+    if not FileExists(ExePath) then
+      Exit;
+
+    if UninstallSilent then
+      ShouldPurge := HasUninstallParam('/PURGEUSERDATA')
+    else
+      ShouldPurge :=
+        MsgBox(CustomMessage('PurgeUserDataPrompt'), mbConfirmation, MB_YESNO) = IDYES;
+
+    if ShouldPurge then
+      Exec(ExePath, '--purge-user-data', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+end;

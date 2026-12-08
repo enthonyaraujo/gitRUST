@@ -49,6 +49,33 @@ install -m 0644 "%{gitrust_stage_dir}/share/metainfo/io.github.enthonyaraujo.git
 cp -a "%{gitrust_stage_dir}/share/icons/hicolor/." %{buildroot}%{_datadir}/icons/hicolor/
 cp -a "%{gitrust_stage_dir}/share/licenses/gitrust/." %{buildroot}%{_datadir}/licenses/gitrust/
 
+%preun
+if [ "$1" -eq 0 ] && [ -x "%{_bindir}/gitrust" ]; then
+    if [ "$(id -u)" -eq 0 ]; then
+        if [ -d /root/.config/gitrust ] || [ -d /root/.local/share/gitrust ] || [ -d /root/.cache/gitrust ] || [ -f /root/.local/share/applications/io.github.enthonyaraujo.gitRUST.OAuth.desktop ]; then
+            HOME=/root XDG_CONFIG_HOME=/root/.config XDG_DATA_HOME=/root/.local/share XDG_CACHE_HOME=/root/.cache "%{_bindir}/gitrust" --purge-user-data >/dev/null 2>&1 || true
+        fi
+        while IFS=: read -r user _ uid _ _ home _; do
+            case "$uid" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            if [ "$uid" -ge 1000 ] && [ "$uid" -lt 65534 ] && [ -n "$home" ] && [ -d "$home" ] && [ ! -L "$home" ]; then
+                if [ -d "$home/.config/gitrust" ] || [ -d "$home/.local/share/gitrust" ] || [ -d "$home/.cache/gitrust" ] || [ -f "$home/.local/share/applications/io.github.enthonyaraujo.gitRUST.OAuth.desktop" ] || [ -S "/run/user/$uid/bus" ]; then
+                    if command -v runuser >/dev/null 2>&1; then
+                        if [ -S "/run/user/$uid/bus" ]; then
+                            runuser -u "$user" -- env HOME="$home" XDG_CONFIG_HOME="$home/.config" XDG_DATA_HOME="$home/.local/share" XDG_CACHE_HOME="$home/.cache" XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "%{_bindir}/gitrust" --purge-user-data >/dev/null 2>&1 || true
+                        else
+                            runuser -u "$user" -- env HOME="$home" XDG_CONFIG_HOME="$home/.config" XDG_DATA_HOME="$home/.local/share" XDG_CACHE_HOME="$home/.cache" "%{_bindir}/gitrust" --purge-user-data >/dev/null 2>&1 || true
+                        fi
+                    fi
+                fi
+            fi
+        done < /etc/passwd
+    else
+        "%{_bindir}/gitrust" --purge-user-data >/dev/null 2>&1 || true
+    fi
+fi
+
 %files
 %{_bindir}/gitrust
 %{_datadir}/applications/gitrust.desktop

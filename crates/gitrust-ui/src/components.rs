@@ -665,11 +665,23 @@ pub(crate) fn modal<R>(
     title: &str,
     body: impl FnOnce(&mut Ui) -> R,
 ) -> egui::ModalResponse<R> {
+    modal_with_width(ui, id, p, title, 370.0, body)
+}
+
+pub(crate) fn modal_with_width<R>(
+    ui: &Ui,
+    id: &'static str,
+    p: Palette,
+    title: &str,
+    max_width: f32,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> egui::ModalResponse<R> {
     let padding = if ui.ctx().content_rect().height() < 260.0 {
         size::MD
     } else {
         size::LG
     };
+    let width = (ui.ctx().content_rect().width() - 72.0).clamp(200.0, max_width);
     egui::Modal::new(Id::unique(id))
         .frame(
             panel(p.surface, padding)
@@ -677,7 +689,7 @@ pub(crate) fn modal<R>(
                 .corner_radius(size::RADIUS),
         )
         .show(ui.ctx(), |ui| {
-            ui.set_width((ui.ctx().content_rect().width() - 72.0).clamp(200.0, 370.0));
+            ui.set_width(width);
             ui.heading(title);
             ui.add_space(f32::from(size::SM));
             body(ui)

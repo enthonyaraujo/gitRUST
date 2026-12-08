@@ -284,65 +284,62 @@ impl Desktop {
         }
     }
     fn settings_dialog(&mut self, ui: &mut Ui, l: Language, p: Palette) {
-        let r = c::modal(ui, "settings", p, l.text(Text::Settings), |ui| {
-            if self.managed.is_some() {
-                c::tabs(
-                    ui,
-                    &mut self.settings_page,
-                    &[
-                        (SettingsPage::Appearance, l.local("Appearance", "Aparência")),
-                        (SettingsPage::Git, "Git"),
-                        (
-                            SettingsPage::Integrations,
-                            l.local("Integrations", "Integrações"),
-                        ),
-                        (SettingsPage::Accounts, l.local("Accounts", "Contas")),
-                        (SettingsPage::Advanced, l.local("Advanced", "Avançado")),
-                    ],
-                    p,
-                );
-            }
-            let max_height = (ui.ctx().content_rect().height() - 130.0).max(size::CONTROL);
-            let accounts = ScrollArea::vertical()
-                .id_salt(self.settings_page as u8)
-                .max_height(max_height)
-                .show(ui, |ui| {
-                    match (self.settings_page, &mut self.managed) {
-                        (SettingsPage::Git, Some(managed)) => {
-                            self.settings_identity.show(ui, managed, l);
-                        }
-                        (SettingsPage::Integrations, Some(managed)) => {
-                            self.settings_integrations.show(ui, managed, l);
-                        }
-                        (SettingsPage::Accounts, Some(_)) => {
-                            return ui
-                                .button(l.local("GitHub Accounts", "Contas do GitHub"))
-                                .clicked();
-                        }
-                        (SettingsPage::Advanced, Some(_)) => {
-                            ui.checkbox(
-                                &mut self.options.reduce_motion,
-                                l.local("Reduce motion", "Reduzir movimento"),
-                            );
-                            ui.checkbox(
-                                &mut self.options.underline_links,
-                                l.local("Underline links", "Sublinhar links"),
-                            );
-                            if ui
-                                .button(l.local("View runtime log", "Ver log de execução"))
-                                .clicked()
-                            {
-                                self.show_runtime_log = true;
-                            }
-                        }
-                        _ => preferences(ui, &mut self.options),
-                    }
-                    false
-                })
-                .inner;
-            ui.separator();
-            (ui.button(l.text(Text::Close)).clicked(), accounts)
-        });
+        const SETTINGS_MAX_WIDTH: f32 = 460.0;
+        const SETTINGS_BODY_HEIGHT: f32 = 290.0;
+        let content_rect = ui.ctx().content_rect();
+        let has_tabs = self.managed.is_some();
+        let chrome_height = if has_tabs { 172.0 } else { 130.0 };
+        let body_height =
+            (content_rect.height() - chrome_height).clamp(size::CONTROL, SETTINGS_BODY_HEIGHT);
+        let r = c::modal_with_width(
+            ui,
+            "settings",
+            p,
+            l.text(Text::Settings),
+            SETTINGS_MAX_WIDTH,
+            |ui| {
+                if has_tabs {
+                    c::tabs(
+                        ui,
+                        &mut self.settings_page,
+                        &[
+                            (SettingsPage::Appearance, l.local("Appearance", "Aparência")),
+                            (SettingsPage::Git, "Git"),
+                            (
+                                SettingsPage::Integrations,
+                                l.local("Integrations", "Integrações"),
+                            ),
+                            (SettingsPage::Accounts, l.local("Accounts", "Contas")),
+                            (SettingsPage::Advanced, l.local("Advanced", "Avançado")),
+                        ],
+                        p,
+                    );
+                }
+                let body_width = ui.available_width();
+                let accounts = ui
+                    .allocate_ui_with_layout(
+                        egui::vec2(body_width, body_height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_size(egui::vec2(body_width, body_height));
+                            ui.set_max_size(egui::vec2(body_width, body_height));
+                            ScrollArea::vertical()
+                                .id_salt(self.settings_page as u8)
+                                .auto_shrink([false, false])
+                                .min_scrolled_height(body_height)
+                                .max_height(body_height)
+                                .show(ui, |ui| {
+                                    ui.set_max_width(ui.available_width());
+                                    self.settings_page_body(ui, l)
+                                })
+                                .inner
+                        },
+                    )
+                    .inner;
+                ui.separator();
+                (ui.button(l.text(Text::Close)).clicked(), accounts)
+            },
+        );
         if r.inner.1 {
             if let Some(managed) = &mut self.managed {
                 managed.github.accounts();
@@ -353,6 +350,40 @@ impl Desktop {
             self.settings_identity.requested = None;
             self.dialog = Dialog::None;
         }
+    }
+
+    fn settings_page_body(&mut self, ui: &mut Ui, l: Language) -> bool {
+        match (self.settings_page, &mut self.managed) {
+            (SettingsPage::Git, Some(managed)) => {
+                self.settings_identity.show(ui, managed, l);
+            }
+            (SettingsPage::Integrations, Some(managed)) => {
+                self.settings_integrations.show(ui, managed, l);
+            }
+            (SettingsPage::Accounts, Some(_)) => {
+                return ui
+                    .button(l.local("GitHub Accounts", "Contas do GitHub"))
+                    .clicked();
+            }
+            (SettingsPage::Advanced, Some(_)) => {
+                ui.checkbox(
+                    &mut self.options.reduce_motion,
+                    l.local("Reduce motion", "Reduzir movimento"),
+                );
+                ui.checkbox(
+                    &mut self.options.underline_links,
+                    l.local("Underline links", "Sublinhar links"),
+                );
+                if ui
+                    .button(l.local("View runtime log", "Ver log de execução"))
+                    .clicked()
+                {
+                    self.show_runtime_log = true;
+                }
+            }
+            _ => preferences(ui, &mut self.options),
+        }
+        false
     }
 
     fn shortcuts_dialog(&mut self, ui: &Ui, l: Language, p: Palette) {
@@ -555,6 +586,80 @@ mod tests {
                 shapes.iter().any(|shape| contains(&shape.shape, label)),
                 "missing {label}"
             );
+        }
+    }
+
+    #[test]
+    fn settings_modal_keeps_constant_size_across_all_tabs() {
+        let pages = [
+            SettingsPage::Appearance,
+            SettingsPage::Git,
+            SettingsPage::Integrations,
+            SettingsPage::Accounts,
+            SettingsPage::Advanced,
+        ];
+        for (viewport_w, viewport_h) in [(1200.0, 800.0), (800.0, 360.0), (480.0, 360.0)] {
+            for language in [Language::English, Language::Portuguese] {
+                let ctx = egui::Context::default();
+                let mut desktop = Desktop::new(
+                    &ctx,
+                    UiOptions {
+                        language,
+                        ..UiOptions::default()
+                    },
+                );
+                desktop.enable_repository_management();
+                let mut view = RepositoryView {
+                    identity: Some(IdentityResult {
+                        scope: IdentityScope::Global,
+                        value: Some(GitIdentity {
+                            name: "Ada Lovelace".to_owned(),
+                            email: "ada@example.com".to_owned(),
+                            branch: "main".to_owned(),
+                        }),
+                        saved: true,
+                    }),
+                    ..RepositoryView::default()
+                };
+                view.integrations.editor = Some("Visual Studio Code".to_owned());
+                view.integrations.terminal = Some("GNOME Terminal".to_owned());
+                desktop.set_repository_view(view);
+
+                let mut sizes = Vec::new();
+                for page in pages {
+                    desktop.settings_page = page;
+                    let mut rect = None;
+                    for _ in 0..3 {
+                        let mut output = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(egui::Rect::from_min_size(
+                                    egui::Pos2::ZERO,
+                                    egui::vec2(viewport_w, viewport_h),
+                                )),
+                                ..egui::RawInput::default()
+                            },
+                            |ui| {
+                                desktop.settings_dialog(
+                                    ui,
+                                    language,
+                                    Palette::for_theme(egui::Theme::Dark),
+                                );
+                            },
+                        );
+                        output.textures_delta.clear();
+                        rect = ctx.memory(|m| m.area_rect(Id::unique("settings")));
+                    }
+                    let rect = rect.expect("settings modal area rect must exist");
+                    sizes.push((page, rect.size()));
+                }
+                let first = sizes[0].1;
+                for (page, size) in sizes {
+                    assert!(
+                        (size.x - first.x).abs() < 0.5 && (size.y - first.y).abs() < 0.5,
+                        "settings modal resized on {page:?} in {language:?} at {viewport_w}x{viewport_h}: expected {first:?}, got {size:?}"
+                    );
+                }
+            }
         }
     }
 }

@@ -363,6 +363,7 @@ pub(super) struct ManagerUi {
     action: Option<RepositoryAction>,
     ssh_passphrase: gitrust_core::secrets::SecretString,
     ssh_prompt_id: Option<u64>,
+    local_busy_since: Option<f64>,
 }
 
 impl ManagerUi {
@@ -913,28 +914,52 @@ impl ManagerUi {
         }
     }
 
+    fn show_local_busy(&mut self, ui: &Ui, local_busy: bool) -> bool {
+        const LOCAL_BUSY_SHOW_DELAY_SECS: f64 = 0.25;
+        if !local_busy {
+            self.local_busy_since = None;
+            return false;
+        }
+        let now = ui.ctx().input(|input| input.time);
+        let since = *self.local_busy_since.get_or_insert(now);
+        let elapsed = (now - since).max(0.0);
+        if elapsed >= LOCAL_BUSY_SHOW_DELAY_SECS {
+            true
+        } else {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(
+                    LOCAL_BUSY_SHOW_DELAY_SECS - elapsed,
+                ));
+            false
+        }
+    }
+
     fn workspace_operations(&mut self, ui: &mut Ui, p: Palette, l: Language) {
+        let Some(safety) = self.view.active.as_ref().map(|workspace| workspace.safety) else {
+            self.local_busy_since = None;
+            return;
+        };
+        let local_busy = self.view.changes.as_ref().is_some_and(|view| view.busy)
+            || self.view.navigation.as_ref().is_some_and(|view| view.busy);
+        let show_local_busy = self.show_local_busy(ui, local_busy);
         let Some(workspace) = &self.view.active else {
             return;
         };
         let navigation = self.view.navigation.as_ref();
         let remotes = self.view.remotes.as_ref();
-        let local_busy = self.view.changes.as_ref().is_some_and(|view| view.busy)
-            || navigation.is_some_and(|view| view.busy);
-        let changes_warning = (self.navigation.tab == Tab::Changes && !local_busy)
+        let changes_warning = (self.navigation.tab == Tab::Changes && !show_local_busy)
             .then(|| super::changes::notice(self.view.changes.as_ref()?, l))
             .flatten()
             .and_then(|(success, message)| (!success).then_some(message));
         let provisioning = self.navigation.tab != Tab::Overview
             && self.view.destination.is_some()
             && !matches!(self.view.activity, Activity::Idle | Activity::Trust);
-        let safety = workspace.safety;
         let show_safety = safety.has_lfs || safety.has_submodules || safety.skipped_hooks > 0;
         let show_remote_status = remotes.is_some_and(|view| {
             super::remotes::has_status(view)
                 && !(view.busy && matches!(self.fetch, super::fetch::FetchState::Fetching { .. }))
         });
-        if local_busy
+        if show_local_busy
             || provisioning
             || changes_warning.is_some()
             || self.view.issue.is_some()
@@ -948,7 +973,7 @@ impl ManagerUi {
                 .frame(c::panel(p.surface, 4))
                 .show(ui, |ui| {
                     ScrollArea::vertical().show(ui, |ui| {
-                        if local_busy {
+                        if show_local_busy {
                             ui.horizontal_wrapped(|ui| {
                                 c::loading(ui, l.local("Working…", "Processando…"), None);
                                 if ui.button(l.text(Text::Cancel)).clicked() {
@@ -1483,10 +1508,22 @@ impl ManagerUi {
             };
             let mut close = false;
             let height = (ui.ctx().content_rect().height() - 96.0).max(65.0);
-            let dialog = c::modal(ui, "workspace-form", p, title, |ui| {
-                ScrollArea::vertical().max_height(height).show(ui, |ui| {
+            let max_width = if form.kind == FormKind::Clone {
+                440.0
+            } else {
+                370.0
+            };
+            let dialog = c::modal_with_width(ui, "workspace-form", p, title, max_width, |ui| {
+                if form.kind == FormKind::Clone {
                     self.form_fields(ui, &mut form, p, l, &mut close);
-                });
+                } else {
+                    ScrollArea::vertical()
+                        .id_salt("workspace-form-scroll")
+                        .max_height(height)
+                        .show(ui, |ui| {
+                            self.form_fields(ui, &mut form, p, l, &mut close);
+                        });
+                }
             });
             if !close && !dialog.should_close() {
                 self.form = Some(form);
@@ -1592,6 +1629,8 @@ impl ManagerUi {
             if url_clone_path_field(ui, form, path_label, l) {
                 self.send(RepositoryAction::BrowseDestination);
             }
+        } else if form.kind == FormKind::Clone {
+            self.github_clone_path_fields(ui, form, path_label, p, l);
         } else {
             if field(ui, "destination", path_label, &mut form.path).changed() {
                 form.chosen = None;
@@ -1663,6 +1702,59 @@ impl ManagerUi {
                 );
             }
         });
+    }
+
+    fn github_clone_path_fields(
+        &mut self,
+        ui: &mut Ui,
+        form: &mut Form,
+        path_label: &str,
+        p: Palette,
+        l: Language,
+    ) {
+        let label = ui.label(path_label);
+        let browse = ui
+            .horizontal(|ui| {
+                let button_width = 128.0;
+                let field_width =
+                    (ui.available_width() - button_width - ui.spacing().item_spacing.x).max(120.0);
+                let input = ui.add_sized(
+                    egui::vec2(field_width, crate::theme::size::CONTROL),
+                    egui::TextEdit::singleline(&mut form.path)
+                        .id(Id::unique(("workspace-form", "destination")))
+                        .hint_text(path_label),
+                );
+                if input
+                    .labelled_by(label.id)
+                    .accessible_name(path_label)
+                    .on_hover_text(path_label)
+                    .changed()
+                {
+                    form.chosen = None;
+                }
+                ui.button(l.local("Browse folders…", "Procurar pastas…"))
+                    .clicked()
+            })
+            .inner;
+        if browse {
+            self.send(RepositoryAction::BrowseDestination);
+        }
+        field(
+            ui,
+            "project",
+            l.local("New directory name", "Nome do novo diretório"),
+            &mut form.name,
+        );
+        if let Some(destination) = form.destination() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(destination.to_string_lossy())
+                        .small()
+                        .color(p.muted),
+                )
+                .wrap(),
+            );
+        }
     }
 }
 

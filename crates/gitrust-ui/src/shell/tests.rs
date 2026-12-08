@@ -2849,3 +2849,94 @@ fn gallery_is_available_only_for_opt_in_diagnostics() {
     );
     assert!(commands::Command::Diagnostics.available(&opted_in));
 }
+
+#[test]
+fn brief_local_busy_does_not_flicker_working_bar_but_sustained_work_shows_cancel() {
+    use gitrust_core::{
+        navigation::NavigationView,
+        workspaces::{Activity, Checkout, RepositorySafety, RepositoryView, Workspace},
+    };
+
+    fn has_text(shape: &egui::Shape, needle: &str) -> bool {
+        match shape {
+            egui::Shape::Text(text) => text.galley.job.text.contains(needle),
+            egui::Shape::Vec(shapes) => shapes.iter().any(|child| has_text(child, needle)),
+            _ => false,
+        }
+    }
+
+    let ctx = Context::default();
+    let mut shell = Desktop::new(&ctx, UiOptions::default());
+    shell.enable_repository_management();
+    let make_view = |busy: bool| RepositoryView {
+        git_available: true,
+        activity: Activity::Idle,
+        active: Some(Workspace {
+            path: std::path::PathBuf::from("/tmp/repo"),
+            checkout: Checkout::Branch("main".into()),
+            has_remote: false,
+            changes: None,
+            safety: RepositorySafety::default(),
+        }),
+        navigation: Some(NavigationView {
+            busy,
+            ..NavigationView::default()
+        }),
+        ..RepositoryView::default()
+    };
+
+    shell.set_repository_view(make_view(false));
+    let _ = render(&ctx, &mut shell, input(0.0));
+    let idle_output = render(&ctx, &mut shell, input(0.1));
+    assert!(
+        !idle_output
+            .shapes
+            .iter()
+            .any(|shape| has_text(&shape.shape, "Working…"))
+    );
+
+    // A brief background refresh (< 250 ms) must not flash the 76px Working… bar.
+    shell.set_repository_view(make_view(true));
+    let brief_start = render(&ctx, &mut shell, input(1.00));
+    assert!(
+        !brief_start
+            .shapes
+            .iter()
+            .any(|shape| has_text(&shape.shape, "Working…")),
+        "brief busy pulse must not immediately flash Working… bar"
+    );
+    let brief_mid = render(&ctx, &mut shell, input(1.12));
+    assert!(
+        !brief_mid
+            .shapes
+            .iter()
+            .any(|shape| has_text(&shape.shape, "Working…")),
+        "busy pulse under 250ms must not flash Working… bar"
+    );
+    shell.set_repository_view(make_view(false));
+    let _ = render(&ctx, &mut shell, input(1.18));
+    let settled = render(&ctx, &mut shell, input(1.20));
+    assert_eq!(
+        settled.viewport_output[&ViewportId::ROOT].repaint_delay,
+        Duration::MAX
+    );
+
+    // Sustained work (>= 250 ms) must display Working… and Cancel.
+    shell.set_repository_view(make_view(true));
+    let _ = render(&ctx, &mut shell, input(2.00));
+    let sustained = render(&ctx, &mut shell, input(2.30));
+    assert!(
+        sustained
+            .shapes
+            .iter()
+            .any(|shape| has_text(&shape.shape, "Working…")),
+        "sustained busy work must display Working… bar"
+    );
+    assert!(
+        sustained
+            .shapes
+            .iter()
+            .any(|shape| has_text(&shape.shape, "Cancel")),
+        "sustained busy work must expose Cancel button"
+    );
+}
