@@ -389,33 +389,35 @@ mod native {
         ) -> Result<usize, Error> {
             use gitrust_core::github::PAT_NAMESPACE;
 
-            let mut removed = 0usize;
-            let mut purge_scope = |client: &str, method: AuthMethod| {
+            let purge_scope = |client: &str, method: AuthMethod| -> usize {
                 if client.is_empty() {
-                    return;
+                    return 0;
                 }
                 let service = scope(client, method);
                 let Ok(index) = entry(&service, "accounts") else {
-                    return;
+                    return 0;
                 };
+                let mut count = 0usize;
                 if let Ok(ids) = accounts(&index) {
                     for id in ids {
                         if let Ok(item) = entry(&service, &id.to_string())
                             && item.delete_credential().is_ok()
                         {
-                            removed += 1;
+                            count += 1;
                         }
                     }
                 }
                 if index.delete_credential().is_ok() {
-                    removed += 1;
+                    count += 1;
                 }
+                count
             };
+            let mut removed = 0usize;
             for client in device_clients {
-                purge_scope(client, AuthMethod::Device);
+                removed += purge_scope(client, AuthMethod::Device);
             }
             for client in browser_clients {
-                purge_scope(client, AuthMethod::Browser);
+                removed += purge_scope(client, AuthMethod::Browser);
                 if !client.is_empty()
                     && let Ok(secret) = entry("io.gitrust.oauth-client", client)
                     && secret.delete_credential().is_ok()
@@ -423,7 +425,7 @@ mod native {
                     removed += 1;
                 }
             }
-            purge_scope(PAT_NAMESPACE, AuthMethod::Pat);
+            removed += purge_scope(PAT_NAMESPACE, AuthMethod::Pat);
             Ok(removed)
         }
     }
